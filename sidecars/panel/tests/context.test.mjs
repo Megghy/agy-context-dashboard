@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { contextMetrics, safeContext, formatModelName, modelContextReference, modelContextCapacity, modelCompressionLimit, quotaPoolForModel, usageModelKey } from '../context.mjs';
 import { trajectoryMetrics } from '../metrics.mjs';
-import { SessionHistory, safeMetrics } from '../history.mjs';
+import { DiskStatistics } from '../disk-statistics.mjs';
+import { SessionHistory, safeMetrics, reconcileMetrics } from '../history.mjs';
 import { MetricsStore } from '../store.mjs';
 
 const id='11111111-1111-1111-1111-111111111111',scope='a'.repeat(64);
@@ -374,4 +375,14 @@ test('compactionState tracks in-flight /compact and refreshes host context immed
  const snap2=await store.snapshot({conversationId:id,force:true,contextDetail:false});
  assert.equal(snap2.speed.compactionState,'compacted');
  assert.equal(snap2.speed.context.usedTokens,32000,'host stream updates context immediately after compaction without waiting for contextDetail or next turn');
+});
+
+test('trajectoryMetrics omits retired compactAdvisor and safeMetrics strips legacy advisor fields',()=>{
+ const cid='44444444-4444-4444-8444-444444444444';
+ const direct=trajectoryMetrics(raw(230000,256000,2));
+ assert.equal(Object.hasOwn(direct,'compactAdvisor'),false);
+ assert.equal(Object.hasOwn(direct,'advisorState'),false);
+ const cleanSaved=safeMetrics({...direct,compactAdvisor:{level:'suggest',reason:'cache-reset',hitRate:0.4},advisorState:{activeRequests:[{input:1}]}},cid);
+ assert.equal(Object.hasOwn(cleanSaved,'compactAdvisor'),false);
+ assert.equal(Object.hasOwn(cleanSaved,'advisorState'),false);
 });

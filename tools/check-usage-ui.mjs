@@ -214,8 +214,15 @@ try{
  await embedPage.evaluate(()=>{window.__embedUd.setTab('overview');});
  const embedHeatCols=[];
  for(const w of [420,280]){
+  const prevCols=await embedPage.evaluate(()=>window.__embedHost.querySelector('#usage-embed > div').shadowRoot.querySelectorAll('#heat button').length/7);
   await embedPage.evaluate(px=>{window.__embedHost.style.width=px+'px';},w);
-  await embedPage.waitForTimeout(100);
+  await embedPage.waitForFunction(([px,prev])=>{
+   const sr=window.__embedHost.querySelector('#usage-embed > div')?.shadowRoot;
+   const wrap=sr?.querySelector('.heat-wrap');
+   const cols=(sr?.querySelectorAll('#heat button').length||0)/7;
+   return !!wrap&&wrap.clientWidth>0&&wrap.clientWidth<=px&&cols>0&&cols!==prev;
+  },[w,prevCols],{timeout:3000});
+  await embedPage.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
   const hCheck=await embedPage.evaluate(()=>{
    const sr=window.__embedHost.querySelector('#usage-embed > div').shadowRoot,wrap=sr.querySelector('.heat-wrap'),btns=[...sr.querySelectorAll('#heat button')],empty=btns.find(b=>b.dataset.level==='0'),sw=sr.querySelector('.swatch:not([data-level])'),r=btns[0]?.getBoundingClientRect();
    return {count:btns.length,cols:btns.length/7,overflow:wrap?wrap.scrollWidth>wrap.clientWidth:true,swatchBorder:sw?getComputedStyle(sw).borderTopColor:'rgba(0, 0, 0, 0)',emptyBorder:empty?getComputedStyle(empty).borderTopColor:null,cellW:r?.width||0,diff:r?Math.abs(r.width-r.height):99};

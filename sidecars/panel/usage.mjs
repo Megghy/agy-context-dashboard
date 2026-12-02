@@ -1,8 +1,8 @@
 import {Worker} from 'node:worker_threads';
 // Local usage ledger. Never stores prompts, credentials or raw request IDs.
 import {readFile,writeFile,mkdir,rename,readdir,unlink,open,stat,lstat} from 'node:fs/promises';
-import {join} from 'node:path';
-import {createHash,randomUUID} from 'node:crypto';
+import {join,dirname} from 'node:path';
+import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {usageModelKey} from './context.mjs';
 import {tokenCount,requestCacheMetrics} from './metrics.mjs';
 import {platformPaths} from '../../compat/platform.mjs';
@@ -231,7 +231,7 @@ export class UsageLedger{
       for(const row of rows)merged.set(row.id,mergeUsageRow(row,merged.get(row.id)));
       const records=[...merged.values()].sort((a,b)=>a.id.localeCompare(b.id));
       if(previous&&JSON.stringify(previous.records)===JSON.stringify(records))return;
-      await mkdir(join(this.directory,scope),{recursive:true});if(isCurrent()!==true)return;const temp=file+'.'+randomUUID()+'.tmp';
+      await mkdir(join(this.directory,scope),{recursive:true});if(isCurrent()!==true)return;const temp=join(dirname(file),`.j-${randomBytes(6).toString('hex')}.json.tmp`);
       try{await this.writeRecord(temp,JSON.stringify({schema:1,account:scope,records}));if(isCurrent()!==true)return;await rename(temp,file);}
       finally{await unlink(temp).catch(()=>{});}
       // Keep the last same-account/day result as a visibly stale fallback
@@ -272,7 +272,7 @@ export class UsageLedger{
           if(isCurrent()!==true)return;return {changed:false,skipped:true};
         }
       }
-      const staging=file+'.'+randomUUID()+'.tmp';
+      const staging=join(dirname(file),`.m-${randomBytes(6).toString('hex')}.tmp`);
       try{
         const result=await this.diskJob({action:'merge',scope,previous,staging,...input},{isCurrent});if(!result||isCurrent()!==true)return;
         if(result.changed!==false){await rename(staging,file);this.revision++;}
@@ -384,7 +384,7 @@ export class UsageLedger{
     let scan=this.jsonSummaryPending.get(pendingKey);
     if(!scan){
       scan=(async()=>{
-        const daily=new Map(),models=new Set(),seen=new Map(),acctIds=new Set(),activeAccounts=new Set();let unreadable=0,unknownTokens=0,unknownRequests=0,partialRequests=0;
+        const daily=new Map(),dayTimes=new Map(),models=new Set(),seen=new Map(),acctIds=new Set(),activeAccounts=new Set();let unreadable=0,unknownTokens=0,unknownRequests=0,partialRequests=0;
         for(const entry of bucketEntries){
           const jsonFiles=entry.files.filter(name=>/^[a-f0-9]{64}\.json$/.test(name));
           for(const name of jsonFiles){
@@ -408,15 +408,20 @@ export class UsageLedger{
           }
           if(r.at===null){unknownTokens+=sum(r);unknownRequests++;continue;}
           const date=dateKey(r.at,this.timeZone);if(!daily.has(date))daily.set(date,{date,models:{}});
+          let times=dayTimes.get(date);if(!times){times=[];dayTimes.set(date,times);}times.push(r.at);
           const day=daily.get(date);if(!Object.hasOwn(day.models,model))Object.defineProperty(day.models,model,{value:{uncached:0,cacheRead:0,cacheWrite:0,output:0,total:0,requests:0},enumerable:true,writable:true,configurable:true});
           const bucket=day.models[model];for(const key of keys)bucket[key]+=r[key]??0;bucket.total+=sum(r);bucket.requests++;
         }
         const days=[...daily.values()].sort((a,b)=>a.date.localeCompare(b.date));
         const total=day=>Object.values(day.models).reduce((n,r)=>n+r.total,0);
+        const todayActiveMs=computeActiveDurationMs(dayTimes.get(today)||[]);
+        const fallbackDayMs=todayActiveMs>0?[]:days.filter(d=>d.date<today).slice(-7).map(d=>computeActiveDurationMs(dayTimes.get(d.date)||[])).filter(ms=>ms>0);
+        const {dailyWorkHours}=deriveDailyWorkHours(todayActiveMs,fallbackDayMs);
         const value={accountKey:allBuckets?'all-local':scope,timeZone:this.timeZone,today,days,models:[...models].sort(),todayTokens:days.filter(d=>d.date===today).reduce((n,d)=>n+total(d),0),
           weekTokens:days.filter(d=>d.date>=weekStart(today)&&d.date<=today).reduce((n,d)=>n+total(d),0),
           monthTokens:days.filter(d=>d.date.slice(0,7)===today.slice(0,7)&&d.date<=today).reduce((n,d)=>n+total(d),0),
           totalTokens:days.reduce((n,d)=>n+total(d),0)+unknownTokens,unknownTokens,unknownRequests,partialRequests,unreadableFiles:unreadable,
+          todayActiveMs,dailyWorkHours,
           requests:seen.size,firstDate:days[0]?.date||null,updatedAt:new Date(now).toISOString(),source:this.source,...(allBuckets?{accountsCount:activeAccounts.size}:{})};
         if(specs.length)Object.defineProperty(value,'_quotaWindowCounts',{value:windowCounts,enumerable:false,configurable:true});
         return value;
@@ -431,6 +436,25 @@ export class UsageLedger{
   }
 }
 export function weekStart(date){const d=new Date(date+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-((d.getUTCDay()+6)%7));return d.toISOString().slice(0,10);}
+export function computeActiveDurationMs(timestamps,{gapMs=15*60*1000,minStretchMs=2*60*1000}={}){
+  if(!Array.isArray(timestamps)||!timestamps.length)return 0;
+  const sorted=timestamps.filter(t=>Number.isFinite(t)&&t>=0).sort((a,b)=>a-b);
+  if(!sorted.length)return 0;
+  let total=0,start=sorted[0],prev=sorted[0];
+  for(let i=1;i<sorted.length;i++){
+    const t=sorted[i];
+    if(t-prev<=gapMs)prev=t;
+    else {total+=Math.max(minStretchMs,prev-start);start=prev=t;}
+  }
+  total+=Math.max(minStretchMs,prev-start);
+  return Math.min(86400000,total);
+}
+export function deriveDailyWorkHours(todayActiveMs,fallbackDayMs=[]){
+  const activeMs=Number.isFinite(todayActiveMs)&&todayActiveMs>0?todayActiveMs:(Array.isArray(fallbackDayMs)&&fallbackDayMs.length?fallbackDayMs.reduce((s,v)=>s+v,0)/fallbackDayMs.length:0);
+  if(!activeMs)return {todayActiveMs:0,dailyWorkHours:null};
+  const hours=Math.max(0.25,Math.min(24,Math.round((activeMs/3600000)*10)/10));
+  return {todayActiveMs:Number.isFinite(todayActiveMs)&&todayActiveMs>0?todayActiveMs:0,dailyWorkHours:hours};
+}
 
 export class DesktopUsage{
   constructor(store,ledger=new UsageLedger(),{host=null,discoverLocal=null,owns=()=>true,now=Date.now,sliceMs=1500,continueDelay=1200,itemDelay=undefined,
@@ -456,6 +480,7 @@ export class DesktopUsage{
     return children;
   }
   capMap(map){while(map.size>this.maxMapEntries)map.delete(map.keys().next().value);}
+  waitItemDelay(ms){return new Promise(resolve=>{const settle=()=>{clearTimeout(timer);this._itemDelayWaiters?.delete(settle);resolve();};const timer=setTimeout(settle,ms);this._itemDelayWaiters??=new Set();this._itemDelayWaiters.add(settle);});}
   async ingest(scope,id,raw){
     const epoch=this.store.epoch,current=()=>!this.disposed&&this.owns()&&scope===this.writeScope()&&epoch===this.store.epoch;
     if(!current())return;this.rememberDelegates(scope,id,raw);await this.ledger.ingest(scope,id,raw,{isCurrent:current});
@@ -764,7 +789,7 @@ export class DesktopUsage{
         // intentionally reads steps until EOF; the shared reader still enforces
         // pagination, revision checks, memory budgets and a wall-time deadline.
         const summary=s?{stepCount:s.stepCount,lastModifiedTime:s.modifiedAt,status:s.status,lastUserInputStepIndex:s.lastUserInputStepIndex}:{};
-        if(sliceRpc&&this.itemDelay>0){await new Promise(r=>{const t=setTimeout(r,this.itemDelay);t.unref?.();});if(!current())return {current};}
+        if(sliceRpc&&this.itemDelay>0){await this.waitItemDelay(this.itemDelay);if(!current())return {current};}
         sliceRpc=true;
         const raw=await this.store.client.trajectory(c.id,{summary,force:forced,isCurrent:current,usageOnly:true});
         if(!current())return {current};
@@ -831,5 +856,5 @@ export class DesktopUsage{
     const stillSyncing=syncing||value?.summaryStale===true;
     return {...value,scope:requestedScope,accountKey:requestedScope==='local'?'all-local':identity,activeAccountKey:identity||null,accountAvailable:Boolean(identity),syncing:stillSyncing,status:stillSyncing?'syncing':this.status,missingConversations:this.missingConversations,confirmedMissingConversations:this.confirmedMissingConversations,retryingConversations:this.retryingConversations,persistenceError:this.store.usagePersistenceError===true||this.ledger.diskSummaryError===true};
   }
-  dispose(){this.disposed=true;this.forceQueued=false;clearTimeout(this.continuation);this.continuation=null;clearTimeout(this.liveRecoveryTimer);this.liveRecoveryTimer=null;this.refreshLiveScope();this.fullRemaining.clear();this.fullJournal=null;}
+  dispose(){this.disposed=true;this.forceQueued=false;clearTimeout(this.continuation);this.continuation=null;clearTimeout(this.liveRecoveryTimer);this.liveRecoveryTimer=null;if(this._itemDelayWaiters){for(const settle of [...this._itemDelayWaiters])settle();}this.refreshLiveScope();this.fullRemaining.clear();this.fullJournal=null;}
 }

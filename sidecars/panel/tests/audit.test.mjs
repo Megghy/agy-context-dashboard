@@ -8,7 +8,7 @@ import { AntigravityClient } from '../client.mjs';
 import { MetricsStore } from '../store.mjs';
 import { SessionHistory } from '../history.mjs';
 import { TranscriptReader } from '../transcript.mjs';
-import { makeFoldCache, buildSessionAudit, SessionAuditService, resolveAuditModel } from '../audit.mjs';
+import { makeFoldCache, buildSessionAudit, SessionAuditService, resolveAuditModel, classifyStepSpike } from '../audit.mjs';
 
 const CID = '11111111-2222-3333-4444-555555555555';
 
@@ -323,4 +323,131 @@ test('SessionAuditService and MetricsStore recover unindexed archived sessions v
   assert.equal(coldAudit.files[0].name, 'mod.js');
   assert.equal(coldAudit.commands[0].command, 'npm test');
   assert.equal(coldAudit.steps[1].model, 'Gemini 4 Hydrogen (High)');
+});
+
+test('buildSessionAudit prioritizes >=5-edit thrashing files, attaches command outputTokens, and classifies step spikes', () => {
+  const steps = [];
+  // Step 0: normal small initial request (<100K)
+  steps.push({
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: '2026-12-01T08:00:00Z', generatorModel: 'Gemini 4 Neon (High)' },
+    plannerResponse: { response: true },
+  });
+  // Steps 1..6: 6 edits on thrash.js (old steps) + 1 recent edit on fresh.js later
+  for (let k = 1; k <= 6; k++) {
+    steps.push({
+      type: 'CORTEX_STEP_TYPE_CODE_ACTION',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      metadata: { createdAt: `2026-12-01T08:00:0${k}Z`, toolCall: { name: 'edit_file' } },
+      codeAction: { actionResult: { edit: { absoluteUri: 'file:///repo/thrash.js' } }, diffStats: { additions: 1, deletions: 1 } },
+    });
+  }
+  // Step 7: warm request before model switch
+  steps.push({
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: '2026-12-01T08:00:10Z', generatorModel: 'Gemini 4 Neon (High)' },
+    plannerResponse: { thinking: true },
+  });
+  // Step 8: model switch Neon -> Hydrogen causing warm-to-cold miss
+  steps.push({
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: '2026-12-01T08:00:15Z', generatorModel: 'Gemini 4 Hydrogen (High)' },
+    plannerResponse: { toolCalls: [{ id: 'c1', name: 'run_command' }] },
+  });
+  // Step 9: heavy command step with transcript tokens
+  steps.push({
+    type: 'CORTEX_STEP_TYPE_RUN_COMMAND',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { startedAt: '2026-12-01T08:00:16Z', completedAt: '2026-12-01T08:00:18Z', toolCall: { name: 'run_command' } },
+    runCommand: { commandLine: 'cat huge.log', cwd: '/repo', exitCode: 0 },
+  });
+  // Step 10: user pauses 5 minutes (>120s) before sending input
+  steps.push({
+    type: 'CORTEX_STEP_TYPE_USER_INPUT',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: '2026-12-01T08:05:20Z' },
+  });
+  // Step 11: idle-gap cache miss immediately after slow USER_INPUT
+  steps.push({
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: '2026-12-01T08:05:21Z', generatorModel: 'Gemini 4 Hydrogen (High)' },
+    plannerResponse: { response: true },
+  });
+  // Step 12: compaction marker (should NOT self-flag as a spike)
+  steps.push({
+    type: 'CORTEX_STEP_TYPE_COMPACTION',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: '2026-12-01T08:05:22Z' },
+  });
+  // Step 13: post-compaction rebuild
+  steps.push({
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: '2026-12-01T08:05:24Z', generatorModel: 'Gemini 4 Hydrogen (High)' },
+    plannerResponse: { response: true },
+  });
+  // Step 14: uncached cold miss without switch/idle/compaction
+  steps.push({
+    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: '2026-12-01T08:05:30Z', generatorModel: 'Gemini 4 Hydrogen (High)' },
+    plannerResponse: { response: true },
+  });
+  // Step 15: recent single edit on fresh.js (lastStepIndex higher than thrash.js, but not thrashing)
+  steps.push({
+    type: 'CORTEX_STEP_TYPE_CODE_ACTION',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: '2026-12-01T08:05:35Z', toolCall: { name: 'edit_file' } },
+    codeAction: { actionResult: { edit: { absoluteUri: 'file:///repo/fresh.js' } }, diffStats: { additions: 2, deletions: 0 } },
+  });
+
+  const generators = [
+    { stepIndices: [0], chatModel: { modelDisplayName: 'Gemini 4 Neon (High)', usage: { messageId: 'g0', inputTokens: '5000', cacheReadTokens: '15000' } } },
+    { stepIndices: [7], chatModel: { modelDisplayName: 'Gemini 4 Neon (High)', usage: { messageId: 'g7', inputTokens: '5000', cacheReadTokens: '75000' } } },
+    { stepIndices: [8], chatModel: { modelDisplayName: 'Gemini 4 Hydrogen (High)', usage: { messageId: 'g8', inputTokens: '82000', cacheReadTokens: '0' } } },
+    { stepIndices: [11], chatModel: { modelDisplayName: 'Gemini 4 Hydrogen (High)', usage: { messageId: 'g11', inputTokens: '85000', cacheReadTokens: '0' } } },
+    { stepIndices: [13], chatModel: { modelDisplayName: 'Gemini 4 Hydrogen (High)', usage: { messageId: 'g13', inputTokens: '60000', cacheReadTokens: '0' } } },
+    { stepIndices: [14], chatModel: { modelDisplayName: 'Gemini 4 Hydrogen (High)', usage: { messageId: 'g14', inputTokens: '65000', cacheReadTokens: '5000' } } },
+  ];
+  const transcriptSteps = new Map([[9, { tokens: 16400 }]]);
+  const audit = buildSessionAudit({ conversationId: CID, steps, generators, transcriptSteps });
+
+  // Thrashing file floats ahead of more recent single-edit file
+  assert.equal(audit.files[0].name, 'thrash.js');
+  assert.equal(audit.files[0].edits, 6);
+  assert.equal(audit.files[0].thrashing, true);
+  assert.equal(audit.files[1].name, 'fresh.js');
+  assert.equal(audit.files[1].edits, 1);
+  assert.equal(audit.files[1].thrashing, false);
+
+  // Command captures transcript token weight
+  assert.equal(audit.commands[0].command, 'cat huge.log');
+  assert.equal(audit.commands[0].outputTokens, 16400);
+
+  // Exact counts keys preserved
+  assert.deepEqual(Object.keys(audit.counts).sort(), ['answer', 'compactions', 'thinking', 'tools', 'user']);
+
+  // Spikes detection & attribution
+  assert.equal(audit.steps[0].spike, undefined);
+  assert.equal(audit.steps[7].spike.kind, 'context-jump'); // +60K jump from 20K -> 80K
+  assert.deepEqual(audit.steps[8].spike, {
+    kind: 'cache-miss',
+    cause: 'model-switch',
+    uncachedTokens: 82000,
+    fromModel: 'Gemini 4 Neon (High)',
+    toModel: 'Gemini 4 Hydrogen (High)',
+  });
+  assert.equal(audit.steps[11].spike.kind, 'cache-miss');
+  assert.equal(audit.steps[11].spike.cause, 'idle-gap');
+  assert.ok(audit.steps[11].spike.idleSeconds >= 300);
+  assert.equal(audit.steps[12].spike, undefined); // compaction itself excluded
+  assert.deepEqual(audit.steps[13].spike, { kind: 'cache-miss', cause: 'post-compaction', uncachedTokens: 60000 });
+  assert.deepEqual(audit.steps[14].spike, { kind: 'cache-miss', cause: 'uncached', uncachedTokens: 65000 });
+  assert.equal(audit.spikeCount, 5);
+  assert.equal(audit.steps.filter(s => s.categories.includes('spikes')).length, 5);
+  assert.equal(classifyStepSpike({ reqMetrics: null, contextDeltaTokens: 19999, idleGapSec: 500, sawCompaction: false, isCompaction: false }), null);
 });

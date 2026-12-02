@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { tokenBaseMetrics, compositionMetrics, attachTokenBase, hostContextMetrics, attachHostContextUsage } from '../composition.mjs';
+import { tokenBaseMetrics, parseTruncatedTokenBase, compositionMetrics, attachTokenBase, hostContextMetrics, attachHostContextUsage } from '../composition.mjs';
 import { MetricsStore } from '../store.mjs';
 import { SessionHistory, reconcileMetrics, safeMetrics } from '../history.mjs';
 import { TrajectoryJson } from '../trajectory-json.mjs';
@@ -87,6 +87,7 @@ test('trend uses total input per request, dedupes records and anchors markers',(
   const comp=compositionMetrics({context,steps,generators});
   // Total basis: uncached + cache read (+ write). Duplicate record counts once.
   assert.deepEqual(comp.trend.points.map(point=>point.inputTokens),[4000,500,200]);
+  assert.deepEqual(comp.trend.points.map(point=>point.anchor),[0,4,6]);
   assert.deepEqual(comp.trend.markers,[
     {pointIndex:1,kind:'compaction',before:4000,after:500,peakFraction:0.004,peak:false},
     {pointIndex:2,kind:'checkpoint',before:500,after:200,peakFraction:0.0005,peak:false},
@@ -425,4 +426,36 @@ test('MetricsStore lazily calls streamContextWindowUsage on contextDetail and ca
   assert.equal(detailed.speed.contextComposition.source,'host-token-groups');
   assert.equal(detailed.speed.contextComposition.customization.available,true);
   assert.ok(detailed.speed.estimatedCost.hasPriced);
+});
+
+test('parseTruncatedTokenBase normalizes empty groups to null and captures demoted rules/skills',()=>{
+  assert.equal(parseTruncatedTokenBase(null),null);
+  assert.equal(parseTruncatedTokenBase({groups:[]}),null);
+  assert.equal(parseTruncatedTokenBase({totalTokens:0,groups:[{name:'Rules',type:'TOKEN_TYPE_RULES',numTokens:0,children:[]}]}),null);
+
+  const parsed=parseTruncatedTokenBase({
+    totalTokens:4500,
+    groups:[
+      {name:'Rules',type:'TOKEN_TYPE_RULES',numTokens:3200,children:[
+        {name:'/repo/a-rule.md',numTokens:2000},
+        {name:'/repo/b-rule.md',numTokens:1200},
+      ]},
+      {name:'Skills',type:'TOKEN_TYPE_SKILLS',numTokens:1300,children:[{name:'extra-skill',numTokens:1300}]},
+    ],
+  });
+  assert.equal(parsed.totalTokens,4500);
+  assert.equal(parsed.totalItems,3);
+  assert.equal(parsed.groups.length,2);
+  assert.deepEqual(parsed.groups[0].items.map(i=>i.name),['/repo/a-rule.md','/repo/b-rule.md']);
+
+  const withTrunc=tokenBaseMetrics({
+    ...tokenBaseResponse,
+    truncatedCustomizationTokenBase:{totalTokens:3200,groups:[{name:'Rules',type:'TOKEN_TYPE_RULES',numTokens:3200,children:[{name:'/repo/overflow.md',numTokens:3200}]}]},
+  });
+  assert.equal(withTrunc.truncated.totalItems,1);
+  assert.equal(withTrunc.truncated.groups[0].items[0].name,'/repo/overflow.md');
+
+  const comp=attachTokenBase(compositionMetrics({context,steps:[],generators:[]}),withTrunc);
+  assert.equal(comp.customization.truncated.totalItems,1);
+  assert.equal(tokenBaseMetrics({...tokenBaseResponse,truncatedCustomizationTokenBase:{groups:[]}}).truncated,null);
 });

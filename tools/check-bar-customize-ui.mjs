@@ -177,8 +177,10 @@ try {
   assert.equal(prefs.themeMode, 'auto');
   assert.equal(prefs.cacheHitTone, 'accent');
   assert.match(await s.locator('#context-ring').evaluate(el => getComputedStyle(el).backgroundImage), /^conic-gradient\(/);
+  await page.waitForTimeout(280);
   await s.locator('#pulse-settings-back').click();
-  await s.locator('#context-card #pulse-settings-toggle').waitFor({ state: 'visible' });
+  await page.waitForTimeout(220);
+  await s.locator('#context-card #pulse-settings-toggle').waitFor({ state: 'visible', timeout: 5000 });
   assert.equal(await s.locator('#pulse-settings-dialog').isVisible(), false);
 
   // Verify quota ring card does not render a duplicate Settings button when context is visible

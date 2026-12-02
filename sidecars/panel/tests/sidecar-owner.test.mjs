@@ -141,3 +141,12 @@ test('real ownership handover discards a pending delegated result before writes'
   resolve({trajectory:{steps:[{}],generatorMetadata:[]}});await tracker.idle();
   assert.equal(sources,0);assert.equal(updates,0);assert.equal(tracker.tasks.get(parent).sources.has(child),false);
 });
+
+test('high-frequency concurrent claims do not throw transient filesystem lock errors',async t=>{
+  const {data}=await fixture(t);
+  const claims=Array.from({length:24},(_,idx)=>new SidecarOwner(data,{startedAt:100+idx}));
+  t.after(()=>{for(const owner of claims)owner.stop();});
+  const results=await Promise.all(claims.map(owner=>owner.claim()));
+  assert.equal(results.filter(Boolean).length>=1,true);
+  assert.equal(await claims.at(-1).isOwner(),true);
+});

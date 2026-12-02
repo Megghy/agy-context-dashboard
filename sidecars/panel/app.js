@@ -260,11 +260,12 @@ function renderQuotaStrip(now = Date.now() + serverOffset) {
     text('strip-quota', winWk?.disabled ? '—' : percent(remWk));
     text('strip-quota-sub', cdWk || (group ? groupLabel(group) : '—'));
   } else {
+    const disabled = snapshot?.preferences?.quotaFetch === false;
     hidden('strip-quota-unit', true);
     text('strip-quota', '—');
-    text('strip-quota-sub', '—');
+    text('strip-quota-sub', disabled ? t('quotaFetchDisabled') : '—');
   }
-  const tipParts = [group ? groupLabel(group) : t('unavailableQuota')];
+  const tipParts = [group ? groupLabel(group) : (snapshot?.preferences?.quotaFetch === false ? t('quotaFetchDisabled') : t('unavailableQuota'))];
   if (hasFive) tipParts.push(`5h ${win5h?.disabled ? t('unavailableQuota') : percent(rem5h)}${cd5h ? ` (${cd5h})` : ''}`);
   if (hasWeek) tipParts.push(`${t(isArgon ? 'argonWeek' : 'weekShort')} ${winWk?.disabled ? t('unavailableQuota') : percent(remWk)}${cdWk ? ` (${cdWk})` : ''}`);
   setTip(tab, tipParts.join(' · '));
@@ -274,7 +275,7 @@ function renderQuota(window, prefix, now = Date.now() + serverOffset) {
   const bucket = group?.windows?.[window];
   const remaining = language.quotaRemaining(bucket);
   $(`${prefix}-balance`).textContent = bucket?.disabled?t('unavailableQuota'):percent(remaining);
-  const forecast = language.quotaForecast(bucket, window, now);
+  const forecast = language.quotaForecast(bucket, window, now, { dailyWorkHours: snapshot?.usage?.dailyWorkHours });
   const barBg = remaining !== null && remaining < .05 ? 'var(--pulse-danger)' : '';
   const fill = $(`${prefix}-fill`), track = $(`${prefix}-track`);
   fill.style.width = typeof remaining === 'number' ? `${remaining * 100}%` : '0%';
@@ -300,7 +301,7 @@ function renderQuota(window, prefix, now = Date.now() + serverOffset) {
         forecastMain.textContent = '';
       }
     }
-    if (showForecast) forecastRow.title = t('forecastBasis', { remaining: percent(forecast.remaining), time: percent(forecast.timeRemaining) });
+    if (showForecast) forecastRow.title = forecast.dailyWorkHours < 24 ? t('forecastBasisWork', { remaining: percent(forecast.remaining), time: percent(forecast.timeRemaining), hours: forecast.dailyWorkHours }) : t('forecastBasis', { remaining: percent(forecast.remaining), time: percent(forecast.timeRemaining) });
     else forecastRow.removeAttribute('title');
   }
   if (typeof remaining === 'number') { track.setAttribute('aria-valuenow', String(remaining * 100)); track.setAttribute('aria-valuemin','0'); track.setAttribute('aria-valuemax','100'); }
@@ -473,22 +474,30 @@ function renderTokenBaseDrilldown(customization) {
   if (!available) return;
 
   text('token-base-toggle-label', t('tokenBaseDrilldown'));
-  const budgetRatio = customization.budget ? customization.tokens / customization.budget : null;
-  const budgetPct = budgetRatio !== null ? Math.round(budgetRatio * 100) : null;
-  const summary = customization.budget
-    ? `${compact(customization.tokens)} / ${compact(customization.budget)} · ${budgetPct}%`
+  const hasDualPools = Boolean(customization.budget > 0 && customization.rulesBudget > 0);
+  const rulesGrp = customization.drilldown.find(g => g.id === 'rules');
+  const rulesTokens = rulesGrp?.tokens ?? (hasDualPools && customization.remainingRulesBudget !== null ? Math.max(0, customization.rulesBudget - customization.remainingRulesBudget) : 0);
+  const skillsToolsTokens = hasDualPools ? Math.max(0, customization.tokens - (rulesGrp?.tokens ?? 0)) : customization.tokens;
+  const customRatio = customization.budget > 0 ? skillsToolsTokens / customization.budget : null;
+  const rulesRatio = customization.rulesBudget > 0 ? rulesTokens / customization.rulesBudget : null;
+  const totalBudget = hasDualPools ? customization.budget + customization.rulesBudget : (customization.budget || customization.rulesBudget || null);
+  const totalRatio = totalBudget ? customization.tokens / totalBudget : null;
+  const truncated = customization.truncated && customization.truncated.totalItems > 0 ? customization.truncated : null;
+  const isDanger = Boolean(truncated || (customRatio !== null && customRatio >= 0.9) || (rulesRatio !== null && rulesRatio >= 0.9));
+
+  const budgetPct = totalRatio !== null ? Math.round(totalRatio * 100) : null;
+  let summary = totalBudget
+    ? `${compact(customization.tokens)} / ${compact(totalBudget)} · ${budgetPct}%`
     : `${compact(customization.tokens)} ${tokUnit(customization.tokens)}`;
+  if (truncated) summary += ` · ${t('tokenBaseTruncatedShort', { n: smallCount(truncated.totalItems) })}`;
   text('token-base-toggle-summary', summary);
   const summaryEl = $('token-base-toggle-summary');
-  if (summaryEl) {
-    const level = budgetRatio !== null && budgetRatio >= 0.9 ? 'danger' : null;
-    setAttr(summaryEl, 'data-level', level);
-  }
+  if (summaryEl) setAttr(summaryEl, 'data-level', isDanger ? 'danger' : null);
   setAttr(toggle, 'aria-expanded', String(tokenBaseExpanded));
   hidden('token-base-tree', !tokenBaseExpanded);
   if (!tokenBaseExpanded) return;
 
-  const sig = JSON.stringify([customization.tokens, customization.budget, customization.rulesBudget, customization.drilldown, [...expandedDrilldownGroups], [...expandedDrilldownMore], [...expandedMcpServers], language.language]);
+  const sig = JSON.stringify([customization.tokens, customization.budget, customization.rulesBudget, customization.truncated || null, customization.drilldown, [...expandedDrilldownGroups], [...expandedDrilldownMore], [...expandedMcpServers], language.language]);
   if (tree.dataset.signature === sig) return;
   tree.dataset.signature = sig;
 
@@ -499,12 +508,40 @@ function renderTokenBaseDrilldown(customization) {
   if (customization.budget || customization.rulesBudget) {
     const budgets = document.createElement('div');
     budgets.className = 'drilldown-budgets';
-    if (customization.budget) budgets.append(renderDrilldownBudgetCard(t('tokenBaseCustomBudget'), customization.tokens, customization.budget));
-    if (customization.rulesBudget) {
-      const rulesGrp = customization.drilldown.find(g => g.id === 'rules');
-      budgets.append(renderDrilldownBudgetCard(t('tokenBaseRulesBudget'), rulesGrp?.tokens ?? 0, customization.rulesBudget));
-    }
+    if (customization.budget) budgets.append(renderDrilldownBudgetCard(t(hasDualPools ? 'tokenBaseSkillsToolsBudget' : 'tokenBaseCustomBudget'), skillsToolsTokens, customization.budget));
+    if (customization.rulesBudget) budgets.append(renderDrilldownBudgetCard(t('tokenBaseRulesBudget'), rulesTokens, customization.rulesBudget));
     nodes.push(budgets);
+  }
+  if (truncated) {
+    const alertBox = document.createElement('div');
+    alertBox.className = 'drilldown-truncated-alert';
+    alertBox.append(Object.assign(document.createElement('div'), {
+      className: 'drilldown-truncated-head',
+      textContent: t('tokenBaseTruncatedTitle', { n: smallCount(truncated.totalItems) }),
+    }));
+    const flatItems = [];
+    for (const grp of truncated.groups || []) {
+      if (Array.isArray(grp.items) && grp.items.length) {
+        for (const item of grp.items) flatItems.push(item);
+      } else {
+        flatItems.push({ name: grp.name, tokens: grp.tokens });
+      }
+      if (flatItems.length >= 12) break;
+    }
+    for (const item of flatItems.slice(0, 12)) {
+      const row = document.createElement('div');
+      row.className = 'drilldown-truncated-item';
+      const display = sanitizeDisplayPath(item.name);
+      const nameEl = Object.assign(document.createElement('span'), {
+        className: 'drilldown-truncated-name',
+        textContent: splitDrilldownPath(display).base,
+      });
+      setAttr(nameEl, 'title', display);
+      row.append(nameEl);
+      if (item.tokens > 0) row.append(Object.assign(document.createElement('span'), { textContent: `${count(item.tokens)} ${tokUnit(item.tokens)}` }));
+      alertBox.append(row);
+    }
+    nodes.push(alertBox);
   }
 
   for (const grp of customization.drilldown) {
@@ -685,7 +722,7 @@ function renderContextComposition(composition) {
 
   const points = trend.points;
   const svg = $('panel-trend-svg');
-  const sig = JSON.stringify([points.map(p => p.inputTokens), trend.markers, trendMode, language.language]);
+  const sig = JSON.stringify([points.map(p => [p.inputTokens, p.anchor ?? null]), trend.markers, trendMode, language.language]);
   if (svg && svg.dataset.signature !== sig) {
     svg.dataset.signature = sig;
     const NS = 'http://www.w3.org/2000/svg', W = 280, H = 42, P = 3;
@@ -719,10 +756,15 @@ function renderContextComposition(composition) {
         const cx = P + ((i + 0.5) / points.length) * (W - 2 * P) - barW / 2;
         const barH = Math.max(1, (Math.abs(d) / absMax) * (midY - P));
         const y = d >= 0 ? midY - barH : midY;
-        return svgEl('rect', {
-          class: d >= 0 ? 'trend-bar-pos' : 'trend-bar-neg',
+        const anchor = points[i]?.anchor;
+        const hasAnchor = Number.isInteger(anchor) && anchor >= 0;
+        const bar = svgEl('rect', {
+          class: `${d >= 0 ? 'trend-bar-pos' : 'trend-bar-neg'}${hasAnchor ? ' trend-bar-clickable' : ''}`,
           x: cx.toFixed(1), y: y.toFixed(1), width: barW.toFixed(1), height: barH.toFixed(1), rx: '0.8',
-        }, [svgEl('title', {}, [document.createTextNode(`#${i + 1}: ${d >= 0 ? '+' : ''}${count(d)}`)])]);
+          ...(hasAnchor ? { 'data-anchor-step': String(anchor) } : {}),
+        }, [svgEl('title', {}, [document.createTextNode(`#${i + 1}: ${d >= 0 ? '+' : ''}${count(d)}${hasAnchor ? ` · #${anchor}` : ''}`)])]);
+        if (hasAnchor) bar.addEventListener('click', () => { void jumpToAuditStep(anchor); });
+        return bar;
       });
       const zeroLine = svgEl('line', { class: 'trend-zero', x1: P, x2: W - P, y1: midY, y2: midY });
       svg.replaceChildren(zeroLine, ...bars, ...markerEls);
@@ -733,7 +775,20 @@ function renderContextComposition(composition) {
         class: 'trend-line',
         d: `M${x(0)} ${y(points[0].inputTokens)}` + points.slice(1).map((p, i) => `L${x(i + 1)} ${y(p.inputTokens)}`).join(''),
       });
-      svg.replaceChildren(...markerEls, path);
+      const pointHits = points.map((p, i) => {
+        const anchor = p?.anchor;
+        if (!Number.isInteger(anchor) || anchor < 0) return null;
+        const circle = svgEl('circle', {
+          class: 'trend-point-hit',
+          cx: String(x(i)),
+          cy: Number(y(p.inputTokens)).toFixed(1),
+          r: '4',
+          'data-anchor-step': String(anchor),
+        }, [svgEl('title', {}, [document.createTextNode(`#${i + 1}: ${count(p.inputTokens)} · #${anchor}`)])]);
+        circle.addEventListener('click', () => { void jumpToAuditStep(anchor); });
+        return circle;
+      }).filter(Boolean);
+      svg.replaceChildren(...markerEls, path, ...pointHits);
     }
   }
 
@@ -792,11 +847,49 @@ async function loadAudit(force = false) {
   }
 }
 
-function jumpToAuditStep(stepIndex) {
+const AUDIT_OP_META = {
+  read: ['auditOpRead', 'reads'],
+  edit: ['auditOpEdit', 'edits'],
+  write: ['auditOpWrite', 'writes'],
+  search: ['auditOpSearch', 'searches'],
+};
+
+function shortAuditModel(name) {
+  return typeof name === 'string'
+    ? name.replace(/^(?:Google\s+)?(?:Gemini\s+\d+(?:\.\d+)?\s+|Anthropic\s+)/i, '').trim()
+    : '';
+}
+
+function renderSpikeBadges(meta, spike) {
+  if (!spike || typeof spike !== 'object') return;
+  let causeText = '';
+  if (spike.cause === 'model-switch') {
+    causeText = t('auditSpikeSwitch', { from: shortAuditModel(spike.fromModel), to: shortAuditModel(spike.toModel) });
+  } else if (spike.cause === 'idle-gap' && Number.isFinite(spike.idleSeconds)) {
+    causeText = t('auditSpikeIdle', { dur: language.elapsed(spike.idleSeconds) });
+  } else if (spike.cause === 'post-compaction') {
+    causeText = t('auditSpikePostCompact');
+  } else if (spike.cause === 'uncached' && Number.isFinite(spike.uncachedTokens)) {
+    causeText = t('auditSpikeUncached', { tokens: compact(spike.uncachedTokens) });
+  }
+  if (causeText) meta.append(Object.assign(document.createElement('span'), { className: 'audit-badge is-warn', textContent: causeText }));
+  if (spike.kind === 'cache-miss' && spike.cause !== 'uncached' && Number.isFinite(spike.uncachedTokens) && spike.uncachedTokens > 0) {
+    meta.append(Object.assign(document.createElement('span'), { className: 'audit-badge is-warn', textContent: t('auditSpikeUncached', { tokens: compact(spike.uncachedTokens) }) }));
+  }
+}
+
+async function jumpToAuditStep(stepIndex) {
+  if (!Number.isInteger(stepIndex)) return;
+  const wasOpen = auditOpen;
+  auditOpen = true;
   highlightedStepIndex = stepIndex;
   auditTab = 'steps';
   auditStepFilter = 'all';
-  renderAuditSection();
+  if (!wasOpen || !auditData || auditConvId !== activeConversationId() || auditLoading) {
+    await loadAudit(false);
+  } else {
+    renderAuditSection();
+  }
   const target = document.querySelector(`#audit-steps-list [data-step-index="${stepIndex}"]`);
   target?.scrollIntoView({ block: 'nearest' });
 }
@@ -828,6 +921,14 @@ function renderAuditSection() {
   hidden('audit-status', true);
   if (!auditData) return;
 
+  const spikesBtn = $('audit-filter-spikes');
+  if (spikesBtn) {
+    const spikeCount = Number.isInteger(auditData.spikeCount)
+      ? auditData.spikeCount
+      : (Array.isArray(auditData.steps) ? auditData.steps.filter(s => s?.spike || (Array.isArray(s?.categories) && s.categories.includes('spikes'))).length : 0);
+    spikesBtn.textContent = spikeCount > 0 ? t('auditFilterSpikesCount', { n: smallCount(spikeCount) }) : t('auditFilterSpikes');
+  }
+
   if (auditTab === 'files') {
     const pane = $('audit-pane-files');
     const files = Array.isArray(auditData.files) ? auditData.files : [];
@@ -835,14 +936,18 @@ function renderAuditSection() {
       pane.replaceChildren(Object.assign(document.createElement('div'), { className: 'audit-status', textContent: t('auditEmptyFiles') }));
     } else {
       pane.replaceChildren(...files.slice(0, 120).map(f => {
-        const row = document.createElement('div'); row.className = 'audit-row';
+        const isThrashing = Boolean(f.thrashing || f.edits >= 5);
+        const row = document.createElement('div'); row.className = `audit-row${isThrashing ? ' is-warn' : ''}`;
         const top = document.createElement('div'); top.className = 'audit-row-top';
         const title = Object.assign(document.createElement('span'), { className: 'audit-row-title', textContent: f.name });
         setAttr(title, 'title', sanitizeDisplayPath(f.path));
         const opBadges = document.createElement('span'); opBadges.className = 'audit-row-meta';
+        if (isThrashing) opBadges.append(Object.assign(document.createElement('span'), { className: 'audit-badge is-warn', textContent: t('auditThrashingBadge') }));
         for (const op of f.ops || []) {
-          const key = op === 'read' ? 'auditOpRead' : op === 'edit' ? 'auditOpEdit' : op === 'write' ? 'auditOpWrite' : 'auditOpSearch';
-          opBadges.append(Object.assign(document.createElement('span'), { className: 'audit-badge', textContent: t(key) }));
+          const [key, countField] = AUDIT_OP_META[op] || ['auditOpSearch', 'searches'];
+          const opCount = countField && Number.isInteger(f[countField]) ? f[countField] : 0;
+          const label = opCount > 0 ? `${t(key)} ×${count(opCount)}` : t(key);
+          opBadges.append(Object.assign(document.createElement('span'), { className: 'audit-badge', textContent: label }));
         }
         top.append(title, opBadges);
         const meta = document.createElement('div'); meta.className = 'audit-row-meta';
@@ -865,7 +970,8 @@ function renderAuditSection() {
       pane.replaceChildren(Object.assign(document.createElement('div'), { className: 'audit-status', textContent: t('auditEmptyCommands') }));
     } else {
       pane.replaceChildren(...cmds.slice(0, 120).map(c => {
-        const row = document.createElement('div'); row.className = 'audit-row';
+        const heavyCmd = Number.isInteger(c.outputTokens) && c.outputTokens >= 4000;
+        const row = document.createElement('div'); row.className = `audit-row${heavyCmd ? ' is-warn' : ''}`;
         const top = document.createElement('div'); top.className = 'audit-row-top';
         const cmdEl = Object.assign(document.createElement('span'), { className: 'audit-row-title', textContent: c.command });
         setAttr(cmdEl, 'title', c.command + (c.cwd ? `\ncwd: ${sanitizeDisplayPath(c.cwd)}` : ''));
@@ -874,6 +980,9 @@ function renderAuditSection() {
         badge.textContent = c.exitCode !== null ? t('auditExitCode', { code: c.exitCode }) : (c.status === 'RUNNING' ? t('auditRunning') : '—');
         top.append(cmdEl, badge);
         const meta = document.createElement('div'); meta.className = 'audit-row-meta';
+        if (Number.isInteger(c.outputTokens) && c.outputTokens >= 1000) {
+          meta.append(Object.assign(document.createElement('span'), { className: `audit-badge${heavyCmd ? ' is-warn' : ''}`, textContent: t('auditCommandTokens', { tokens: compact(c.outputTokens) }) }));
+        }
         if (c.durationMs !== null) meta.append(Object.assign(document.createElement('span'), { textContent: language.elapsed(c.durationMs / 1000) }));
         if (c.cwd) meta.append(Object.assign(document.createElement('span'), { textContent: sanitizeDisplayPath(c.cwd).split('/').at(-1) || '' }));
         const link = Object.assign(document.createElement('button'), { type: 'button', className: 'audit-step-link', textContent: `S${c.stepIndex}` });
@@ -891,11 +1000,12 @@ function renderAuditSection() {
     const allSteps = Array.isArray(auditData.steps) ? auditData.steps : [];
     const filtered = auditStepFilter === 'all' ? allSteps : allSteps.filter(s => Array.isArray(s.categories) && s.categories.includes(auditStepFilter));
     if (!filtered.length) {
-      list.replaceChildren(Object.assign(document.createElement('div'), { className: 'audit-status', textContent: t('auditEmptySteps') }));
+      list.replaceChildren(Object.assign(document.createElement('div'), { className: 'audit-status', textContent: auditStepFilter === 'spikes' ? t('auditEmptySpikes') : t('auditEmptySteps') }));
     } else {
       list.replaceChildren(...filtered.slice(-200).reverse().map(s => {
+        const hasSpike = Boolean(s.spike || (Array.isArray(s.categories) && s.categories.includes('spikes')));
         const row = document.createElement('div');
-        row.className = `audit-row${highlightedStepIndex === s.index ? ' is-highlighted' : ''}`;
+        row.className = `audit-row${highlightedStepIndex === s.index ? ' is-highlighted' : ''}${hasSpike ? ' is-warn' : ''}`;
         row.dataset.stepIndex = String(s.index);
         const top = document.createElement('div'); top.className = 'audit-row-top';
         const lbl = Object.assign(document.createElement('span'), { className: 'audit-row-title', textContent: `#${s.index} · ${s.label || s.type}` });
@@ -905,6 +1015,7 @@ function renderAuditSection() {
         const deltaEl = Object.assign(document.createElement('span'), { className: `audit-badge ${s.contextDeltaTokens < 0 ? 'is-add' : ''}`, textContent: deltaText });
         top.append(lbl, deltaEl);
         const meta = document.createElement('div'); meta.className = 'audit-row-meta';
+        renderSpikeBadges(meta, s.spike);
         meta.append(Object.assign(document.createElement('span'), { textContent: s.type }));
         if (s.model) meta.append(Object.assign(document.createElement('span'), { textContent: s.model }));
         if (s.thinkingTokens > 0) meta.append(Object.assign(document.createElement('span'), { textContent: `T:${compact(s.thinkingTokens)}` }));
@@ -1244,34 +1355,42 @@ function renderInsightsView() {
   const svg7d = $('insights-7d-svg');
   const days7 = Array.isArray(insightsData.last7Days) ? insightsData.last7Days : [];
   if (svg7d && days7.length) {
-    const NS = 'http://www.w3.org/2000/svg', W = 280, H = 56, P = 4;
+    const NS = 'http://www.w3.org/2000/svg', P = 6;
+    const W = Math.max(280, Math.round(svg7d.clientWidth || (svg7d.closest('.widget')?.clientWidth || 322) - 42));
+    const H = Math.max(64, Math.round(svg7d.clientHeight || (W >= 760 ? 96 : 76)));
+    svg7d.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    const topPad = 6, labelH = 16, maxBarH = Math.max(20, H - labelH - topPad);
     const maxTok = Math.max(1, ...days7.map(d => d.totalTokens || 0));
     const maxCost = Math.max(0.01, ...days7.map(d => d.estimatedCostUsd || 0));
     const slotW = (W - 2 * P) / days7.length;
     const bars = [];
     for (let i = 0; i < days7.length; i++) {
-      const d = days7[i], x0 = P + i * slotW + 2;
-      const bw = Math.max(4, (slotW - 6) * 0.58);
-      const cw = Math.max(3, (slotW - 6) * 0.34);
-      const th = Math.max(1, ((d.totalTokens || 0) / maxTok) * (H - 16));
-      const ch = d.estimatedCostUsd ? Math.max(1, (d.estimatedCostUsd / maxCost) * (H - 16)) : 0;
+      const d = days7[i];
+      const bw = Math.min(28, Math.max(6, (slotW - 10) * 0.56));
+      const cw = Math.min(18, Math.max(4, (slotW - 10) * 0.32));
+      const gap = 3;
+      const th = Math.max(1, ((d.totalTokens || 0) / maxTok) * maxBarH);
+      const ch = d.estimatedCostUsd ? Math.max(1, (d.estimatedCostUsd / maxCost) * maxBarH) : 0;
+      const groupW = ch > 0 ? bw + gap + cw : bw;
+      const x0 = P + i * slotW + Math.max(0, (slotW - groupW) / 2);
       const g = document.createElementNS(NS, 'g');
       const tip = document.createElementNS(NS, 'title');
       tip.textContent = `${d.date}: ${compact(d.totalTokens)} tok · ${d.sessions} sess · ${d.estimatedCostUsd !== null ? formatUsd(d.estimatedCostUsd) + ' (' + t('estimatedBadge') + ')' : '—'}`;
       g.append(tip);
       const r1 = document.createElementNS(NS, 'rect');
-      r1.setAttribute('class', 'bar-tok'); r1.setAttribute('x', x0.toFixed(1)); r1.setAttribute('y', (H - 12 - th).toFixed(1));
-      r1.setAttribute('width', bw.toFixed(1)); r1.setAttribute('height', th.toFixed(1)); r1.setAttribute('rx', '1.5');
+      r1.setAttribute('class', 'bar-tok'); r1.setAttribute('x', x0.toFixed(1)); r1.setAttribute('y', (H - labelH - th).toFixed(1));
+      r1.setAttribute('width', bw.toFixed(1)); r1.setAttribute('height', th.toFixed(1)); r1.setAttribute('rx', '3');
       g.append(r1);
       if (ch > 0) {
         const r2 = document.createElementNS(NS, 'rect');
-        r2.setAttribute('class', 'bar-cost'); r2.setAttribute('x', (x0 + bw + 2).toFixed(1)); r2.setAttribute('y', (H - 12 - ch).toFixed(1));
-        r2.setAttribute('width', cw.toFixed(1)); r2.setAttribute('height', ch.toFixed(1)); r2.setAttribute('rx', '1.5');
+        r2.setAttribute('class', 'bar-cost'); r2.setAttribute('x', (x0 + bw + gap).toFixed(1)); r2.setAttribute('y', (H - labelH - ch).toFixed(1));
+        r2.setAttribute('width', cw.toFixed(1)); r2.setAttribute('height', ch.toFixed(1)); r2.setAttribute('rx', '3');
         g.append(r2);
       }
       const lbl = document.createElementNS(NS, 'text');
-      lbl.setAttribute('x', (x0 + bw / 2).toFixed(1)); lbl.setAttribute('y', String(H - 1));
-      lbl.setAttribute('font-size', '7'); lbl.setAttribute('fill', 'currentColor'); lbl.setAttribute('opacity', '0.65');
+      lbl.setAttribute('x', (P + (i + 0.5) * slotW).toFixed(1)); lbl.setAttribute('y', String(H - 3));
+      lbl.setAttribute('text-anchor', 'middle');
+      lbl.setAttribute('font-size', '10'); lbl.setAttribute('fill', 'currentColor'); lbl.setAttribute('opacity', '0.68');
       lbl.textContent = d.date.slice(5);
       g.append(lbl);
       bars.push(g);
@@ -1279,6 +1398,17 @@ function renderInsightsView() {
     svg7d.replaceChildren(...bars);
     const total7 = days7.reduce((n, d) => n + (d.totalTokens || 0), 0);
     text('insights-7d-meta', `${compact(total7)} tok`);
+    if (!svg7d._agObserved && typeof ResizeObserver === 'function') {
+      svg7d._agObserved = true;
+      let lastW = W;
+      new ResizeObserver(() => {
+        const nextW = Math.round(svg7d.clientWidth || 0);
+        if (nextW > 0 && Math.abs(nextW - lastW) > 4) {
+          lastW = nextW;
+          renderInsightsView();
+        }
+      }).observe(svg7d);
+    }
   }
 
   // Activity heatmap
@@ -1440,7 +1570,7 @@ function render() {
   if (panelSpot) {
     text('panel-group-name', group ? groupLabel(group) : '—');
     hidden('panel-active-group', !group);
-    const pace = group ? language.groupQuotaPace(group, now) : null;
+    const pace = group ? language.groupQuotaPace(group, now, { dailyWorkHours: snapshot?.usage?.dailyWorkHours }) : null;
     const badge = $('panel-quota-pace');
     if (badge) {
       hidden('panel-quota-pace', !pace);
@@ -1602,6 +1732,9 @@ function render() {
   $('context-summary').textContent=hasCapacity?t('contextUsed',{used:contextPct,remaining:Math.round(context.remainingFraction*100)}):(speed?.archivedFallback&&Number.isSafeInteger(context?.usedTokens)?`${compact(context.usedTokens)} ${tokUnit(context.usedTokens)}`:t('contextUnknown'));
   setTip($('context-summary'),overWindowTip||null);
   $('context-tokens').textContent=context?t('contextTokens',{used:compact(context.usedTokens),max:context.maxTokens===null?'—':compact(context.maxTokens)}):'—';
+  const showRem=hasCapacity&&Number.isSafeInteger(context?.remainingTokens)&&speed?.compactionState!=='compacting';
+  hidden('context-remaining',!showRem);
+  if(showRem)text('context-remaining',`· ${t('contextRemainingShort',{remaining:compact(context.remainingTokens)})}`);
   $('context-model').textContent=context?.model||speed?.model||'—';
   hidden('context-audit-toggle',!(activeConversationId()||speed?.conversationId));
   const roundsPill=$('context-rounds-pill'),stepsDrawer=$('context-steps-drawer');
@@ -1969,7 +2102,7 @@ function render() {
   usageDashboard?.update(snapshot.usage||null);
   $('connection-dot').title = t(snapshot.connection === 'live'?'live':snapshot.connection === 'stale'?'stale':'offline');
   const timestamp = snapshot.quotaUpdatedAt ? new Date(snapshot.quotaUpdatedAt).toLocaleTimeString(language.language,{hour12:false}) : null;
-  $('health-note').textContent = (collectionProcessing?t('collectionProcessingReason'):collectionLimited?t('collectionReason'):language.errorMessage(snapshot.error||snapshot.sessionError)) || (timestamp ? t('health',{time:timestamp}) : t('firstUpdate'));
+  $('health-note').textContent = (collectionProcessing?t('collectionProcessingReason'):collectionLimited?t(snapshot.collection?.reason?'collectionBackgroundFailed':'collectionReason'):language.errorMessage(snapshot.error||snapshot.sessionError)) || (timestamp ? t('health',{time:timestamp}) : t('firstUpdate'));
   $('health-note').classList.toggle('warning', snapshot.connection !== 'live' || !!snapshot.sessionError || collectionLimited);
   renderIntegrationNote();
   updateCountdowns();

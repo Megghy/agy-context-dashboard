@@ -93,3 +93,20 @@ test('an accidentally asynchronous ownership predicate cannot authorize delegate
   usage.request(account,id,raw,{knownIds:['22222222-2222-2222-2222-222222222222']});
   await usage.idle();assert.equal(calls,0);assert.equal(usage.tasks.size,0);
 });
+
+test('snapshot with quotaFetch=false skips GetUserStatus and RetrieveUserQuotaSummary and clears cached quota',async t=>{
+  const {store,state,client}=fixture(t);
+  store.serverPid=1;
+  client.discover=async()=>({pid:1});
+  store.quota=[{id:'gemini',windows:{}}];store.quotaAt=Date.now();store.accountCredits={available:10};
+  client.call=async method=>{state.calls.push(method);return {};};
+  const snap=await store.snapshot({conversationId:null,quotaFetch:false,selectLatest:false});
+  assert.deepEqual(state.calls,[]);
+  assert.equal(snap.connection,'live');
+  assert.equal(snap.error,null);
+  assert.deepEqual(snap.groups,[]);
+  assert.equal(snap.quotaUpdatedAt,null);
+  assert.equal(store.quota,null);
+  assert.equal(store.quotaAt,0);
+  assert.equal(store.accountCredits,null);
+});

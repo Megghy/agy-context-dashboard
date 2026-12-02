@@ -434,3 +434,61 @@ test('MetricsStore.snapshot propagates orchestratorSettings and invalidates cach
   assert.equal(second.speed.orchestrator.source, 'settings');
   assert.equal(second.speed.orchestrator.planner.model, 'Gemini 4 Neon (High)');
 });
+
+test('identical planner and executor orchestratorSettings do not falsely mark single-agent trajectories as orchestrator (#140)', () => {
+  const identicalSettings = {
+    orchestratorModel: 'Gemini 4 Neon (Medium)',
+    orchestratorExecutorModel: 'Gemini 4 Neon (Medium)',
+  };
+
+  // 1. Single-agent trajectory with identical planner/executor settings must return orchestrator: null
+  const singleAgent = trajectoryMetrics({
+    trajectory: {
+      cascadeId: coord,
+      steps: [{ type: 'USER_INPUT' }, { type: 'PLANNER_RESPONSE', plannerResponse: { response: 'done' } }],
+      generatorMetadata: [
+        { stepIndices: [1], chatModel: { model: 'MODEL_PLACEHOLDER_M533', streamingDuration: '1s', usage: { responseId: 'same1', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 1000, outputTokens: 100 } } },
+      ],
+    },
+  }, null, { orchestratorSettings: identicalSettings });
+  assert.equal(singleAgent.orchestrator, null);
+
+  // 2. Same model family with distinct thinking efforts still detects settings-based Orchestrator pair
+  const distinctEffort = trajectoryMetrics({
+    trajectory: {
+      cascadeId: coord,
+      steps: [{ type: 'USER_INPUT' }, { type: 'PLANNER_RESPONSE', plannerResponse: { response: 'plan' } }],
+      generatorMetadata: [
+        { stepIndices: [1], chatModel: { model: 'MODEL_PLACEHOLDER_M532', streamingDuration: '1s', usage: { responseId: 'diff1', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 1000, outputTokens: 100 } } },
+      ],
+    },
+  }, null, {
+    orchestratorSettings: {
+      orchestratorModel: 'Gemini 4 Neon (High)',
+      orchestratorExecutorModel: 'Gemini 4 Neon (Medium)',
+    },
+  });
+  assert.equal(distinctEffort.orchestrator?.detected, true);
+  assert.equal(distinctEffort.orchestrator?.source, 'settings');
+  assert.equal(distinctEffort.orchestrator?.configuredPlanner, 'Gemini 4 Neon (High)');
+  assert.equal(distinctEffort.orchestrator?.configuredExecutor, 'Gemini 4 Neon (Medium)');
+
+  // 3. Explicit exit_plan_mode in trajectory still detects trajectory-based Orchestrator even with identical settings
+  const explicitExit = trajectoryMetrics({
+    trajectory: {
+      cascadeId: coord,
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', plannerResponse: { toolCalls: [{ name: 'exit_plan_mode' }] } },
+        { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', plannerResponse: { response: 'done' } },
+      ],
+      generatorMetadata: [
+        { stepIndices: [1], chatModel: { model: 'MODEL_PLACEHOLDER_M533', streamingDuration: '1s', usage: { responseId: 'ex1', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 2000, outputTokens: 200 } } },
+        { stepIndices: [2], chatModel: { model: 'MODEL_PLACEHOLDER_M533', streamingDuration: '1s', usage: { responseId: 'ex2', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 2500, cacheReadTokens: 2000, outputTokens: 150 } } },
+      ],
+    },
+  }, null, { orchestratorSettings: identicalSettings });
+  assert.equal(explicitExit.orchestrator?.detected, true);
+  assert.equal(explicitExit.orchestrator?.source, 'trajectory');
+  assert.equal(explicitExit.orchestrator?.switched, true);
+});

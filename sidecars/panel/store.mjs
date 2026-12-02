@@ -389,9 +389,12 @@ export class MetricsStore {
     return run;
   }
 
-  async snapshot({ conversationId, force = false, quotaRefresh = false, selectLatest = true, contextDetail = false, orchestratorSettings = undefined } = {}) {
+  async snapshot({ conversationId, force = false, quotaRefresh = false, quotaFetch = true, selectLatest = true, contextDetail = false, orchestratorSettings = undefined } = {}) {
     const effectiveOrch = orchestratorSettings !== undefined ? orchestratorSettings : this.orchestratorSettings;
     let connection = 'live', error = null, speed = null, sessionError = null, collection = null;
+    if (quotaFetch === false) {
+      this.quota = null; this.quotaAt = 0; this.accountCredits = null;
+    }
     try {
       if (!this.owned()) throw new Error('后台已重新连接，请等待刷新');
       const server = await this.client.discover();
@@ -399,8 +402,10 @@ export class MetricsStore {
       if (server.pid !== this.serverPid) {
         this.epoch++; this.background?.reset();this.delegated.reset();this.transcripts?.reset(); this.quota = null; this.quotaAt = 0; this.modelCatalog = []; this.accountCredits = null; this.tokenBase = null; this.tokenBaseAt = 0; this.tokenBaseFailedAt = 0; this.hostContextCache.clear(); this.hostContextFailedAt.clear(); this.archivedCache.clear(); this.sessions.clear(); this.identity = null; this.summaries = []; this.summariesAt = 0; this.serverPid = server.pid;this.clearUsagePersistenceErrors();
       }
-      try { await this.refreshQuota(force || quotaRefresh); }
-      catch (e) { connection = this.quota ? 'stale' : 'offline'; error = e.message; }
+      if (quotaFetch !== false) {
+        try { await this.refreshQuota(force || quotaRefresh); }
+        catch (e) { connection = this.quota ? 'stale' : 'offline'; error = e.message; }
+      }
       let summaries = this.summaries;
       // The inline composer already supplies its exact ID. Enumerating every
       // conversation first adds unrelated RPC latency to a route transition.
@@ -474,8 +479,9 @@ export class MetricsStore {
           cacheRead: speed.tokens.cachedTokens ?? speed.counts?.cacheRead ?? 0,
           cacheWrite: speed.tokens.cacheWriteTokens ?? speed.counts?.cacheWrite ?? 0,
           output: speed.tokens.outputTokens ?? speed.counts?.output ?? 0,
+          requests: speed.tokens.measuredRequests ?? speed.requests ?? 0,
         },
-      });
+      }, { date: speed.lastActiveAt || undefined });
       if (est.hasPriced) speed = { ...speed, estimatedCost: est };
     }
     if (speed?.taskUsage) {

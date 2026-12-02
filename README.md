@@ -1,3 +1,5 @@
+有问题可以联系：weiyu9484@gmail.com
+
 <div align="center">
 
 <img src="docs/assets/hero-zh.png?v=1.0.1" width="100%" alt="Antigravity Dashboard：生成速度、Token 缓存、剩余额度与上下文控件，就在输入框旁。">
@@ -16,6 +18,9 @@
 [看看效果](#看看效果) · [IDE](#antigravity-ide) · [CLI](#antigravity-cli-状态栏) · [开始安装](#安装) · [启用与停用](#可插拔) · [开源致谢](#宿主界面汉化与开源致谢) · [常见问题](#常见问题) · [English](README.en.md)
 
 </div>
+
+> [!NOTE]
+> **项目定位**：本项目专注于 Antigravity（`agy`）的上下文管理，核心围绕额度监控、上下文构成与 `compact`（压缩）能力。后续将重点探索合规的 Context Harness 工程化优化（严格遵守官方政策，不篡改宿主应用），不会把主要精力放在主题皮肤、自定义配色等纯外观功能设计上。
 
 > [!TIP]
 > - **三语言界面 + 一键宿主汉化**：插件支持 `English / 简体中文 / 繁體中文`；侧栏顶部 `汉` 按钮可无侵入实时汉化 Antigravity 桌面宿主，不改 `app.asar`，关闭即还原。
@@ -314,6 +319,16 @@ Antigravity Dashboard 源码使用 [MIT](LICENSE) 许可证。项目不分发 An
 ## App 手动更新
 
 在 **上下文详情 → 右下角「检查更新」** 中手动检查稳定发行版。更新器只更新 App 插件，校验官方包与 SHA-256，保留设置和用量记录；安装完成后可重新加载插件。失败或中断时保留回滚与恢复材料。IDE 和 CLI 仍使用各自安装方式。[校验、恢复及边界说明](docs/UPDATES.md)。
+
+## Star History
+
+<a href="https://www.star-history.com/#wycocoyu/agy-context-dashboard&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=wycocoyu/agy-context-dashboard&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=wycocoyu/agy-context-dashboard&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=wycocoyu/agy-context-dashboard&type=date&legend=top-left" />
+ </picture>
+</a>
 
 ---
 

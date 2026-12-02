@@ -271,7 +271,11 @@ export class TranscriptReader {
   entry.error=null;
   const handle=await open(file,'r');
   try{
-   const opened=await handle.stat();if(opened.dev!==info.dev||opened.ino!==info.ino){entry.error='io-error';return;}
+   const opened=await handle.stat();
+   // Windows fs.stat(path) reports dev=0 while handle.stat() reports the NTFS
+   // volume serial; only enforce dev equality when both endpoints provide one.
+   const devMismatch=info.dev!==0&&opened.dev!==0&&opened.dev!==info.dev;
+   if(devMismatch||opened.ino!==info.ino){entry.error='io-error';return;}
    // A growing file may have been rewritten rather than appended. Verify the
    // first and most recently consumed chunks without caching their plaintext.
    if(changed){for(const anchor of s.anchors){const bytes=Buffer.alloc(anchor.length);const read=await handle.read(bytes,0,bytes.length,anchor.offset);

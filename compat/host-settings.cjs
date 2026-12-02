@@ -1,5 +1,5 @@
-// Injects an Antigrative Dashboard entry into Antigravity's native System Settings
-// sidebar and renders the full preferences panel inside Shadow DOM.
+// Injects an Antigrative Dashboard entry into Antigravity's main left sidebar
+// below Customizations and renders the full preferences panel inside Shadow DOM.
 module.exports = function createHostSettings({
   language,
   theme,
@@ -17,6 +17,9 @@ module.exports = function createHostSettings({
   stripMode,
   barPlacement,
   turnFooter,
+  sidebarDashboard,
+  quotaFetch,
+  panelUrl = '',
   version = '',
   allowNested = false,
   document: doc = document,
@@ -28,24 +31,32 @@ module.exports = function createHostSettings({
   }
 
   const STYLE_ID = 'ag-pulse-host-settings-style';
-  const NAV_TEST_ID = 'settings-nav-item-antigravity-pulse';
+  const NAV_TEST_ID = 'sidebar-nav-item-antigravity-pulse';
   const PRESET_SWATCHES = ['#315fc4', '#0284c7', '#7c3aed', '#16a34a', '#d97706', '#d97757'];
   const CHIP_NAMES = { speed: 'barChipSpeed', cache: 'barChipCache', quota: 'barChipQuota', context: 'barChipContext' };
   const t = (key, vars) => (typeof language?.t === 'function' ? language.t(key, vars) : key);
 
   let disposed = false;
   let active = false;
+  let activeTab = 'dashboard';
   let mountedSidebar = null;
+  let mountedNavContainer = null;
   let mountedContentPane = null;
-  let navWrap = null;
   let navBtn = null;
   let navLabelEl = null;
   let panelHost = null;
   let panelShadow = null;
   let panelStyleEl = null;
+  let workspaceBarEl = null;
+  let dashWrapEl = null;
+  let dashFrameEl = null;
+  let dashFrameSrc = '';
+  let settingsScrollEl = null;
   let panelRootEl = null;
   let panelThemeController = null;
   let sidebarClickHandler = null;
+  let windowPopstateHandler = null;
+  let windowKeydownHandler = null;
   let observer = null;
   let lastSig = '';
   let draggingChipId = null;
@@ -57,41 +68,92 @@ module.exports = function createHostSettings({
     const styleEl = doc.createElement('style');
     styleEl.id = STYLE_ID;
     styleEl.textContent = [
-      '.ag-pulse-settings-nav-wrap{margin:6px 8px 2px;padding-top:6px;border-top:1px solid rgba(128,128,128,.2);}',
-      '.ag-pulse-settings-nav-item{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:1.35;text-align:left;cursor:pointer;transition:background-color .12s ease;}',
-      '.ag-pulse-settings-nav-item:hover{background:rgba(128,128,128,.12);}',
-      '.ag-pulse-settings-nav-item[data-active="true"]{background:rgba(128,128,128,.18);font-weight:500;}',
-      '.ag-pulse-settings-nav-item:focus-visible{outline:2px solid currentColor;outline-offset:-2px;}',
-      '.ag-pulse-settings-nav-icon{width:15px;height:15px;flex:none;opacity:.85;}',
-      '.ag-pulse-settings-nav-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
-      '.ag-pulse-settings-nav-ver{margin-left:auto;font-size:11px;opacity:.6;font-variant-numeric:tabular-nums;flex:none;}',
-      '[data-testid="settings-sidebar"][data-ag-pulse-nav-active="true"] [data-testid^="settings-nav-item-"]:not([data-testid="settings-nav-item-antigravity-pulse"]){background:transparent !important;}',
+      '.ag-pulse-sidebar-nav-item{display:flex;align-items:center;gap:6px;width:100%;height:32px;padding:6px 8px;border:0;border-radius:8px;background:transparent;color:var(--secondary-foreground,inherit);font:inherit;font-size:14px;font-weight:400;line-height:20px;text-align:left;cursor:pointer;transition:background-color .12s ease,color .12s ease;}',
+      '.ag-pulse-sidebar-nav-item:hover{background:var(--sidebar-muted,rgba(128,128,128,.12));color:var(--foreground,inherit);}',
+      '.ag-pulse-sidebar-nav-item[data-active="true"]{background:var(--sidebar-muted,rgba(128,128,128,.18));color:var(--foreground,inherit);font-weight:500;}',
+      '.ag-pulse-sidebar-nav-item:focus-visible{outline:2px solid currentColor;outline-offset:-2px;}',
+      '.ag-pulse-sidebar-nav-icon{width:16px;height:16px;flex:none;opacity:.85;}',
+      '.ag-pulse-sidebar-nav-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.ag-pulse-sidebar-nav-ver{margin-left:auto;font-size:11px;opacity:.55;font-variant-numeric:tabular-nums;flex:none;}',
+      '[data-ag-pulse-nav-active="true"] [data-testid="sidebar-navigation-items"] > :not([data-testid="sidebar-nav-item-antigravity-pulse"]){background:transparent !important;}',
       '[data-ag-pulse-settings-active="true"] > :not([data-ag-pulse-settings-panel="true"]){display:none !important;}',
-      '[data-ag-pulse-settings-panel="true"]{display:block;width:100%;height:100%;overflow-y:auto;}',
+      '[data-ag-pulse-settings-panel="true"]{display:flex;flex-direction:column;width:100%;height:100%;overflow:hidden;background:var(--background,var(--pulse-background,transparent));}',
       '[data-ag-pulse-settings-panel="true"][hidden]{display:none !important;}',
     ].join('');
     doc.head.appendChild(styleEl);
   }
 
-  function directChildIn(container, descendant) {
-    let cur = descendant;
-    while (cur && cur.parentElement && cur.parentElement !== container) {
+  function findNavContainer() {
+    const customizations =
+      doc.querySelector?.('a[href="/customizations"]') ||
+      doc.querySelector?.('[href="/customizations"]') ||
+      null;
+    const navContainer =
+      customizations?.parentElement ||
+      doc.querySelector?.('[data-testid="sidebar-navigation-items"]') ||
+      null;
+    return { customizations, navContainer };
+  }
+
+  function findSidebarRoot(navContainer) {
+    let cur = navContainer;
+    for (let depth = 0; depth < 8 && cur; depth++) {
+      if (cur.getAttribute?.('role') === 'navigation') return cur;
       cur = cur.parentElement;
     }
-    return cur && cur.parentElement === container ? cur : null;
+    return navContainer;
+  }
+
+  function isResizerEl(el) {
+    const cls = typeof el?.className === 'string' ? el.className : '';
+    if (/\b(?:split-)?resizer\b|\bw-\[1px\]|\bw-0\b/.test(cls)) return true;
+    if (typeof el?.getBoundingClientRect === 'function') {
+      const rect = el.getBoundingClientRect();
+      if (rect && typeof rect.width === 'number' && rect.width <= 24) return true;
+    }
+    return false;
+  }
+
+  function pickContentSibling(siblings) {
+    const candidates = siblings.filter(el => !isResizerEl(el));
+    const pool = candidates.length > 0 ? candidates : siblings;
+    if (pool.some(el => typeof el?.getBoundingClientRect === 'function')) {
+      let best = null;
+      let bestWidth = -1;
+      for (const el of pool) {
+        const w = typeof el?.getBoundingClientRect === 'function' ? (el.getBoundingClientRect()?.width ?? -1) : -1;
+        if (w > bestWidth) {
+          bestWidth = w;
+          best = el;
+        }
+      }
+      if (best && bestWidth > 24) return best;
+    }
+    return pool.find(el => (el.children || []).length > 0) || pool[0];
   }
 
   function findContentPane(sidebar) {
     let cur = sidebar;
-    for (let depth = 0; depth < 5 && cur; depth++) {
+    for (let depth = 0; depth < 10 && cur; depth++) {
+      const parent = cur.parentElement;
+      if (!parent || parent === doc?.documentElement) break;
+      if (parent.getAttribute?.('data-testid') === 'sidebar-split') {
+        const siblings = Array.from(parent.children || parent.childNodes || []).filter(
+          el => el && el.nodeType === 1 && el !== cur && String(el.tagName || '').toUpperCase() !== 'STYLE'
+        );
+        if (siblings.length > 0) return pickContentSibling(siblings);
+      }
+      if (parent === doc?.body) break;
+      cur = parent;
+    }
+    cur = sidebar;
+    for (let depth = 0; depth < 6 && cur; depth++) {
       const parent = cur.parentElement;
       if (!parent || parent === doc?.documentElement) break;
       const siblings = Array.from(parent.children || parent.childNodes || []).filter(
         el => el && el.nodeType === 1 && el !== cur && String(el.tagName || '').toUpperCase() !== 'STYLE'
       );
-      if (siblings.length > 0) {
-        return siblings.find(el => (el.children || []).length > 0) || siblings[0];
-      }
+      if (siblings.length > 0) return pickContentSibling(siblings);
       if (parent === doc?.body) break;
       cur = parent;
     }
@@ -100,12 +162,23 @@ module.exports = function createHostSettings({
 
   function findNavClickKind(target, sidebar) {
     for (let cur = target; cur && cur !== sidebar; cur = cur.parentElement) {
-      if (cur === navBtn || cur === navWrap) return 'own';
+      if (cur === navBtn) return 'own';
       if (cur.nodeType !== 1) continue;
       const testId = cur.getAttribute?.('data-testid') || '';
       const tag = String(cur.tagName || '').toUpperCase();
       const role = cur.getAttribute?.('role') || '';
-      if (testId.startsWith('settings-nav-item-') || tag === 'BUTTON' || tag === 'A' || role === 'button' || role === 'tab') {
+      if (
+        tag === 'A' ||
+        tag === 'BUTTON' ||
+        role === 'button' ||
+        role === 'tab' ||
+        role === 'link' ||
+        role === 'listitem' ||
+        role === 'menuitem' ||
+        testId === 'conversation-row-sidebar' ||
+        testId === 'settings-button' ||
+        testId.startsWith('settings-nav-item-')
+      ) {
         return 'native';
       }
     }
@@ -122,7 +195,7 @@ module.exports = function createHostSettings({
     svg.setAttribute('stroke-linecap', 'round');
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
-    svg.setAttribute('class', 'ag-pulse-settings-nav-icon');
+    svg.setAttribute('class', 'ag-pulse-sidebar-nav-icon');
     const path = doc.createElementNS(SVG_NS, 'path');
     path.setAttribute('d', 'M1.5 8.5h2.7l1.8-4.5 2.5 8 1.9-4.8 1.3 1.3h2.8');
     svg.appendChild(path);
@@ -139,9 +212,21 @@ module.exports = function createHostSettings({
   function panelCss() {
     return [
       theme?.shadowCss?.() || '',
-      ':host{display:block;color-scheme:var(--pulse-scheme,dark);font-family:var(--pulse-font,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif);color:var(--pulse-foreground,#e1e3e7);font-size:13px;line-height:1.45;}',
+      ':host{display:flex;flex-direction:column;height:100%;overflow:hidden;color-scheme:var(--pulse-scheme,dark);font-family:var(--pulse-font,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif);color:var(--pulse-foreground,#e1e3e7);font-size:13px;line-height:1.45;}',
       '*{box-sizing:border-box;}button,input{font:inherit;}button{cursor:pointer;}',
-      '.hs-root{max-width:680px;padding:22px 26px 28px;display:flex;flex-direction:column;gap:16px;}',
+      '.hs-workspace-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;padding:8px 56px 8px 20px;border-bottom:1px solid var(--pulse-separator,rgba(255,255,255,.1));background:var(--pulse-background,transparent);flex:none;}',
+      '.hs-workspace-bar[hidden]{display:none !important;}',
+      '.hs-workspace-tabs{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:9px;background:var(--pulse-control,#383b3f);border:1px solid var(--pulse-separator,rgba(255,255,255,.08));}',
+      '.hs-workspace-tab{border:0;border-radius:7px;padding:5px 12px;background:transparent;color:var(--pulse-control-text,#c2c7d1);font-size:12px;font-weight:500;line-height:1.25;}',
+      '.hs-workspace-tab:hover{color:var(--pulse-foreground,#e1e3e7);}',
+      '.hs-workspace-tab[aria-selected="true"]{background:var(--pulse-selected,#444950);color:var(--pulse-foreground,#e1e3e7);font-weight:600;}',
+      '.hs-dash-wrap{flex:1;min-height:0;display:flex;flex-direction:column;}',
+      '.hs-dash-wrap[hidden]{display:none !important;}',
+      '.hs-dash-frame{width:100%;height:100%;border:0;flex:1;min-height:0;background:transparent;}',
+      '.hs-settings-scroll{flex:1;min-height:0;overflow-y:auto;}',
+      '.hs-settings-scroll[hidden]{display:none !important;}',
+      '.hs-root{max-width:720px;margin:0 auto;padding:28px 28px 36px;display:flex;flex-direction:column;gap:16px;}',
+      '.hs-settings-scroll[data-solo="true"] .hs-root{padding-top:48px;}',
       '.hs-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding-bottom:12px;border-bottom:1px solid var(--pulse-separator,rgba(255,255,255,.1));}',
       '.hs-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}',
       '.hs-title{margin:0;font-size:17px;font-weight:600;color:var(--pulse-foreground,#e1e3e7);}',
@@ -200,6 +285,8 @@ module.exports = function createHostSettings({
     if (stripMode?.error) return t('stripModeSaveFailed');
     if (barPlacement?.error) return t('barPlacementSaveFailed');
     if (turnFooter?.error) return t('turnFooterSaveFailed');
+    if (sidebarDashboard?.error) return t('sidebarDashboardSaveFailed');
+    if (quotaFetch?.error) return t('quotaFetchSaveFailed');
     if (quotaDisplay?.error) return t('quotaDisplaySaveFailed');
     if (speedStyle?.error) return t('styleSaveFailed');
     return '';
@@ -249,11 +336,41 @@ module.exports = function createHostSettings({
     void speedStyle?.choose?.('minimal');
     void barPlacement?.choose?.('inline');
     void turnFooter?.choose?.(true);
+    void sidebarDashboard?.choose?.(true);
+    void quotaFetch?.choose?.(true);
+  }
+
+  function resolvePanelBaseUrl() {
+    if (typeof panelUrl === 'string' && panelUrl) return panelUrl;
+    const auxFrame = doc?.querySelector?.('iframe[src^="plugin://antigravity-pulse--panel-"]');
+    return auxFrame?.getAttribute?.('src') || '';
+  }
+
+  function resolvePanelIframeUrl() {
+    const base = resolvePanelBaseUrl();
+    if (!base) return '';
+    const match = String(win?.location?.pathname || '').match(/\/c\/([0-9a-f-]{8,})/i);
+    const cid = match ? match[1] : '';
+    try {
+      const parsed = new URL(base, win?.location?.origin || 'https://127.0.0.1');
+      if (cid) parsed.searchParams.set('conversationId', cid);
+      else parsed.searchParams.delete('conversationId');
+      return parsed.toString();
+    } catch {
+      if (!cid) return base;
+      const sep = base.includes('?') ? '&' : '?';
+      return `${base}${sep}conversationId=${encodeURIComponent(cid)}`;
+    }
+  }
+
+  function canShowDashboard() {
+    return sidebarDashboard?.enabled !== false && Boolean(resolvePanelBaseUrl());
   }
 
   function ensurePanelHost() {
     if (!mountedContentPane || !mountedContentPane.isConnected) return false;
     if (panelHost && panelHost.parentElement === mountedContentPane) return true;
+    panelHost?.remove?.();
     if (panelThemeController) {
       panelThemeController.dispose?.();
       panelThemeController = null;
@@ -265,19 +382,40 @@ module.exports = function createHostSettings({
     panelHost.hidden = !active;
     mountedContentPane.appendChild(panelHost);
 
+    workspaceBarEl = doc.createElement('div');
+    workspaceBarEl.className = 'hs-workspace-bar';
+    workspaceBarEl.hidden = true;
+
+    dashWrapEl = doc.createElement('div');
+    dashWrapEl.className = 'hs-dash-wrap';
+    dashWrapEl.hidden = true;
+
+    dashFrameEl = doc.createElement('iframe');
+    dashFrameEl.className = 'hs-dash-frame';
+    dashFrameEl.setAttribute('data-ag-pulse-dashboard-frame', 'true');
+    dashFrameEl.setAttribute('sandbox', 'allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-storage-access-by-user-activation');
+    dashWrapEl.appendChild(dashFrameEl);
+    dashFrameSrc = '';
+
+    settingsScrollEl = doc.createElement('div');
+    settingsScrollEl.className = 'hs-settings-scroll';
+    panelRootEl = doc.createElement('div');
+    panelRootEl.className = 'hs-root';
+    settingsScrollEl.appendChild(panelRootEl);
+
     if (typeof panelHost.attachShadow === 'function') {
       panelShadow = panelHost.attachShadow({ mode: 'open' });
       panelStyleEl = doc.createElement('style');
       panelStyleEl.textContent = panelCss();
-      panelRootEl = doc.createElement('div');
-      panelRootEl.className = 'hs-root';
       panelShadow.appendChild(panelStyleEl);
-      panelShadow.appendChild(panelRootEl);
+      panelShadow.appendChild(workspaceBarEl);
+      panelShadow.appendChild(dashWrapEl);
+      panelShadow.appendChild(settingsScrollEl);
     } else {
       panelShadow = null;
-      panelRootEl = doc.createElement('div');
-      panelRootEl.className = 'hs-root';
-      panelHost.appendChild(panelRootEl);
+      panelHost.appendChild(workspaceBarEl);
+      panelHost.appendChild(dashWrapEl);
+      panelHost.appendChild(settingsScrollEl);
     }
 
     if (typeof theme?.attach === 'function') {
@@ -327,8 +465,59 @@ module.exports = function createHostSettings({
     parent.appendChild(row);
   }
 
+  function renderWorkspaceShell(effectiveTab, showTabs) {
+    if (workspaceBarEl) {
+      workspaceBarEl.hidden = !showTabs;
+      if (showTabs) {
+        const tabs = el('div', 'hs-workspace-tabs');
+        tabs.setAttribute('role', 'tablist');
+        const makeTab = (id, label) => {
+          const btn = el('button', 'hs-workspace-tab', label);
+          btn.type = 'button';
+          btn.setAttribute('role', 'tab');
+          btn.setAttribute('data-workspace-tab', id);
+          btn.setAttribute('aria-selected', String(effectiveTab === id));
+          btn.addEventListener('click', () => {
+            if (activeTab === id) return;
+            activeTab = id;
+            renderPanel(true);
+          });
+          return btn;
+        };
+        tabs.appendChild(makeTab('dashboard', t('workspaceTabDashboard')));
+        tabs.appendChild(makeTab('settings', t('workspaceTabSettings')));
+        const nodes = [tabs];
+        if (version) nodes.push(el('span', 'hs-ver', `v${version}`));
+        if (typeof workspaceBarEl.replaceChildren === 'function') {
+          workspaceBarEl.replaceChildren(...nodes);
+        } else {
+          while (workspaceBarEl.firstChild) workspaceBarEl.removeChild(workspaceBarEl.firstChild);
+          for (const child of nodes) workspaceBarEl.appendChild(child);
+        }
+      }
+    }
+    if (dashWrapEl) {
+      const showDash = showTabs && effectiveTab === 'dashboard';
+      dashWrapEl.hidden = !showDash;
+      if (showDash && dashFrameEl) {
+        const nextSrc = resolvePanelIframeUrl();
+        if (nextSrc && nextSrc !== dashFrameSrc) {
+          dashFrameSrc = nextSrc;
+          dashFrameEl.setAttribute('src', nextSrc);
+          dashFrameEl.src = nextSrc;
+        }
+      }
+    }
+    if (settingsScrollEl) {
+      settingsScrollEl.hidden = showTabs && effectiveTab === 'dashboard';
+      settingsScrollEl.setAttribute('data-solo', String(!showTabs));
+    }
+  }
+
   function renderPanel(force = false) {
     if (disposed || !panelRootEl) return;
+    const showTabs = canShowDashboard();
+    const effectiveTab = showTabs ? (activeTab === 'settings' ? 'settings' : 'dashboard') : 'settings';
     const order = barPrefs?.order || ['speed', 'cache', 'quota', 'context'];
     const hiddenArr = barPrefs?.hidden || [];
     const hiddenSet = new Set(hiddenArr);
@@ -339,6 +528,8 @@ module.exports = function createHostSettings({
     const sig = JSON.stringify([
       language?.language,
       version,
+      showTabs,
+      effectiveTab,
       order,
       hiddenArr,
       ctxMode,
@@ -354,11 +545,14 @@ module.exports = function createHostSettings({
       stripMode?.mode,
       barPlacement?.placement,
       turnFooter?.enabled,
+      sidebarDashboard?.enabled,
+      quotaFetch?.enabled,
       err,
     ]);
     if (!force && sig === lastSig) return;
     lastSig = sig;
     panelHost?.setAttribute?.('lang', language?.language || 'en');
+    renderWorkspaceShell(effectiveTab, showTabs);
 
     // Header
     const head = el('header', 'hs-head');
@@ -455,6 +649,29 @@ module.exports = function createHostSettings({
         },
       ])
     );
+    if (resolvePanelBaseUrl()) {
+      addRow(
+        secCore,
+        t('sidebarDashboard'),
+        segGroup(t('sidebarDashboard'), [
+          {
+            label: t('sidebarDashboardOn'),
+            attrs: { 'data-sidebar-dashboard-choice': 'true' },
+            active: sidebarDashboard?.enabled !== false,
+            failed: Boolean(sidebarDashboard?.error && sidebarDashboard?.enabled !== false),
+            onClick: () => void sidebarDashboard?.choose?.(true),
+          },
+          {
+            label: t('sidebarDashboardOff'),
+            attrs: { 'data-sidebar-dashboard-choice': 'false' },
+            active: sidebarDashboard?.enabled === false,
+            failed: Boolean(sidebarDashboard?.error && sidebarDashboard?.enabled === false),
+            onClick: () => void sidebarDashboard?.choose?.(false),
+          },
+        ]),
+        t('sidebarDashboardHint')
+      );
+    }
 
     // Section 2: Appearance & Bar Colors
     const secTheme = el('section', 'hs-section');
@@ -762,6 +979,27 @@ module.exports = function createHostSettings({
     );
     addRow(
       secBar,
+      t('quotaFetch'),
+      segGroup(t('quotaFetch'), [
+        {
+          label: t('quotaFetchOff'),
+          attrs: { 'data-quota-fetch-choice': 'false' },
+          active: quotaFetch?.enabled === false,
+          failed: Boolean(quotaFetch?.error && quotaFetch?.enabled === false),
+          onClick: () => void quotaFetch?.choose?.(false),
+        },
+        {
+          label: t('quotaFetchOn'),
+          attrs: { 'data-quota-fetch-choice': 'true' },
+          active: quotaFetch?.enabled !== false,
+          failed: Boolean(quotaFetch?.error && quotaFetch?.enabled !== false),
+          onClick: () => void quotaFetch?.choose?.(true),
+        },
+      ]),
+      t('quotaFetchHint')
+    );
+    addRow(
+      secBar,
       t('speedStyle'),
       segGroup(t('speedStyle'), [
         {
@@ -813,6 +1051,7 @@ module.exports = function createHostSettings({
     if (disposed || !mountedSidebar || !mountedSidebar.isConnected) return;
     mountedContentPane = findContentPane(mountedSidebar);
     if (!mountedContentPane || !ensurePanelHost()) return;
+    if (!active) activeTab = canShowDashboard() ? 'dashboard' : 'settings';
     active = true;
     if (mountedSidebar.dataset) mountedSidebar.dataset.agPulseNavActive = 'true';
     mountedSidebar.setAttribute('data-ag-pulse-nav-active', 'true');
@@ -831,24 +1070,48 @@ module.exports = function createHostSettings({
     if (mountedSidebar && sidebarClickHandler) {
       mountedSidebar.removeEventListener('click', sidebarClickHandler, true);
     }
+    if (typeof win?.removeEventListener === 'function') {
+      if (windowPopstateHandler) win.removeEventListener('popstate', windowPopstateHandler);
+      if (windowKeydownHandler) win.removeEventListener('keydown', windowKeydownHandler);
+    }
     sidebarClickHandler = null;
+    windowPopstateHandler = null;
+    windowKeydownHandler = null;
     deactivate();
     if (panelThemeController) {
       panelThemeController.dispose?.();
       panelThemeController = null;
     }
-    navWrap?.remove?.();
+    navBtn?.remove?.();
     panelHost?.remove?.();
-    navWrap = null;
     navBtn = null;
     navLabelEl = null;
     panelHost = null;
     panelShadow = null;
     panelStyleEl = null;
+    workspaceBarEl = null;
+    dashWrapEl = null;
+    dashFrameEl = null;
+    dashFrameSrc = '';
+    settingsScrollEl = null;
     panelRootEl = null;
     mountedSidebar = null;
+    mountedNavContainer = null;
     mountedContentPane = null;
     lastSig = '';
+  }
+
+  function insertNavBtn(navContainer, customizations) {
+    if (!navContainer || !navBtn) return;
+    if (customizations && customizations.parentElement === navContainer) {
+      if (customizations.nextSibling !== navBtn) {
+        navContainer.insertBefore(navBtn, customizations.nextSibling || null);
+      }
+      return;
+    }
+    if (navBtn.parentElement !== navContainer) {
+      navContainer.appendChild(navBtn);
+    }
   }
 
   function scan() {
@@ -857,12 +1120,18 @@ module.exports = function createHostSettings({
     if (mountedSidebar && !mountedSidebar.isConnected) {
       teardownSidebar();
     }
-    const sidebar = doc.querySelector?.('[data-testid="settings-sidebar"]') || null;
-    if (!sidebar) {
+    const { customizations, navContainer } = findNavContainer();
+    const sidebar = navContainer ? findSidebarRoot(navContainer) : null;
+    if (!sidebar || !navContainer) {
       if (mountedSidebar) teardownSidebar();
       return;
     }
-    if (mountedSidebar === sidebar && sidebar.querySelector?.(`[data-testid="${NAV_TEST_ID}"]`)) {
+    if (
+      mountedSidebar === sidebar &&
+      mountedNavContainer === navContainer &&
+      navContainer.querySelector?.(`[data-testid="${NAV_TEST_ID}"]`)
+    ) {
+      insertNavBtn(navContainer, customizations);
       if (active) {
         const pane = findContentPane(sidebar);
         if (pane && pane !== mountedContentPane) {
@@ -874,51 +1143,33 @@ module.exports = function createHostSettings({
       }
       return;
     }
-    if (mountedSidebar && mountedSidebar !== sidebar) {
+    if (mountedSidebar && (mountedSidebar !== sidebar || mountedNavContainer !== navContainer)) {
       teardownSidebar();
     }
-    if (sidebar.querySelector?.(`[data-testid="${NAV_TEST_ID}"]`)) return;
+    if (navContainer.querySelector?.(`[data-testid="${NAV_TEST_ID}"]`)) return;
 
     mountedSidebar = sidebar;
+    mountedNavContainer = navContainer;
     mountedContentPane = findContentPane(sidebar);
-
-    navWrap = doc.createElement('div');
-    navWrap.className = 'ag-pulse-settings-nav-wrap';
-    navWrap.setAttribute('data-ag-pulse-settings-nav', 'true');
-    navWrap.setAttribute('data-ag-i18n-ignore', 'true');
 
     navBtn = doc.createElement('button');
     navBtn.type = 'button';
-    navBtn.className = 'ag-pulse-settings-nav-item';
+    navBtn.className = 'ag-pulse-sidebar-nav-item';
     navBtn.setAttribute('data-testid', NAV_TEST_ID);
+    navBtn.setAttribute('data-ag-pulse-settings-nav', 'true');
     navBtn.setAttribute('data-ag-i18n-ignore', 'true');
     navBtn.appendChild(buildPulseIcon());
-    navLabelEl = el('span', 'ag-pulse-settings-nav-label', navLabelText());
+    navLabelEl = el('span', 'ag-pulse-sidebar-nav-label', navLabelText());
     navBtn.appendChild(navLabelEl);
     if (version) {
-      navBtn.appendChild(el('span', 'ag-pulse-settings-nav-ver', `v${version}`));
+      navBtn.appendChild(el('span', 'ag-pulse-sidebar-nav-ver', `v${version}`));
     }
     navBtn.addEventListener('click', event => {
       event?.stopPropagation?.();
       activate();
     });
-    navWrap.appendChild(navBtn);
 
-    const browserEl = sidebar.querySelector?.('[data-testid="settings-nav-item-Browser"]') || null;
-    if (browserEl?.parentElement) {
-      const parent = browserEl.parentElement;
-      const grand = parent.parentElement;
-      if (parent !== sidebar && grand && sidebar.contains(grand)) {
-        grand.insertBefore(navWrap, parent.nextSibling || null);
-      } else {
-        parent.insertBefore(navWrap, browserEl.nextSibling || null);
-      }
-    } else {
-      const feedbackEl = sidebar.querySelector?.('[data-testid="settings-nav-item-Provide Feedback"]') || null;
-      const feedbackChild = feedbackEl ? directChildIn(sidebar, feedbackEl) : null;
-      if (feedbackChild) sidebar.insertBefore(navWrap, feedbackChild);
-      else sidebar.appendChild(navWrap);
-    }
+    insertNavBtn(navContainer, customizations);
 
     sidebarClickHandler = event => {
       if (!active) return;
@@ -926,6 +1177,17 @@ module.exports = function createHostSettings({
       if (kind === 'native') deactivate();
     };
     sidebar.addEventListener('click', sidebarClickHandler, true);
+
+    if (typeof win?.addEventListener === 'function') {
+      windowPopstateHandler = () => {
+        if (active) deactivate();
+      };
+      windowKeydownHandler = event => {
+        if (active && event?.key === 'Escape') deactivate();
+      };
+      win.addEventListener('popstate', windowPopstateHandler);
+      win.addEventListener('keydown', windowKeydownHandler);
+    }
   }
 
   const rootTarget = doc?.documentElement || doc?.body;

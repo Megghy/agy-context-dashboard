@@ -6,6 +6,7 @@ import {randomUUID} from 'node:crypto';
 const alive=pid=>{if(!Number.isSafeInteger(pid)||pid<1)return false;try{process.kill(pid,0);return true;}catch(error){return error.code==='EPERM';}};
 const valid=record=>record&&Number.isSafeInteger(record.pid)&&record.pid>0&&Number.isFinite(record.startedAt)&&typeof record.token==='string';
 const newer=(a,b)=>a.startedAt>b.startedAt||a.startedAt===b.startedAt&&a.token>b.token;
+const TRANSIENT_FS=new Set(['EPERM','EACCES','EBUSY']);
 
 export class SidecarOwner {
   constructor(data,{pid=process.pid,startedAt=Math.floor(Date.now()-process.uptime()*1000),token=randomUUID(),interval=2000,isAlive=alive}={}) {
@@ -37,39 +38,72 @@ export class SidecarOwner {
     for(;;){
       try{writeFileSync(lock,JSON.stringify({pid:process.pid,token:this.token}),{flag:'wx',mode:0o600});break;}
       catch(error){
-        if(error.code!=='EEXIST')throw error;
-        // Recover a lock abandoned by a crashed process. A just-created partial
-        // lock is allowed time to finish; a live process is never evicted.
-        try{
-          let record;try{record=JSON.parse(readFileSync(lock,'utf8'));}catch{}
-          if(record?.pid?!alive(record.pid):Date.now()-statSync(lock).mtimeMs>10000){unlinkSync(lock);continue;}
-        }catch(error){if(error.code==='ENOENT')continue;throw error;}
-        if(Date.now()>deadline)throw new Error('Sidecar ownership claim timed out');
+        if(error.code==='EEXIST'){
+          // Recover a lock abandoned by a crashed process. A just-created partial
+          // lock is allowed time to finish; a live process is never evicted.
+          try{
+            let record;try{record=JSON.parse(readFileSync(lock,'utf8'));}catch{}
+            if(record?.pid?!alive(record.pid):Date.now()-statSync(lock).mtimeMs>10000){unlinkSync(lock);continue;}
+          }catch(innerError){
+            if(innerError.code==='ENOENT')continue;
+            if(!TRANSIENT_FS.has(innerError.code))throw innerError;
+          }
+        }else if(!TRANSIENT_FS.has(error.code)){
+          throw error;
+        }
+        if(Date.now()>deadline){
+          if(TRANSIENT_FS.has(error.code))throw error;
+          throw new Error('Sidecar ownership claim timed out');
+        }
         await new Promise(resolve=>setTimeout(resolve,20));
       }
     }
     const temporary=this.file+'.'+this.token+'.tmp';
     try {
       const record={pid:this.pid,startedAt:this.startedAt,token:this.token};
-      try{
-        const prior=JSON.parse(readFileSync(this.file,'utf8'));
-        // Serialize claims so concurrent SDK startups always select the newest.
-        if(valid(prior)&&newer(prior,record)&&this.isAlive(prior.pid))return false;
-      }catch(error){if(error.code!=='ENOENT'&&!(error instanceof SyntaxError))throw error;}
+      const priorDeadline=Date.now()+2000;
+      for(;;){
+        try{
+          const prior=JSON.parse(readFileSync(this.file,'utf8'));
+          // Serialize claims so concurrent SDK startups always select the newest.
+          if(valid(prior)&&newer(prior,record)&&this.isAlive(prior.pid))return false;
+          break;
+        }catch(error){
+          if(error.code==='ENOENT'||error instanceof SyntaxError)break;
+          if(!TRANSIENT_FS.has(error.code)||Date.now()>=priorDeadline)throw error;
+          await new Promise(resolve=>setTimeout(resolve,20));
+        }
+      }
       writeFileSync(temporary,JSON.stringify(record)+'\n',{flag:'wx',mode:0o600});
       // Windows may briefly deny replacement while another owner verifies the
       // marker. Keep atomic replacement and release the event loop before retry.
-      const replaceDeadline=Date.now()+1000;
+      const replaceDeadline=Date.now()+5000;
       for(;;){
         try{renameSync(temporary,this.file);break;}
         catch(error){
-          if(!['EPERM','EACCES','EBUSY'].includes(error.code)||Date.now()>=replaceDeadline)throw error;
+          if(!TRANSIENT_FS.has(error.code)||Date.now()>=replaceDeadline)throw error;
           await new Promise(resolve=>setTimeout(resolve,20));
         }
       }
     }finally{
-      try{unlinkSync(temporary);}catch(error){if(error.code!=='ENOENT')throw error;}
-      try{if(JSON.parse(readFileSync(lock,'utf8')).token===this.token)unlinkSync(lock);}catch(error){if(error.code!=='ENOENT')throw error;}
+      const tmpDeadline=Date.now()+2000;
+      for(;;){
+        try{unlinkSync(temporary);break;}
+        catch(error){
+          if(error.code==='ENOENT')break;
+          if(!TRANSIENT_FS.has(error.code)||Date.now()>=tmpDeadline)throw error;
+          await new Promise(resolve=>setTimeout(resolve,20));
+        }
+      }
+      const lockDeadline=Date.now()+5000;
+      for(;;){
+        try{if(JSON.parse(readFileSync(lock,'utf8')).token===this.token)unlinkSync(lock);break;}
+        catch(error){
+          if(error.code==='ENOENT'||error instanceof SyntaxError)break;
+          if(!TRANSIENT_FS.has(error.code)||Date.now()>=lockDeadline)throw error;
+          await new Promise(resolve=>setTimeout(resolve,20));
+        }
+      }
     }
     this.running=true;return this.isOwner();
   }

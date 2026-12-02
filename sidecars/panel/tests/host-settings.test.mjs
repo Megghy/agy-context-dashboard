@@ -22,10 +22,11 @@ function createMinimalDom() {
   };
 
   function matchAttr(el, sel) {
-    const m = sel.match(/^\[([^\]=]+)(?:="([^"]*)")?\]$/);
+    const m = sel.match(/^([a-zA-Z]+)?\[([^\]=]+)(?:="([^"]*)")?\]$/);
     if (!m) return false;
-    const val = el.getAttribute(m[1]);
-    return m[2] === undefined ? val !== null : val === m[2];
+    if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+    const val = el.getAttribute(m[2]);
+    return m[3] === undefined ? val !== null : val === m[3];
   }
 
   class El {
@@ -201,6 +202,8 @@ function makeControllers() {
   const stripMode = language.connectStripMode({ write });
   const barPlacement = language.connectBarPlacement({ write });
   const turnFooter = language.connectTurnFooter({ write });
+  const sidebarDashboard = language.connectSidebarDashboard({ write });
+  const quotaFetch = language.connectQuotaFetch({ write });
   return {
     language,
     preferences,
@@ -217,6 +220,8 @@ function makeControllers() {
     stripMode,
     barPlacement,
     turnFooter,
+    sidebarDashboard,
+    quotaFetch,
     dispose() {
       preferences.dispose();
       barPrefs.dispose();
@@ -232,37 +237,46 @@ function makeControllers() {
       stripMode.dispose();
       barPlacement.dispose();
       turnFooter.dispose();
+      sidebarDashboard.dispose();
+      quotaFetch.dispose();
     },
   };
 }
 
-test('host-settings injects into settings-sidebar after Browser, switches cleanly without disturbing React nodes, and disposes', async t => {
+test('host-settings injects into main sidebar directly after Customizations, switches cleanly without disturbing React nodes, and disposes', async t => {
   const { doc, win, MO, El } = createMinimalDom();
   win.top = win;
   const ctrls = makeControllers();
   t.after(() => ctrls.dispose());
 
-  const modal = new El('div');
+  const shell = new El('div');
   const sidebar = new El('div');
-  sidebar.setAttribute('data-testid', 'settings-sidebar');
-  const navGeneral = new El('button');
-  navGeneral.setAttribute('data-testid', 'settings-nav-item-General');
-  const navBrowser = new El('button');
-  navBrowser.setAttribute('data-testid', 'settings-nav-item-Browser');
-  const navFeedback = new El('button');
-  navFeedback.setAttribute('data-testid', 'settings-nav-item-Provide Feedback');
-  sidebar.appendChild(navGeneral);
-  sidebar.appendChild(navBrowser);
-  sidebar.appendChild(navFeedback);
+  sidebar.setAttribute('role', 'navigation');
+  const navItems = new El('div');
+  navItems.setAttribute('data-testid', 'sidebar-navigation-items');
+  const navNewChat = new El('button');
+  navNewChat.textContent = 'New Conversation';
+  const navAutomations = new El('a');
+  navAutomations.setAttribute('href', '/automations');
+  const navCustomizations = new El('a');
+  navCustomizations.setAttribute('href', '/customizations');
+  navItems.appendChild(navNewChat);
+  navItems.appendChild(navAutomations);
+  navItems.appendChild(navCustomizations);
+  sidebar.appendChild(navItems);
+
+  const convRow = new El('button');
+  convRow.setAttribute('data-testid', 'conversation-row-sidebar');
+  sidebar.appendChild(convRow);
 
   const contentPane = new El('div');
   const nativeBody = new El('div');
-  nativeBody.setAttribute('data-testid', 'native-settings-body');
+  nativeBody.setAttribute('data-testid', 'native-workspace-body');
   contentPane.appendChild(nativeBody);
 
-  modal.appendChild(sidebar);
-  modal.appendChild(contentPane);
-  doc.body.appendChild(modal);
+  shell.appendChild(sidebar);
+  shell.appendChild(contentPane);
+  doc.body.appendChild(shell);
 
   const hs = createHostSettings({
     ...ctrls,
@@ -274,106 +288,103 @@ test('host-settings injects into settings-sidebar after Browser, switches cleanl
   t.after(() => hs.dispose());
 
   assert.ok(doc.getElementById('ag-pulse-host-settings-style'));
-  const navBtn = sidebar.querySelector('[data-testid="settings-nav-item-antigravity-pulse"]');
-  assert.ok(navBtn, 'nav item should be injected into settings-sidebar');
+  const navBtn = navItems.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]');
+  assert.ok(navBtn, 'nav item should be injected into sidebar-navigation-items');
   assert.equal(navBtn.getAttribute('data-ag-i18n-ignore'), 'true');
-  assert.equal(navBtn.parentElement.getAttribute('data-ag-i18n-ignore'), 'true');
+  assert.equal(navBtn.getAttribute('data-ag-pulse-settings-nav'), 'true');
 
-  const sidebarOrder = sidebar.children.map(el => el.getAttribute('data-testid') || el.getAttribute('data-ag-pulse-settings-nav'));
-  assert.deepEqual(sidebarOrder, [
-    'settings-nav-item-General',
-    'settings-nav-item-Browser',
-    'true',
-    'settings-nav-item-Provide Feedback',
+  const navOrder = navItems.children.map(el => el.getAttribute('href') || el.getAttribute('data-testid') || el.textContent);
+  assert.deepEqual(navOrder, [
+    'New Conversation',
+    '/automations',
+    '/customizations',
+    'sidebar-nav-item-antigravity-pulse',
   ]);
 
   // Activate our settings page
   navBtn.click();
   assert.equal(navBtn.getAttribute('data-active'), 'true');
+  assert.equal(sidebar.getAttribute('data-ag-pulse-nav-active'), 'true');
   assert.equal(contentPane.getAttribute('data-ag-pulse-settings-active'), 'true');
   const panelHost = contentPane.querySelector('[data-ag-pulse-settings-panel="true"]');
   assert.ok(panelHost);
   assert.equal(panelHost.hidden, false);
   assert.equal(nativeBody.parentElement, contentPane, 'native React child must remain mounted');
 
-  // Switch back to native General tab
-  navGeneral.click();
+  // Switch back via Customizations link
+  navCustomizations.click();
   assert.equal(navBtn.getAttribute('data-active'), null);
+  assert.equal(sidebar.getAttribute('data-ag-pulse-nav-active'), null);
   assert.equal(contentPane.getAttribute('data-ag-pulse-settings-active'), null);
   assert.equal(panelHost.hidden, true);
   assert.equal(nativeBody.parentElement, contentPane);
 
-  // Re-open after modal teardown + re-mount
-  modal.remove();
-  const modal2 = new El('div');
-  const sidebar2 = new El('div');
-  sidebar2.setAttribute('data-testid', 'settings-sidebar');
-  const navBrowser2 = new El('button');
-  navBrowser2.setAttribute('data-testid', 'settings-nav-item-Browser');
-  sidebar2.appendChild(navBrowser2);
+  // Re-open and switch back via conversation row
+  navBtn.click();
+  assert.equal(panelHost.hidden, false);
+  convRow.click();
+  assert.equal(panelHost.hidden, true);
+  assert.equal(navBtn.getAttribute('data-active'), null);
+
+  // Fallback when only sidebar-navigation-items exists without Customizations link yet
+  shell.remove();
+  const shell2 = new El('div');
+  const navItems2 = new El('div');
+  navItems2.setAttribute('data-testid', 'sidebar-navigation-items');
   const content2 = new El('div');
   content2.appendChild(new El('div'));
-  modal2.appendChild(sidebar2);
-  modal2.appendChild(content2);
-  doc.body.appendChild(modal2);
+  shell2.appendChild(navItems2);
+  shell2.appendChild(content2);
+  doc.body.appendChild(shell2);
 
-  assert.ok(sidebar2.querySelector('[data-testid="settings-nav-item-antigravity-pulse"]'));
+  assert.ok(navItems2.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]'));
 
   hs.dispose();
-  assert.equal(sidebar2.querySelector('[data-testid="settings-nav-item-antigravity-pulse"]'), null);
+  assert.equal(navItems2.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]'), null);
   assert.equal(content2.querySelector('[data-ag-pulse-settings-panel="true"]'), null);
   assert.equal(doc.getElementById('ag-pulse-host-settings-style'), null);
 });
 
-test('host-settings handles nested Antigravity SplitPane + TX wrapper and places nav above Projects', async t => {
+test('host-settings handles nested Antigravity sidebar-split + 1px resizer and mounts below Customizations', async t => {
   const { doc, win, MO, El } = createMinimalDom();
   win.top = win;
   const ctrls = makeControllers();
   t.after(() => ctrls.dispose());
 
-  // Mirror Antigravity E3b SplitPane: firstPane(sidebar) + resizer(0 children) + secondPane(scrollWrap)
+  // Mirror Antigravity sidebar-split: firstPane(role=navigation) + resizer(with inner handle) + mainPane(agy-sheet)
   const splitRoot = new El('div');
+  splitRoot.setAttribute('data-testid', 'sidebar-split');
   const firstPane = new El('div');
   const resizer = new El('div');
-  const secondPane = new El('div');
-  const nativeScroll = new El('div');
-  nativeScroll.setAttribute('data-testid', 'native-scroll');
-  secondPane.appendChild(nativeScroll);
+  resizer.className = 'flex-shrink-0 relative z-30 bg-transparent w-[1px] h-full';
+  resizer.appendChild(new El('div'));
+  const mainPane = new El('div');
+  const nativeSheet = new El('div');
+  nativeSheet.setAttribute('data-testid', 'native-sheet');
+  mainPane.appendChild(nativeSheet);
 
   const sidebar = new El('div');
-  sidebar.setAttribute('data-testid', 'settings-sidebar');
-  const scrollArea = new El('div');
-  const settingsGroup = new El('div');
-  const txGeneral = new El('div');
-  const navGeneral = new El('button');
-  navGeneral.setAttribute('data-testid', 'settings-nav-item-General');
-  txGeneral.appendChild(navGeneral);
+  sidebar.setAttribute('role', 'navigation');
+  const pxWrap = new El('div');
+  const navItems = new El('div');
+  navItems.setAttribute('data-testid', 'sidebar-navigation-items');
+  const navAutomations = new El('a');
+  navAutomations.setAttribute('href', '/automations');
+  const navCustomizations = new El('a');
+  navCustomizations.setAttribute('href', '/customizations');
+  navItems.appendChild(navAutomations);
+  navItems.appendChild(navCustomizations);
+  pxWrap.appendChild(navItems);
 
-  const txBrowser = new El('div');
-  const navBrowser = new El('button');
-  navBrowser.setAttribute('data-testid', 'settings-nav-item-Browser');
-  txBrowser.appendChild(navBrowser);
+  const convRow = new El('button');
+  convRow.setAttribute('data-testid', 'conversation-row-sidebar');
 
-  settingsGroup.appendChild(txGeneral);
-  settingsGroup.appendChild(txBrowser);
-
-  const projectsHeader = new El('div');
-  const projectsGroup = new El('div');
-  const feedbackWrap = new El('div');
-  const navFeedback = new El('button');
-  navFeedback.setAttribute('data-testid', 'settings-nav-item-Provide Feedback');
-  feedbackWrap.appendChild(navFeedback);
-
-  scrollArea.appendChild(settingsGroup);
-  scrollArea.appendChild(projectsHeader);
-  scrollArea.appendChild(projectsGroup);
-  scrollArea.appendChild(feedbackWrap);
-  sidebar.appendChild(scrollArea);
-
+  sidebar.appendChild(pxWrap);
+  sidebar.appendChild(convRow);
   firstPane.appendChild(sidebar);
   splitRoot.appendChild(firstPane);
   splitRoot.appendChild(resizer);
-  splitRoot.appendChild(secondPane);
+  splitRoot.appendChild(mainPane);
   doc.body.appendChild(splitRoot);
 
   const hs = createHostSettings({
@@ -385,23 +396,23 @@ test('host-settings handles nested Antigravity SplitPane + TX wrapper and places
   });
   t.after(() => hs.dispose());
 
-  const navBtn = sidebar.querySelector('[data-testid="settings-nav-item-antigravity-pulse"]');
+  const navBtn = navItems.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]');
   assert.ok(navBtn);
-  assert.equal(navBtn.parentElement.parentElement, settingsGroup, 'navWrap must sit inside settingsGroup right below TX(Browser)');
+  assert.equal(navBtn.parentElement, navItems, 'navBtn must sit inside sidebar-navigation-items right below Customizations');
   assert.deepEqual(
-    settingsGroup.children.map(el => el.getAttribute('data-ag-pulse-settings-nav') || el.children[0]?.getAttribute('data-testid')),
-    ['settings-nav-item-General', 'settings-nav-item-Browser', 'true']
+    navItems.children.map(el => el.getAttribute('href') || el.getAttribute('data-testid')),
+    ['/automations', '/customizations', 'sidebar-nav-item-antigravity-pulse']
   );
 
   navBtn.click();
   assert.equal(sidebar.getAttribute('data-ag-pulse-nav-active'), 'true');
-  assert.equal(secondPane.getAttribute('data-ag-pulse-settings-active'), 'true');
+  assert.equal(mainPane.getAttribute('data-ag-pulse-settings-active'), 'true');
   assert.equal(resizer.getAttribute('data-ag-pulse-settings-active'), null);
-  assert.ok(secondPane.querySelector('[data-ag-pulse-settings-panel="true"]'));
+  assert.ok(mainPane.querySelector('[data-ag-pulse-settings-panel="true"]'));
 
-  navGeneral.click();
+  convRow.click();
   assert.equal(sidebar.getAttribute('data-ag-pulse-nav-active'), null);
-  assert.equal(secondPane.getAttribute('data-ag-pulse-settings-active'), null);
+  assert.equal(mainPane.getAttribute('data-ag-pulse-settings-active'), null);
 });
 
 test('sidecars/panel/main.mjs bundles compat/host-settings.cjs into renderer and inline sources', async () => {
@@ -435,22 +446,26 @@ test('host-settings toggles barPlacement to footer and resets back to inline', a
   const ctrls = makeControllers();
   t.after(() => ctrls.dispose());
 
-  const modal = new El('div');
+  const split = new El('div');
+  split.setAttribute('data-testid', 'sidebar-split');
   const sidebar = new El('div');
-  sidebar.setAttribute('data-testid', 'settings-sidebar');
-  const navBrowser = new El('button');
-  navBrowser.setAttribute('data-testid', 'settings-nav-item-Browser');
-  sidebar.appendChild(navBrowser);
+  sidebar.setAttribute('role', 'navigation');
+  const navItems = new El('div');
+  navItems.setAttribute('data-testid', 'sidebar-navigation-items');
+  const navCustomizations = new El('a');
+  navCustomizations.setAttribute('href', '/customizations');
+  navItems.appendChild(navCustomizations);
+  sidebar.appendChild(navItems);
   const contentPane = new El('div');
   contentPane.appendChild(new El('div'));
-  modal.appendChild(sidebar);
-  modal.appendChild(contentPane);
-  doc.body.appendChild(modal);
+  split.appendChild(sidebar);
+  split.appendChild(contentPane);
+  doc.body.appendChild(split);
 
   const hs = createHostSettings({ ...ctrls, version: '1.0.3', document: doc, window: win, MutationObserver: MO });
   t.after(() => hs.dispose());
 
-  sidebar.querySelector('[data-testid="settings-nav-item-antigravity-pulse"]').click();
+  navItems.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]').click();
   const panelHost = contentPane.querySelector('[data-ag-pulse-settings-panel="true"]');
   const footerBtn = panelHost.querySelector('[data-bar-placement-choice="footer"]');
   assert.ok(footerBtn, 'barPlacement footer button rendered in System Settings');
@@ -476,6 +491,12 @@ test('host-settings toggles barPlacement to footer and resets back to inline', a
   await new Promise(r => setTimeout(r, 10));
   assert.equal(ctrls.cacheChipMode.value, 'hit');
 
+  const quotaFetchOffBtn = panelHost.querySelector('[data-quota-fetch-choice="false"]');
+  assert.ok(quotaFetchOffBtn, 'quotaFetch off button rendered in System Settings');
+  quotaFetchOffBtn.click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ctrls.quotaFetch.enabled, false);
+
   const resetBtn = panelHost.querySelector('.hs-reset');
   assert.ok(resetBtn);
   resetBtn.click();
@@ -484,4 +505,98 @@ test('host-settings toggles barPlacement to footer and resets back to inline', a
   assert.equal(ctrls.turnFooter.enabled, true);
   assert.equal(ctrls.quotaDisplay.value, 'both');
   assert.equal(ctrls.cacheChipMode.value, 'both');
+  assert.equal(ctrls.quotaFetch.enabled, true);
+});
+
+test('host-settings opens unified Dashboard + Settings workspace when panelUrl is available and toggles sidebarDashboard', async t => {
+  const { doc, win, MO, El } = createMinimalDom();
+  win.top = win;
+  win.location = {
+    pathname: '/c/11111111-2222-3333-4444-555555555555',
+    origin: 'https://127.0.0.1:50872',
+  };
+  const ctrls = makeControllers();
+  t.after(() => ctrls.dispose());
+
+  const split = new El('div');
+  split.setAttribute('data-testid', 'sidebar-split');
+  const sidebar = new El('div');
+  sidebar.setAttribute('role', 'navigation');
+  const navItems = new El('div');
+  navItems.setAttribute('data-testid', 'sidebar-navigation-items');
+  const navCustomizations = new El('a');
+  navCustomizations.setAttribute('href', '/customizations');
+  navItems.appendChild(navCustomizations);
+  sidebar.appendChild(navItems);
+  const contentPane = new El('div');
+  contentPane.appendChild(new El('div'));
+  split.appendChild(sidebar);
+  split.appendChild(contentPane);
+  doc.body.appendChild(split);
+
+  const hs = createHostSettings({
+    ...ctrls,
+    panelUrl: 'plugin://antigravity-pulse--panel-51975/?token=abc123',
+    version: '1.0.10',
+    document: doc,
+    window: win,
+    MutationObserver: MO,
+  });
+  t.after(() => hs.dispose());
+
+  navItems.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]').click();
+  const panelHost = contentPane.querySelector('[data-ag-pulse-settings-panel="true"]');
+  const dashTab = panelHost.querySelector('[data-workspace-tab="dashboard"]');
+  const settingsTab = panelHost.querySelector('[data-workspace-tab="settings"]');
+  const frame = panelHost.querySelector('[data-ag-pulse-dashboard-frame="true"]');
+  const dashWrap = panelHost.querySelector('.hs-dash-wrap');
+  const settingsScroll = panelHost.querySelector('.hs-settings-scroll');
+  const workspaceBar = panelHost.querySelector('.hs-workspace-bar');
+
+  assert.ok(dashTab && settingsTab && frame);
+  assert.equal(workspaceBar.hidden, false);
+  assert.equal(dashTab.getAttribute('aria-selected'), 'true');
+  assert.equal(settingsTab.getAttribute('aria-selected'), 'false');
+  assert.equal(dashWrap.hidden, false);
+  assert.equal(settingsScroll.hidden, true);
+  assert.equal(
+    frame.getAttribute('src'),
+    'plugin://antigravity-pulse--panel-51975/?token=abc123&conversationId=11111111-2222-3333-4444-555555555555'
+  );
+
+  // Switch to Settings tab
+  settingsTab.click();
+  assert.equal(panelHost.querySelector('[data-workspace-tab="dashboard"]').getAttribute('aria-selected'), 'false');
+  assert.equal(panelHost.querySelector('[data-workspace-tab="settings"]').getAttribute('aria-selected'), 'true');
+  assert.equal(dashWrap.hidden, true);
+  assert.equal(settingsScroll.hidden, false);
+
+  // Toggle sidebarDashboard -> false (settings-only mode hides workspace tab bar)
+  const offBtn = panelHost.querySelector('[data-sidebar-dashboard-choice="false"]');
+  assert.ok(offBtn);
+  offBtn.click();
+  await new Promise(r => setTimeout(r, 10));
+  hs.sync();
+  assert.equal(ctrls.sidebarDashboard.enabled, false);
+  assert.equal(workspaceBar.hidden, true);
+  assert.equal(dashWrap.hidden, true);
+  assert.equal(settingsScroll.hidden, false);
+
+  // Toggle sidebarDashboard -> true (unified tab bar returns, keeping current settings tab)
+  const onBtn = panelHost.querySelector('[data-sidebar-dashboard-choice="true"]');
+  onBtn.click();
+  await new Promise(r => setTimeout(r, 10));
+  hs.sync();
+  assert.equal(ctrls.sidebarDashboard.enabled, true);
+  assert.equal(workspaceBar.hidden, false);
+  assert.equal(panelHost.querySelector('[data-workspace-tab="settings"]').getAttribute('aria-selected'), 'true');
+});
+
+test('panel app health-note distinguishes background failure reason from foreground 8MiB limit', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const appSrc = await readFile(new URL('../app.js', import.meta.url), 'utf8');
+  assert.match(
+    appSrc,
+    /collectionLimited\s*\?\s*t\(\s*snapshot\.collection\?\.reason\s*\?\s*'collectionBackgroundFailed'\s*:\s*'collectionReason'\s*\)/
+  );
 });

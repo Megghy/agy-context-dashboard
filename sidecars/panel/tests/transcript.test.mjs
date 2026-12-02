@@ -21,6 +21,7 @@ async function fixture(t,options={}){
  return {root,directory,file,reader};
 }
 async function collect(reader,steps,account=scope){reader.request(account,id,raw(steps));await reader.idle();return reader.peek(account,id);}
+async function collectToEof(reader,active,account=scope){for(let pass=0;pass<20;pass++){reader.request(account,id,active);await reader.idle();if(reader.entries.get(account+':'+id)?.state?.eof)break;}return reader.peek(account,id);}
 
 test('classification is separate from host occupancy and ignores media/tool arguments',async t=>{
  const {reader,file}=await fixture(t);
@@ -63,7 +64,7 @@ test('real App whole-second timestamps and explicit GENERIC mappings retain usef
  // Match log precision, not an invented tolerance. Fixture logs have .000
  // precision; change them to the whole-second format observed in the App.
  await writeFile(file,jsonl(rows.map(r=>({...r,created_at:r.created_at.replace('.000Z','Z')}))));
- reader.request(scope,id,active);await reader.idle();const stats=reader.peek(scope,id);
+ const stats=await collectToEof(reader,active);
  assert.equal(stats.matchedSteps,2);assert.equal(stats.totalTokens,2);assert.equal(stats.complete,false);
  active.trajectory.steps[1].metadata.createdAt=time(5);reader.request(scope,id,active);assert.equal(reader.peek(scope,id).matchedSteps,1);
 });
@@ -163,7 +164,7 @@ test('transcript breakdown tracks tool args, 2.34.0 GENERIC tool steps, EPHEMERA
   {type:'CORTEX_STEP_TYPE_GREP_SEARCH',metadata:{createdAt:time(3),toolCall:{name:'grep_search'},toolSource:'CORTEX_COMPONENT_SOURCE_BUILTIN'}},
   {type:'CORTEX_STEP_TYPE_GENERIC',metadata:{createdAt:time(4),toolCall:{name:'view_file',argumentsJson:'{"Path":"PRIVATE"}'},toolSource:'CORTEX_COMPONENT_SOURCE_BUILTIN'}},
  ]}};
- reader.request(scope,id,active);await reader.idle();const stats=reader.peek(scope,id);
+ const stats=await collectToEof(reader,active);
  assert.equal(stats.status,'partial');
  assert.equal(stats.matchedSteps,5);
  assert.equal(stats.thinkingTokens,100);

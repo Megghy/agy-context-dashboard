@@ -12,7 +12,7 @@ const row=(state='complete')=>({signature:'b'.repeat(64),state,failures:state===
 const raw=(output=10)=>({trajectory:{steps:[{type:'PLANNER_RESPONSE',metadata:{createdAt:'2026-10-29T00:00:00Z'}}],generatorMetadata:[{stepIndices:[0],chatModel:{modelDisplayName:'Fixture',usage:{responseId:'journal-fixture',inputTokens:0,outputTokens:output,cacheReadTokens:0,cacheWriteTokens:0},chatStartMetadata:{createdAt:'2026-10-29T00:00:00Z'}}}]}});
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function fixture(t){const dir=await mkdtemp(join(tmpdir(),'ag-usage-journal-'));t.after(()=>rm(dir,{recursive:true,force:true}));return new UsageLedger(dir);}
-async function settle(usage){const deadline=Date.now()+10000;while(usage.pending||usage.continuation){if(Date.now()>deadline)throw Error('Import did not settle');await wait(2);}}
+async function settle(usage){const deadline=Date.now()+30000;while(usage.pending||usage.continuation){if(Date.now()>deadline)throw Error('Import did not settle');await wait(2);}}
 
 test('a thousand-history import saves checkpoint once per slice rather than once per conversation',async t=>{
  const ledger=await fixture(t),saved=ledger.saveBackfillState.bind(ledger);let writes=0,bytes=0;

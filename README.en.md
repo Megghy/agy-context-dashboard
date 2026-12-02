@@ -17,6 +17,9 @@ Keep the summary visible. Hover or switch tabs for full details.
 
 </div>
 
+> [!NOTE]
+> **Project Scope**: This project focuses exclusively on Antigravity (`agy`) context management, including quota tracking, context composition, and `compact` workflows. Future work will center on policy-compliant Context Harness engineering and optimization without patching or violating official host policies, rather than spending effort on skins, color themes, or other cosmetic UI features.
+
 > [!TIP]
 > - **3-Language UI + 1-Click Host UI Chinese**: Supports `English / 简体中文 / 繁體中文`. Click `汉` in the Side Panel header to translate the Antigravity Desktop UI live without patching `app.asar` (turning it off restores exact English).
 > - **`2.33.0+` / `2.34.0+` Auto-Compatibility**: Automatically handles `2.34.0+` daemon credentials and Windows/Linux shortcut debug flags, with default-on `autoRelaunchDebug` (20s startup window recovery) while keeping `app.asar` untouched.
@@ -324,6 +327,16 @@ Source is available under [MIT](LICENSE). Antigravity binaries, SDK resources, a
 ## Manual App updates
 
 Open **context details → bottom-right Check for updates**. The App-only updater checks stable official Releases after a click, verifies the archive and checksum, preserves settings/usage, and offers plugin reload after installation. Installation failures retain rollback/recovery material. IDE/CLI packages are installed separately. See [verification, recovery and limitations](docs/UPDATES.md).
+
+## Star History
+
+<a href="https://www.star-history.com/#wycocoyu/agy-context-dashboard&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=wycocoyu/agy-context-dashboard&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=wycocoyu/agy-context-dashboard&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=wycocoyu/agy-context-dashboard&type=date&legend=top-left" />
+ </picture>
+</a>
 
 ---
 

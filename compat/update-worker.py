@@ -28,6 +28,17 @@ _lock_module = importlib.util.module_from_spec(_lock_spec)
 _lock_spec.loader.exec_module(_lock_module)
 lifecycle_lock, linked = _lock_module.lifecycle_lock, _lock_module.linked
 
+
+def _load_sidecar_runtime():
+    # Lazy-loaded so the standalone recover.py copy never requires extra siblings.
+    helper = Path(__file__).with_name('sidecar_runtime.py')
+    if not helper.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('pulse_sidecar_runtime', helper)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 REPO = 'wycocoyu/agy-context-dashboard'
 RUNTIME = ('assets', 'compat', 'sidecars', 'plugin.json')
 class RollbackError(RuntimeError):
@@ -677,6 +688,12 @@ def install_staged(stage, target, backup, current, expected, fault=None, progres
     shutil.copy2(Path(__file__), working / 'recover.py')
     shutil.copy2(Path(__file__).with_name('update-lock.py'), working / 'update-lock.py')
     shutil.copytree(backup, working / 'recovery-backup')
+    staged_sidecar = stage / 'sidecars' / 'panel' / 'sidecar.json'
+    if staged_sidecar.is_file():
+        sr = _load_sidecar_runtime()
+        if sr is not None:
+            existing_sidecar = sr.read_sidecar_config(target / 'sidecars' / 'panel' / 'sidecar.json')
+            sr.adapt_sidecar_file(staged_sidecar, existing_config=existing_sidecar, target=target)
     if strategy == 'files':
         journal = {'schema': 1, 'current': current, 'expected': expected,
                    'original': [name for name in RUNTIME if (target / name).exists()],

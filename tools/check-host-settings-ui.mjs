@@ -1,6 +1,6 @@
-// Browser E2E verification for Issue #102: Antigrative Dashboard settings integrated
-// into Antigravity System Settings sidebar ([data-testid="settings-sidebar"]),
-// syncing live with the inline status bar without disturbing native tabs.
+// Browser E2E verification for Antigrative Dashboard settings integrated
+// into Antigravity's main left sidebar below Customizations,
+// syncing live with the inline status bar without disturbing native workspace nodes.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -46,30 +46,33 @@ const snapshot = () => ({
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>
 body{margin:0;background:#ffffff;color:#202631;font:13px sans-serif;padding:24px}
-.settings-modal{display:flex;width:820px;height:460px;border:1px solid #d0d7de;border-radius:12px;overflow:hidden;margin:0 auto 24px;background:#fff}
-[data-testid="settings-sidebar"]{width:210px;padding:12px;border-right:1px solid #e5e7eb;display:flex;flex-direction:column;gap:4px}
-[data-testid="settings-sidebar"] button{text-align:left;padding:7px 10px;border:0;border-radius:8px;background:transparent;cursor:pointer}
-.settings-content{flex:1;min-width:0;overflow:auto;padding:20px}
+[data-testid="sidebar-split"]{display:flex;width:960px;height:520px;border:1px solid #d0d7de;border-radius:12px;overflow:hidden;margin:0 auto 24px;background:#fff}
+[role="navigation"]{width:230px;padding:12px;border-right:1px solid #e5e7eb;display:flex;flex-direction:column;gap:8px;box-sizing:border-box}
+[data-testid="sidebar-navigation-items"]{display:flex;flex-direction:column;gap:6px}
+[data-testid="sidebar-navigation-items"] a,[data-testid="sidebar-navigation-items"] button{display:flex;align-items:center;text-align:left;padding:6px 8px;height:32px;border:0;border-radius:8px;background:transparent;color:inherit;text-decoration:none;font:inherit;cursor:pointer;box-sizing:border-box}
+.split-resizer{width:1px;flex-shrink:0}
+.workspace-content{flex:1;min-width:0;overflow:auto;padding:20px}
 .rounded-composer{max-width:820px;margin:0 auto;background:#f6f7f9;padding:12px;border-radius:18px}
 .editor{height:36px}.actions{display:flex;align-items:center;gap:6px}.left{display:flex;flex:1;min-width:0;gap:6px}.right{display:flex;gap:5px}button{background:transparent;border:0;color:inherit;height:28px}
 </style></head><body>
-<div class="settings-modal" role="dialog" aria-label="System Settings">
+<div data-testid="sidebar-split">
   <div class="split-first-pane">
-    <div data-testid="settings-sidebar">
-      <div class="sidebar-scroll">
-        <div class="settings-group">
-          <div class="mx-2"><button type="button" data-testid="settings-nav-item-General">General</button></div>
-          <div class="mx-2"><button type="button" data-testid="settings-nav-item-Models">Models</button></div>
-          <div class="mx-2"><button type="button" data-testid="settings-nav-item-Browser">Browser</button></div>
+    <div role="navigation">
+      <div class="px-2">
+        <div data-testid="sidebar-navigation-items">
+          <button type="button">New Conversation</button>
+          <a href="/automations" onclick="event.preventDefault()">Automations</a>
+          <a href="/customizations" onclick="event.preventDefault()">Customizations</a>
         </div>
-        <div class="projects-header">Projects</div>
-        <div class="mx-2"><button type="button" data-testid="settings-nav-item-Provide Feedback">Give Feedback</button></div>
+      </div>
+      <div class="conversations-list">
+        <button type="button" data-testid="conversation-row-sidebar">Recent Conversation</button>
       </div>
     </div>
   </div>
-  <div class="split-resizer"></div>
-  <div class="settings-content">
-    <div id="native-general-pane"><h2>General Settings</h2><p>Native host controls stay mounted.</p></div>
+  <div class="split-resizer"><div class="resizer-handle"></div></div>
+  <div class="workspace-content">
+    <div id="native-workspace-pane"><h2>Workspace</h2><p>Native host controls stay mounted.</p></div>
   </div>
 </div>
 <div class="rounded-composer"><div class="editor" contenteditable="true" role="combobox" aria-label="Message input"></div><div class="actions"><div class="left"><button aria-label="Add context">＋</button><button data-testid="model-selector-trigger">Gemini 4 Hydrogen (High)</button></div><div class="right"><button aria-label="Record voice memo">♩</button><button aria-label="Send message">➜</button></div></div></div>
@@ -82,6 +85,7 @@ window.agPulseHost = {
   getHostI18nOverrides: async () => ({ overrides: {} }),
 };
 window.__agPulseVersion = '1.0.3';
+window.__agPulsePanelUrl = location.origin + '/mock-panel';
 window.__agPulseHostI18nDict = ${JSON.stringify(dict)};
 window.__agPulseHostI18nFactory = (${extract(sources[4])});
 window.__agPulseHostSettingsFactory = (${extract(sources[5])});
@@ -97,6 +101,11 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/api/preferences') {
     if (req.method === 'POST') { let b = ''; for await (const c of req) b += c; prefs = { ...prefs, ...JSON.parse(b), revision: prefs.revision + 1 }; }
     res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(prefs)); return;
+  }
+  if (url.pathname === '/mock-panel') {
+    res.setHeader('Content-Type', 'text/html;charset=utf-8');
+    res.end('<!doctype html><html><body style="margin:0;padding:16px;font:13px sans-serif"><h3 id="mock-panel-title">Antigravity Dashboard Panel</h3><p id="mock-panel-cid">' + (url.searchParams.get('conversationId') || '') + '</p></body></html>');
+    return;
   }
   res.setHeader('Content-Type', 'text/html;charset=utf-8');
   res.end(html);
@@ -117,25 +126,49 @@ try {
   await bar.waitFor();
   await bar.locator('[data-card=context]').waitFor({ state: 'visible' });
 
-  const navBtn = page.locator('[data-testid="settings-nav-item-antigravity-pulse"]');
+  const navBtn = page.locator('[data-testid="sidebar-nav-item-antigravity-pulse"]');
   await navBtn.waitFor({ state: 'visible' });
-  assert.equal(await navBtn.locator('.ag-pulse-settings-nav-label').textContent(), 'AGY 仪表盘');
+  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'AGY 仪表盘');
   assert.equal(await page.evaluate(() => {
-    const group = document.querySelector('.settings-group');
+    const group = document.querySelector('[data-testid="sidebar-navigation-items"]');
     const children = [...group.children];
-    const browserIdx = children.findIndex(el => el.querySelector('[data-testid="settings-nav-item-Browser"]'));
-    const pulseIdx = children.findIndex(el => el.querySelector('[data-testid="settings-nav-item-antigravity-pulse"]'));
-    return pulseIdx === browserIdx + 1;
+    const custIdx = children.findIndex(el => el.matches('a[href="/customizations"]'));
+    const pulseIdx = children.findIndex(el => el.matches('[data-testid="sidebar-nav-item-antigravity-pulse"]'));
+    return custIdx >= 0 && pulseIdx === custIdx + 1;
   }), true);
-  assert.equal(await page.locator('#native-general-pane').isVisible(), true);
+  assert.equal(await page.locator('#native-workspace-pane').isVisible(), true);
 
-  // Open Antigrative Dashboard in System Settings
+  // Open Antigrative Dashboard from left sidebar -> defaults to unified Dashboard tab
   await navBtn.click();
   const panel = page.locator('[data-ag-pulse-settings-panel="true"]');
   await panel.waitFor({ state: 'visible' });
+  const panelBox = await panel.boundingBox();
+  assert.ok(panelBox && panelBox.width > 400 && panelBox.height > 300, 'settings panel must mount in main workspace pane, not 1px resizer');
   assert.equal(await navBtn.getAttribute('data-active'), 'true');
-  assert.equal(await page.locator('#native-general-pane').isVisible(), false);
-  assert.equal(await page.locator('#native-general-pane').count(), 1);
+  assert.equal(await page.locator('#native-workspace-pane').isVisible(), false);
+  assert.equal(await page.locator('#native-workspace-pane').count(), 1);
+
+  const dashTab = panel.locator('[data-workspace-tab="dashboard"]');
+  const settingsTab = panel.locator('[data-workspace-tab="settings"]');
+  const dashFrame = panel.locator('[data-ag-pulse-dashboard-frame="true"]');
+  await dashFrame.waitFor({ state: 'visible' });
+  const frameBox = await dashFrame.boundingBox();
+  assert.ok(frameBox && frameBox.width > 400 && frameBox.height > 300, 'embedded dashboard iframe must fill workspace pane');
+  assert.equal(await dashTab.getAttribute('aria-selected'), 'true');
+  assert.ok((await dashFrame.getAttribute('src') || '').includes(`conversationId=${cid}`));
+
+  // Switch to Settings tab inside unified workspace
+  await settingsTab.click();
+  assert.equal(await settingsTab.getAttribute('aria-selected'), 'true');
+  assert.equal(await dashFrame.isVisible(), false);
+
+  // Toggle sidebarDashboard -> false and back to true
+  await panel.locator('[data-sidebar-dashboard-choice="false"]').click();
+  assert.equal(prefs.sidebarDashboard, false);
+  assert.equal(await dashTab.isVisible(), false);
+  await panel.locator('[data-sidebar-dashboard-choice="true"]').click();
+  assert.equal(prefs.sidebarDashboard, true);
+  assert.equal(await dashTab.isVisible(), true);
 
   // Toggle themeMode -> dark, syncs to both settings panel and inline bar
   await panel.locator('[data-theme-mode-choice="dark"]').click();
@@ -149,11 +182,10 @@ try {
 
   // Toggle host UI localization -> true
   await panel.locator('[data-host-i18n-choice="true"]').click();
-  await page.waitForFunction(() => document.querySelector('[data-testid="settings-nav-item-General"]')?.textContent !== 'General');
   assert.equal(prefs.hostUiLocalization, true);
-  assert.equal(await navBtn.locator('.ag-pulse-settings-nav-label').textContent(), 'AGY 仪表盘');
+  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'AGY 仪表盘');
 
-  // Hide speed chip from System Settings -> inline bar hides speed chip
+  // Hide speed chip from sidebar settings -> inline bar hides speed chip
   await panel.locator('[data-bar-switch="speed"]').click();
   await page.waitForFunction(() => document.getElementById('ag-pulse-status-bar')?.shadowRoot?.querySelector('[data-card="speed"]')?.hidden === true);
   assert.deepEqual(prefs.barHidden, ['speed']);
@@ -163,13 +195,13 @@ try {
   await panel.locator('[data-language-choice="en"]').click();
   await page.waitForFunction(() => document.querySelector('[data-ag-pulse-settings-panel="true"]')?.getAttribute('lang') === 'en');
   assert.equal(prefs.language, 'en');
-  assert.equal(await navBtn.locator('.ag-pulse-settings-nav-label').textContent(), 'AGY Dashboard');
+  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'AGY Dashboard');
   assert.equal(await panel.locator('.hs-title').textContent(), 'Antigravity Dashboard Settings');
   assert.equal(await panel.locator('.hs-row-title', { hasText: 'Dashboard language' }).count(), 1);
 
-  // Switch back to General tab -> native pane restores cleanly, our panel hides
-  await page.locator('[data-testid="settings-nav-item-General"]').click();
-  assert.equal(await page.locator('#native-general-pane').isVisible(), true);
+  // Switch back to Customizations link -> native workspace restores cleanly, our panel hides
+  await page.locator('a[href="/customizations"]').click();
+  assert.equal(await page.locator('#native-workspace-pane').isVisible(), true);
   assert.equal(await panel.isVisible(), false);
   assert.equal(await navBtn.getAttribute('data-active'), null);
 

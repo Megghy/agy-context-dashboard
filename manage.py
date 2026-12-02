@@ -32,6 +32,10 @@ DIST_FILES = ('plugin.json', 'assets', 'sidecars', 'compat', 'cli', 'ide', 'mana
               '.gitignore', '.gitattributes', '.github', 'tests', 'tools', 'GITHUB_RELEASE.md', 'README.en.md')
 IGNORED = {'__pycache__', '.data', 'node_modules', '.git', 'dist', 'data', 'history-v1', 'usage-v1', 'sdk'}
 
+
+def _python_cmd():
+    return 'python' if sys.platform == 'win32' else 'python3'
+
 def lifecycle_operation(function):
     @wraps(function)
     def locked(*args, **kwargs):
@@ -131,6 +135,13 @@ def desktop_launcher():
     return module
 
 
+def sidecar_runtime():
+    spec = importlib.util.spec_from_file_location('pulse_sidecar_runtime', SOURCE / 'compat' / 'sidecar_runtime.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _current_profile():
     if os.environ.get('AG_PULSE_PROFILE'):
         return Path(os.environ['AG_PULSE_PROFILE']).expanduser()
@@ -207,6 +218,9 @@ def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, la
     elif not panel_only:
         remove_verified_legacy_adapter()
     PLUGIN.mkdir(parents=True, exist_ok=True)
+    sr = sidecar_runtime()
+    installed_sidecar = PLUGIN / 'sidecars' / 'panel' / 'sidecar.json'
+    existing_sidecar = sr.read_sidecar_config(installed_sidecar)
     for name in RUNTIME_FILES:
         source, target = SOURCE / name, PLUGIN / name
         if source.resolve() == target.resolve():
@@ -216,6 +230,23 @@ def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, la
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.log', '.data', 'node_modules', 'data', 'history-v1', 'sdk'))
         else:
             shutil.copy2(source, target)
+    source_sidecar = SOURCE / 'sidecars' / 'panel' / 'sidecar.json'
+    sidecar_result = {'patched': False, 'warning': None}
+    if installed_sidecar.is_file() and (not source_sidecar.exists() or source_sidecar.resolve() != installed_sidecar.resolve()):
+        sidecar_result = sr.adapt_sidecar_file(
+            installed_sidecar,
+            existing_config=existing_sidecar,
+            home=HOME,
+            target=PLUGIN,
+            app_path=APP if APP.is_file() else None,
+            preferred_node=node,
+        )
+    if sidecar_result.get('patched'):
+        encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
+        safe_cmd = str(sidecar_result['command']).encode(encoding, errors='backslashreplace').decode(encoding)
+        print(f"Configured installed sidecar runtime ({sidecar_result['reason']}): {safe_cmd}")
+    elif sidecar_result.get('warning'):
+        print(f"Warning: {sidecar_result['warning']}", file=sys.stderr)
     if legacy_loader:
         subprocess.run([sys.executable, str(SOURCE / 'compat' / 'patch-loader.py'), '--apply'], check=True,
                        env={**os.environ, 'AG_PULSE_APP_ASAR': str(APP)})
@@ -248,7 +279,8 @@ def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, la
         print('Fully quit and reopen Antigravity from your shortcut/launcher to start the plugin runtime. App updates no longer overwrite the inline adapter.')
     elif not panel_only and not legacy_loader and host['requiresDebugFlag']:
         print('Note: Antigravity', host['version'] or '2.33+', 'requires --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 for the inline widget.')
-        print('Auto-relaunch recovery is enabled by default for inline installs, or run `python3 manage.py install-launcher` / `python3 manage.py launch`.')
+        py = _python_cmd()
+        print(f'Auto-relaunch recovery is enabled by default for inline installs, or run `{py} manage.py install-launcher` / `{py} manage.py launch`.')
     else:
         print('Fully quit and reopen Antigravity to start the plugin runtime. App updates no longer overwrite the inline adapter.')
     if with_cli:
@@ -260,9 +292,10 @@ def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, la
             cli_state = None
         if cli_state and cli_state.get('stale'):
             current_ver = cli_state.get('version') or 'legacy/unknown'
+            py = _python_cmd()
             print(
                 f"Note: installed CLI status line ({current_ver}) differs from source ({cli_state['sourceVersion']}). "
-                "Run 'python3 manage.py install-cli' (or pass --with-cli) to update it."
+                f"Run '{py} manage.py install-cli' (or pass --with-cli) to update it."
             )
     if with_launcher:
         launcher_result = desktop_launcher().install_launcher(HOME, LOCAL, APP)
@@ -506,9 +539,10 @@ def status():
         'cli': cli_state,
     }
     if not debug_port_available:
+        py = _python_cmd()
         payload['debugPortHint'] = (
             'Antigravity 2.33+ requires --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 '
-            "for the inline toolbar. Run 'python3 manage.py install-launcher' or 'python3 manage.py launch --relaunch'."
+            f"for the inline toolbar. Run '{py} manage.py install-launcher' or '{py} manage.py launch --relaunch'."
         )
     print(json.dumps(payload, indent=2))
 

@@ -506,6 +506,12 @@ class DesktopLauncherTests(unittest.TestCase):
                 )
                 self.assertEqual(verify.returncode, 0, verify.stderr)
 
+    def test_python_cmd_matches_platform(self):
+        with patch.object(manager.sys, 'platform', 'win32'):
+            self.assertEqual(manager._python_cmd(), 'python')
+        with patch.object(manager.sys, 'platform', 'darwin'):
+            self.assertEqual(manager._python_cmd(), 'python3')
+
 
 if __name__ == '__main__':
     unittest.main()

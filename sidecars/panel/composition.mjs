@@ -43,6 +43,40 @@ function sanitizeDrilldownChildren(items, depth = 0) {
     .slice(0, depth === 0 ? 128 : 64);
 }
 
+export function parseTruncatedTokenBase(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.groups) || !raw.groups.length) return null;
+  const groups = raw.groups
+    .map(group => {
+      const name = cleanText(group?.name, 64);
+      if (!name) return null;
+      const type = cleanText(group?.type, 48) || null;
+      const id = HOST_GROUP_IDS.get(type || '') || HOST_GROUP_IDS.get(name.toLowerCase()) || name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      const rawChildren = Array.isArray(group?.children) ? group.children : [];
+      const items = rawChildren
+        .map(c => {
+          const cName = cleanText(c?.name, 200);
+          const cTok = c?.numTokens === undefined && c?.tokens === undefined ? 0 : tokenCount(c?.numTokens ?? c?.tokens);
+          if (!cName || cTok === null) return null;
+          return { name: cName, tokens: cTok };
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.tokens - a.tokens)
+        .slice(0, 64);
+      const grpTok = group?.numTokens === undefined && group?.tokens === undefined
+        ? items.reduce((s, it) => s + it.tokens, 0)
+        : tokenCount(group?.numTokens ?? group?.tokens);
+      if (grpTok === null || (!items.length && grpTok <= 0)) return null;
+      return { id, name, type, tokens: grpTok, items };
+    })
+    .filter(Boolean)
+    .slice(0, 16);
+  if (!groups.length) return null;
+  const totalItems = groups.reduce((n, g) => n + (g.items.length || 1), 0);
+  const sumTokens = groups.reduce((n, g) => n + g.tokens, 0);
+  const totalTokens = raw.totalTokens === undefined ? sumTokens : (tokenCount(raw.totalTokens) ?? sumTokens);
+  return { totalTokens, totalItems, groups };
+}
+
 // The customization layer (rules/skills/subagents/MCP tool definitions) is exact
 // from GetTokenBase; dynamic conversation content is an estimate unless
 // StreamAgentStateUpdates provides authoritative per-category host tokenGroups.
@@ -75,6 +109,7 @@ export function tokenBaseMetrics(response) {
     remainingRulesBudget: tokenCount(response.remainingRulesBudget),
     groups,
     drilldown,
+    truncated: parseTruncatedTokenBase(response.truncatedCustomizationTokenBase),
     source: 'GetTokenBase',
   };
 }
@@ -252,7 +287,11 @@ function trendMetrics(steps = [], generators = [], maxPoints = 96, maxTokens = n
     };
   };
   return {
-    points: points.slice(offset).map(point => ({ inputTokens: point.inputTokens })),
+    points: points.slice(offset).map(point => (
+      point.anchor !== null
+        ? { inputTokens: point.inputTokens, anchor: point.anchor }
+        : { inputTokens: point.inputTokens }
+    )),
     markers: markers.filter(marker => marker.pointIndex >= offset).map(markerExtras),
     totalRequests: points.length, totalMarkers: markers.length,
   };
@@ -282,7 +321,7 @@ function hostSegments(usedTokens, maxTokens, hostUsage) {
 }
 
 function buildCustomizationPayload(tokenBase) {
-  if (!tokenBase) return { available: false, tokens: null, budget: null, remainingBudget: null, rulesBudget: null, remainingRulesBudget: null, groups: null, drilldown: null };
+  if (!tokenBase) return { available: false, tokens: null, budget: null, remainingBudget: null, rulesBudget: null, remainingRulesBudget: null, groups: null, drilldown: null, truncated: null };
   return {
     available: true,
     tokens: tokenBase.totalTokens,
@@ -292,6 +331,7 @@ function buildCustomizationPayload(tokenBase) {
     remainingRulesBudget: tokenBase.remainingRulesBudget ?? null,
     groups: tokenBase.groups,
     drilldown: Array.isArray(tokenBase.drilldown) ? tokenBase.drilldown : null,
+    truncated: tokenBase.truncated ?? null,
   };
 }
 

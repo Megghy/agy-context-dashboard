@@ -226,3 +226,54 @@ test('turnFooter is omitted when unset, defaults to true and validates booleans'
   fail=true;await ctrl.choose(false);assert.equal(ctrl.enabled,false);assert.equal(ctrl.error,true);
   ctrl.dispose();
 });
+
+test('quotaFetch is omitted when unset, defaults to true, validates booleans and syncs controller',async t=>{
+  const {file,store}=await fixture(t);
+  const language=create(null);assert.equal(language.normalizeQuotaFetch(undefined),true);assert.equal(language.normalizeQuotaFetch(false),false);assert.equal(language.normalizeQuotaFetch('no'),true);
+  const initial=await store.get();
+  assert.equal(Object.hasOwn(initial,'quotaFetch'),false);
+  await store.set({quotaFetch:false});
+  let saved=await new PreferencesStore({file}).get();assert.equal(saved.quotaFetch,false);assert.equal(saved.language,null);
+  await store.set({language:'zh-CN'});await store.set({quotaFetch:true});
+  saved=await new PreferencesStore({file}).get();assert.equal(saved.quotaFetch,true);assert.equal(saved.language,'zh-CN');
+  for(const bad of [{quotaFetch:'false'},{quotaFetch:0},{quotaFetch:null},{quotaFetch:false,extra:'x'}])await assert.rejects(store.set(bad));
+  let revision=1,fail=false;
+  const ctrl=language.connectQuotaFetch({initial:false,write:async input=>{if(fail)throw Error('io');return {language:null,quotaFetch:input.quotaFetch,revision:++revision};}});
+  assert.equal(ctrl.enabled,false);
+  await ctrl.choose(true);assert.equal(ctrl.enabled,true);assert.equal(ctrl.error,false);
+  ctrl.sync({language:null,quotaFetch:false,revision:1});assert.equal(ctrl.enabled,true);
+  fail=true;await ctrl.choose(false);assert.equal(ctrl.enabled,false);assert.equal(ctrl.error,true);
+  ctrl.dispose();
+});
+
+test('runtime preference bridges whitelist sidebarDashboard and quotaFetch alongside PreferencesStore',async t=>{
+  const {file,store}=await fixture(t);
+  await store.set({sidebarDashboard:false,quotaFetch:false});
+  const saved=await new PreferencesStore({file}).get();
+  assert.equal(saved.sidebarDashboard,false);assert.equal(saved.quotaFetch,false);
+
+  for(const rel of ['../../../compat/ipc-host.cjs','../../../compat/runtime-ui.mjs','../../../compat/preferences.mjs']){
+    const src=await readFile(new URL(rel,import.meta.url),'utf8');
+    for(const key of ['sidebarDashboard','quotaFetch']){
+      assert.ok(src.includes(`'${key}'`),`${rel} should whitelist ${key}`);
+    }
+  }
+  const inlineSrc=await readFile(new URL('../../../compat/inline-widget.cjs',import.meta.url),'utf8');
+  assert.ok(inlineSrc.includes("sidebarDashboard.error?t('sidebarDashboardSaveFailed')"));
+});
+
+test('PreferencesStore ignores legacy compactAdvisor field on disk and preserves backward compatibility',async t=>{
+  const {file,store}=await fixture(t);
+  const {writeFile}=await import('node:fs/promises');
+  await writeFile(file,JSON.stringify({schema:1,language:'zh-CN',compactAdvisor:true,revision:5})+'\n','utf8');
+  const loaded=await new PreferencesStore({file}).get();
+  assert.equal(loaded.language,'zh-CN');
+  assert.equal(loaded.revision,5);
+  assert.equal(Object.hasOwn(loaded,'compactAdvisor'),false);
+  const updated=await store.set({quotaFetch:false});
+  assert.equal(updated.quotaFetch,false);
+  assert.equal(updated.language,'zh-CN');
+  assert.equal(Object.hasOwn(updated,'compactAdvisor'),false);
+  const savedOnDisk=JSON.parse(await readFile(file,'utf8'));
+  assert.equal(Object.hasOwn(savedOnDisk,'compactAdvisor'),false);
+});

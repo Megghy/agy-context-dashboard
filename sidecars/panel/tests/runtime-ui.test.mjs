@@ -363,3 +363,133 @@ test('runtime bridge allows autoRelaunchDebug boolean preference updates',async(
   assert.ok(c.calls.some(call=>call.params.expression?.includes('"autoRelaunchDebug":true')));
   await ui.stop();
 });
+
+test('rendererBridge transient failures must not return enabled: false', async () => {
+  const window = {}; window.top = window;
+  const sent = [];
+  let shouldThrow = false;
+  window.__agPulseRuntimeCallV4 = payload => {
+    if (shouldThrow) throw new Error('binding temporarily unavailable');
+    sent.push(JSON.parse(payload));
+  };
+  let nextTimer = 0;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms) => {
+    const id = ++nextTimer;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const fakeClearTimeout = id => { timers.delete(id); };
+  const source = makeRendererSource('module.exports = function(){return {};};', 'module.exports = function(){};');
+  runInNewContext(source, { window, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout });
+
+  const pending = Array.from({ length: 8 }, (_, idx) => window.agPulseHost.getMetrics({ conversationId: `c-${idx}` }));
+  assert.equal(sent.length, 8);
+  const overflow = await window.agPulseHost.getMetrics({ conversationId: 'overflow' });
+  assert.equal(overflow.connection, 'offline');
+  assert.equal(overflow.enabled, undefined);
+
+  const firstTimeout = [...timers.values()][0];
+  assert.equal(firstTimeout.ms, 15000);
+  firstTimeout.fn();
+  const timedOut = await pending[0];
+  assert.equal(timedOut.connection, 'offline');
+  assert.equal(timedOut.enabled, undefined);
+
+  shouldThrow = true;
+  const threw = await window.agPulseHost.getMetrics({ conversationId: 'throw' });
+  assert.equal(threw.connection, 'offline');
+  assert.equal(threw.enabled, undefined);
+
+  shouldThrow = false;
+  const disposedTarget = pending[1];
+  window.__agPulseRuntimeBridge.dispose();
+  for (let i = 2; i < pending.length; i++) await pending[i];
+  const disposed = await disposedTarget;
+  assert.equal(disposed.connection, 'offline');
+  assert.equal(disposed.enabled, false);
+});
+
+test('inflight >= 8 replies immediately instead of silently dropping renderer requests', async () => {
+  const held = [];
+  const { ui, connections, state } = fixture();
+  ui.snapshot = async () => {
+    state.calls++;
+    const p = Promise.withResolvers();
+    held.push(p);
+    return p.promise;
+  };
+  await ui.tick();
+  const c = connections[0];
+  const req = (id, type = 'metrics', input = { conversationId: null }) =>
+    ui.event(c, { method: 'Runtime.bindingCalled', params: { name: ui.binding, executionContextId: 7, payload: JSON.stringify({ id, type, input }) } });
+
+  const inFlight = Array.from({ length: 8 }, (_, i) => req(i + 1));
+  await new Promise(r => setImmediate(r));
+  assert.equal(c.inflight, 8);
+  assert.equal(state.calls, 8);
+
+  await req(9, 'metrics', { conversationId: null });
+  await req(10, 'preferences', { language: 'en' });
+  assert.equal(state.calls, 8);
+
+  const evals = c.calls.filter(call => call.method === 'Runtime.evaluate').map(call => call.params.expression || '');
+  const reply9 = evals.find(expr => expr.includes('resolve(9,'));
+  const reply10 = evals.find(expr => expr.includes('resolve(10,'));
+  assert.ok(reply9, '9th metrics request must receive immediate reply instead of hanging');
+  assert.match(reply9, /"connection":"offline"/);
+  assert.equal(reply9.includes('"enabled":false'), false);
+  assert.ok(reply10, '10th preferences request must receive immediate error reply');
+  assert.match(reply10, /"error":/);
+
+  for (const p of held) p.resolve({ connection: 'live', groups: [], speed: null });
+  await Promise.all(inFlight);
+  await ui.stop();
+});
+
+test('transient CDP heartbeat timeout tolerates hiccups and preserves live UI on reconnect', async () => {
+  const { ui, connections, state } = fixture();
+  await ui.tick();
+  const c = connections[0];
+  const orig = c.command.bind(c);
+  let failHeartbeat = 0;
+  c.command = async (method, params = {}) => {
+    if (method === 'Runtime.evaluate' && params.returnByValue && failHeartbeat > 0) {
+      failHeartbeat--;
+      throw new Error('Renderer command timeout');
+    }
+    return orig(method, params);
+  };
+
+  failHeartbeat = 1;
+  await ui.tick();
+  assert.equal(connections.length, 1);
+  assert.equal(c.closed, false);
+  assert.equal(ui.health.state, 'mounted');
+  assert.equal(c.calls.some(call => call.params.expression?.includes('__agPulseDispose')), false);
+
+  failHeartbeat = 0;
+  await ui.tick();
+  assert.equal(connections.length, 1);
+  assert.equal(c.closed, false);
+  assert.equal(ui.health.state, 'mounted');
+
+  failHeartbeat = 2;
+  await ui.tick();
+  assert.equal(c.closed, false);
+  await ui.tick();
+  assert.equal(c.closed, true);
+  assert.ok(c.calls.some(call => call.method === 'Page.removeScriptToEvaluateOnNewDocument'));
+  assert.ok(c.calls.some(call => call.params.expression?.includes('__agPulseRuntimeBridge?.reconnect?.()')));
+  assert.equal(c.calls.some(call => call.params.expression?.includes('__agPulseDispose')), false);
+
+  await ui.tick();
+  assert.equal(connections.length, 2);
+  assert.equal(ui.health.state, 'mounted');
+
+  state.enabled = false;
+  await ui.tick();
+  assert.equal(connections[1].closed, true);
+  assert.ok(connections[1].calls.some(call => call.params.expression?.includes('__agPulseDispose')));
+  await ui.stop();
+});

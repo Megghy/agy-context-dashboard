@@ -64,6 +64,7 @@ const GENERATOR_AUDIT_PROJECTION = {
         model: scalar,
         modelDisplayName: scalar,
         responseModel: scalar,
+        chatStartMetadata: { createdAt: scalar },
         usage: {
           apiProvider: scalar,
           responseId: scalar,
@@ -302,6 +303,8 @@ function buildGeneratorDeltaMap(generators, modelAliases = null) {
   const stepToDelta = new Map();
   const seen = new Set();
   let prevTotal = null;
+  let prevRead = null;
+  let prevModel = null;
   for (const [index, g] of (Array.isArray(generators) ? generators : []).entries()) {
     const usage = g?.chatModel?.usage;
     if (!usage || typeof usage !== 'object') continue;
@@ -316,17 +319,62 @@ function buildGeneratorDeltaMap(generators, modelAliases = null) {
     seen.add(id);
     const total = input + read + write;
     const delta = prevTotal === null ? total : total - prevTotal;
+    const model = resolveAuditModel(g.chatModel?.modelDisplayName || g.chatModel?.responseModel || g.chatModel?.model || usage.model || '', modelAliases);
+    const hitRatio = total > 0 ? read / total : null;
+    const prev = prevTotal === null ? null : { total: prevTotal, read: prevRead, model: prevModel };
     prevTotal = total;
+    prevRead = read;
+    if (model) prevModel = model;
+    const createdAt = typeof g.chatModel?.chatStartMetadata?.createdAt === 'string' ? g.chatModel.chatStartMetadata.createdAt : null;
     const indices = Array.isArray(g.stepIndices) ? g.stepIndices.filter(n => Number.isInteger(n) && n >= 0) : [];
     if (indices.length) {
       const anchor = Math.min(...indices);
       stepToDelta.set(anchor, {
         delta,
-        model: resolveAuditModel(g.chatModel?.modelDisplayName || g.chatModel?.responseModel || g.chatModel?.model || usage.model || '', modelAliases),
+        total,
+        uncachedTokens: input,
+        cacheReadTokens: read,
+        hitRatio,
+        model,
+        createdAt,
+        prev,
       });
     }
   }
   return stepToDelta;
+}
+
+/**
+ * Classify observable per-step context spikes or warm-to-cold cache drops
+ * without attributing unobservable host or provider causes.
+ */
+export function classifyStepSpike({ reqMetrics, contextDeltaTokens, idleGapSec, sawCompaction, isCompaction }) {
+  if (isCompaction) return null;
+  if (!reqMetrics) {
+    if (contextDeltaTokens !== null && contextDeltaTokens >= 20_000) {
+      return { kind: 'context-jump', cause: 'delta', deltaTokens: contextDeltaTokens };
+    }
+    return null;
+  }
+  const { total, uncachedTokens, hitRatio, model, prev } = reqMetrics;
+  const warmPrior = prev !== null && (prev.read >= 40_000 || prev.total >= 50_000);
+  const coldCollapse = warmPrior && total >= 50_000 && uncachedTokens >= 50_000 && hitRatio !== null && hitRatio < 0.5;
+  if (coldCollapse) {
+    if (sawCompaction) return { kind: 'cache-miss', cause: 'post-compaction', uncachedTokens };
+    if (model && prev.model && model !== prev.model) {
+      return { kind: 'cache-miss', cause: 'model-switch', uncachedTokens, fromModel: prev.model, toModel: model };
+    }
+    if (idleGapSec !== null && idleGapSec >= 120) {
+      return { kind: 'cache-miss', cause: 'idle-gap', uncachedTokens, idleSeconds: idleGapSec };
+    }
+    return { kind: 'cache-miss', cause: 'uncached', uncachedTokens };
+  }
+  const isInitial = prev === null;
+  const isContextJump = (!isInitial && contextDeltaTokens !== null && contextDeltaTokens >= 20_000) || (isInitial && total >= 100_000);
+  if (isContextJump) {
+    return { kind: 'context-jump', cause: 'delta', deltaTokens: contextDeltaTokens };
+  }
+  return null;
 }
 
 function buildStepSummaryLabel(type, step, fileInfo, commandText) {
@@ -357,6 +405,10 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
   const maxCommands = 500;
   let totalSteps = 0;
   let totalCommands = 0;
+  let lastStepEndMs = null;
+  let idleGapSinceReqSec = null;
+  let sawCompactionSinceReq = false;
+  let fallbackPrevReq = null;
 
   const addStep = (step, i = totalSteps) => {
     totalSteps += 1;
@@ -407,6 +459,7 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
           exitCode: Number.isInteger(step.runCommand?.exitCode) ? step.runCommand.exitCode : null,
           shell: cleanText(step.runCommand?.shellName || '', 32) || null,
           durationMs: stepDurationMs(step.metadata),
+          outputTokens: transcriptEntry && Number.isSafeInteger(transcriptEntry.tokens) && transcriptEntry.tokens > 0 ? transcriptEntry.tokens : null,
           status: cleanText(String(step.status || '').replace(/^CORTEX_STEP_STATUS_/, ''), 32) || null,
           createdAt: typeof step.metadata?.createdAt === 'string' ? step.metadata.createdAt : null,
         });
@@ -420,6 +473,7 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
     const responseTokens = tokenCount(usage?.responseOutputTokens);
     const outputTokens = tokenCount(usage?.outputTokens);
     const cacheReadTokens = tokenCount(usage?.cacheReadTokens);
+    const cacheWriteTokens = tokenCount(usage?.cacheWriteTokens) ?? 0;
 
     const isUser = type === 'USER_INPUT';
     const isThinking = type === 'PLANNER_RESPONSE' && ((thinkingTokens ?? 0) > 0 || step.plannerResponse?.thinking === true || Boolean(step.plannerResponse?.thinkingDuration));
@@ -435,23 +489,67 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
     if (isAnswer) counts.answer++;
     if (isCompaction) counts.compactions++;
 
-    const categories = [];
-    if (isUser) categories.push('user');
-    if (isThinking) categories.push('thinking');
-    if (isTools) categories.push('tools');
-    if (isAnswer) categories.push('answer');
-
     const reqInfo = stepDeltaMap.get(i);
+    const stepCreatedAt = typeof step.metadata?.createdAt === 'string' ? step.metadata.createdAt : (reqInfo?.createdAt || null);
+    const startMs = Date.parse(step.metadata?.startedAt || stepCreatedAt || '');
+    const endMs = Date.parse(step.metadata?.completedAt || stepCreatedAt || '');
+    const stepGapSec = Number.isFinite(startMs) && lastStepEndMs !== null && startMs > lastStepEndMs
+      ? Math.round((startMs - lastStepEndMs) / 1000)
+      : null;
+    if (stepGapSec !== null) idleGapSinceReqSec = Math.max(idleGapSinceReqSec ?? 0, stepGapSec);
+    if (Number.isFinite(endMs) && (lastStepEndMs === null || endMs > lastStepEndMs)) lastStepEndMs = endMs;
+
+    let reqMetrics = reqInfo || null;
+    const hasInlineUsage = stepDeltaMap.size === 0 && inputTokens !== null && (inputTokens > 0 || (cacheReadTokens ?? 0) > 0);
+    if (!reqMetrics && hasInlineUsage) {
+      const read = cacheReadTokens ?? 0;
+      const total = inputTokens + read + cacheWriteTokens;
+      const delta = fallbackPrevReq === null ? total : total - fallbackPrevReq.total;
+      const model = resolveAuditModel(step.metadata?.generatorModel || '', modelAliases);
+      reqMetrics = {
+        delta,
+        total,
+        uncachedTokens: inputTokens,
+        cacheReadTokens: read,
+        hitRatio: total > 0 ? read / total : null,
+        model,
+        prev: fallbackPrevReq,
+      };
+      fallbackPrevReq = { total, read, model };
+    }
+
     let contextDeltaTokens = null;
     let deltaEstimated = false;
     if (reqInfo) {
       contextDeltaTokens = reqInfo.delta;
+    } else if (reqMetrics) {
+      contextDeltaTokens = reqMetrics.delta;
     } else if (outputTokens !== null && outputTokens > 0) {
       contextDeltaTokens = outputTokens;
     } else if (transcriptEntry && transcriptEntry.tokens > 0) {
       contextDeltaTokens = transcriptEntry.tokens;
       deltaEstimated = true;
     }
+
+    const spike = classifyStepSpike({
+      reqMetrics,
+      contextDeltaTokens,
+      idleGapSec: reqMetrics ? (idleGapSinceReqSec ?? stepGapSec) : stepGapSec,
+      sawCompaction: sawCompactionSinceReq,
+      isCompaction,
+    });
+    if (isCompaction) sawCompactionSinceReq = true;
+    else if (reqMetrics) {
+      sawCompactionSinceReq = false;
+      idleGapSinceReqSec = null;
+    }
+
+    const categories = [];
+    if (isUser) categories.push('user');
+    if (isThinking) categories.push('thinking');
+    if (isTools) categories.push('tools');
+    if (isAnswer) categories.push('answer');
+    if (spike) categories.push('spikes');
 
     const toolNames = [];
     if (toolName) toolNames.push(toolName);
@@ -465,7 +563,7 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
       type,
       categories,
       status: cleanText(String(step.status || '').replace(/^CORTEX_STEP_STATUS_/, ''), 32) || null,
-      createdAt: typeof step.metadata?.createdAt === 'string' ? step.metadata.createdAt : null,
+      createdAt: stepCreatedAt,
       model: resolveAuditModel(reqInfo?.model || step.metadata?.generatorModel || '', modelAliases),
       inputTokens,
       thinkingTokens,
@@ -474,6 +572,7 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
       cacheReadTokens,
       contextDeltaTokens,
       deltaEstimated,
+      ...(spike ? { spike } : {}),
       toolNames: toolNames.slice(0, 8),
       label: buildStepSummaryLabel(type, step, fileInfo, commandText),
     });
@@ -485,12 +584,18 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
       .map(item => ({
         ...item,
         ops: OP_ORDER.filter(op => item.ops.has(op)),
+        thrashing: item.edits >= 5,
       }))
-      .sort((a, b) => b.lastStepIndex - a.lastStepIndex)
+      .sort((a, b) => {
+        if (a.thrashing !== b.thrashing) return a.thrashing ? -1 : 1;
+        if (a.thrashing) return b.edits - a.edits || b.lastStepIndex - a.lastStepIndex;
+        return b.lastStepIndex - a.lastStepIndex;
+      })
       .slice(0, 500);
 
     const truncatedSteps = totalSteps > maxSteps;
     const boundedSteps = stepEntries.length > maxSteps ? stepEntries.slice(-maxSteps) : stepEntries;
+    const spikeCount = boundedSteps.reduce((n, s) => n + (Array.isArray(s.categories) && s.categories.includes('spikes') ? 1 : 0), 0);
 
     return {
       version: 1,
@@ -498,6 +603,7 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
       totalSteps,
       totalFiles: fileMap.size,
       totalCommands,
+      spikeCount,
       counts,
       truncated: truncatedSteps || fileMap.size > 500 || totalCommands > maxCommands,
       files,
@@ -767,7 +873,7 @@ export async function summarizeTranscriptArchive(root, conversationId, { modelAl
     compactionMarkers: compactions,
   };
   const contextComposition = context && context.maxTokens ? compositionMetrics({ context, transcript: transcriptStats }) : null;
-  const est = estimateModelsCost(Object.fromEntries(modelMap));
+  const est = estimateModelsCost(Object.fromEntries(modelMap), { date: lastActiveAt || undefined });
 
   return {
     source: 'Local archived transcript',

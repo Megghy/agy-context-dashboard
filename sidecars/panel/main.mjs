@@ -69,10 +69,12 @@ const metrics = async input => {
   const liveTheme=integration.rendererTheme;
   const theme=(liveTheme?.fontFamily||liveTheme?.monoFontFamily)?{...liveTheme,...hostTheme}:hostTheme;
   const update = typeof updater?.passiveSummary==='function' ? updater.passiveSummary() : { available: false, latestVersion: null };
+  const quotaFetch = prefs?.quotaFetch !== false;
   if(input?.usageOnly===true){
-    if(!store.serverPid&&!store.identity){try{await store.snapshot({conversationId:null,force:false,selectLatest:false,orchestratorSettings});}catch{}}
+    if(!store.serverPid&&!store.identity){try{await store.snapshot({conversationId:null,force:false,quotaFetch,selectLatest:false,orchestratorSettings});}catch{}}
     const requestedScope=(input.usageScope==='local'||input.usageScope==='account')?input.usageScope:(prefs?.usageScope||'local');
-    return {connection:store.quota?'live':'stale',groups:store.quota||[],speed:null,usage:await usage.snapshot({sync:false,scope:requestedScope,groups:store.quota}),preferences:prefs,theme,orchestratorSettings,integration:integration.health,update};
+    const groups=quotaFetch?(store.quota||[]):[];
+    return {connection:quotaFetch?(store.quota?'live':'stale'):'live',groups,speed:null,usage:await usage.snapshot({sync:false,scope:requestedScope,groups}),preferences:prefs,theme,orchestratorSettings,integration:integration.health,update};
   }
   const remoteHost = sanitizeRemoteHost(input?.remoteHost);
   if (remoteHost) {
@@ -84,7 +86,7 @@ const metrics = async input => {
         remoteBackoff.markOk(resolved.endpoint.origin);
         let localBase = null;
         if (!Array.isArray(remoteRes.data?.groups) || !remoteRes.data.groups.length) {
-          localBase = await store.snapshot({ conversationId: null, force: false, selectLatest: false, orchestratorSettings }).catch(() => null);
+          localBase = await store.snapshot({ conversationId: null, force: false, quotaFetch, selectLatest: false, orchestratorSettings }).catch(() => null);
         }
         return mergeRemoteMetrics({
           remoteData: remoteRes.data,
@@ -117,7 +119,7 @@ const metrics = async input => {
             if (comp) speed.contextComposition = comp;
           }
           speed.conversationId = input.conversationId.toLowerCase();
-          const localBase = await store.snapshot({ conversationId: null, force: input?.force === true, quotaRefresh: input?.quotaRefresh === true, selectLatest: false, orchestratorSettings }).catch(() => null);
+          const localBase = await store.snapshot({ conversationId: null, force: input?.force === true, quotaRefresh: input?.quotaRefresh === true, quotaFetch, selectLatest: false, orchestratorSettings }).catch(() => null);
           return mergeRemoteMetrics({
             remoteData: { connection: 'live', groups: [], speed },
             localBase,
@@ -133,7 +135,7 @@ const metrics = async input => {
         }
       }
     }
-    const localBase = await store.snapshot({ conversationId: null, force: input?.force === true, quotaRefresh: input?.quotaRefresh === true, selectLatest: false, orchestratorSettings }).catch(() => null);
+    const localBase = await store.snapshot({ conversationId: null, force: input?.force === true, quotaRefresh: input?.quotaRefresh === true, quotaFetch, selectLatest: false, orchestratorSettings }).catch(() => null);
     return buildRemoteFallbackMetrics({
       localBase,
       remoteHost,
@@ -145,7 +147,7 @@ const metrics = async input => {
       update,
     });
   }
-  const base=await store.snapshot({...input,orchestratorSettings});if(input?.usageSync===true)void usage.sync(true);
+  const base=await store.snapshot({...input,quotaFetch,orchestratorSettings});if(input?.usageSync===true)void usage.sync(true);
   const requestedScope=(input?.usageScope==='local'||input?.usageScope==='account')?input.usageScope:(prefs?.usageScope||'local');
   return {...base,...(liveComposerModel?{composerModel:liveComposerModel}:{}),usage:await usage.snapshot({sync:input?.usageSync===true,scope:requestedScope,groups:base.groups}),preferences:prefs,theme,orchestratorSettings,integration:integration.health,update};
 };
@@ -168,7 +170,8 @@ const sessionInsights = async input => {
     await store.listConversations(input?.force === true);
     liveSummaries = store.client.reader?.summaries || liveSummaries;
   } catch {}
-  if (!store.accountCredits) {
+  const prefs = await preferences.snapshot().catch(() => null);
+  if (prefs?.quotaFetch !== false && !store.accountCredits) {
     try { await store.refreshQuota(false); } catch {}
   }
   return insightsScanner.overview({
@@ -185,7 +188,7 @@ const usageSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','usage-
 const updateSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','update-ui.cjs'),'utf8');return `window.__agPulseUpdateFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};
 const contextLimitSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','context-limit.cjs'),'utf8');return `window.__agPulseContextLimitFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};
 const hostI18nSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','host-i18n.cjs'),'utf8');let dict={};try{dict=JSON.parse(readFileSync(join(HERE,'..','..','compat','host-i18n-dict.json'),'utf8').replace(/^\uFEFF/,''));}catch{}return `window.__agPulseHostI18nDict=${JSON.stringify(dict)};window.__agPulseHostI18nFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};
-const hostSettingsSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','host-settings.cjs'),'utf8');return `window.__agPulseVersion=${JSON.stringify(pluginVersion)};window.__agPulseHostSettingsFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};
+const hostSettingsSource=()=>{const s=readFileSync(join(HERE,'..','..','compat','host-settings.cjs'),'utf8');const panelWebPort=process.env.ANTIGRAVITY_SIDECAR_WEB_PORT;const panelUiToken=process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;const panelBaseUrl=(panelWebPort&&panelUiToken)?`plugin://antigravity-pulse--panel-${encodeURIComponent(panelWebPort)}/?token=${encodeURIComponent(panelUiToken)}`:'';return `window.__agPulseVersion=${JSON.stringify(pluginVersion)};window.__agPulsePanelUrl=${JSON.stringify(panelBaseUrl)};window.__agPulseHostSettingsFactory=(${s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'')});`;};
 const staticFiles = { '/': ['index.html', 'text/html'], '/styles.css': ['styles.css', 'text/css'], '/format.mjs': ['format.mjs', 'text/javascript'] };
 const inlineSource=()=>{
   const file=readFileSync(join(HERE,'..','..','compat','inline-widget.cjs'),'utf8');
@@ -204,7 +207,8 @@ const runtimeSettings = () => {
   try { if (JSON.parse(readFileSync(paths.pluginConfig,'utf8').replace(/^\uFEFF/,'')).plugins?.['antigravity-pulse']?.enabled === false) settings.enabled = false; } catch {}
   settingsCache=settings;settingsAt=Date.now();return settings;
 };
-const sidecarStartedAt = Date.now();
+let sidecarStartedAt = Date.now();
+const AUTO_RELAUNCH_WINDOW_MS = process.platform === 'win32' ? 60000 : 20000;
 let autoRelaunchTriggered = false;
 let missingPortTicks = 0, lastLaunchRepairAt = 0, cachedLaunch = null;
 const resolveHostResources = () => {
@@ -276,20 +280,21 @@ const integration = new RuntimeUi({
     const launch = await syncLaunchConfig();
     if (host.requiresDebugFlag || (missingPortTicks >= 2 && store.serverPid)) {
       const configured = Boolean(launch?.configured);
+      const launchHintCmd = process.platform === 'win32' ? 'python manage.py launch' : 'python3 manage.py launch';
       return {
         reason: 'debug-port-disabled',
         ...(host.version ? { hostVersion: host.version } : {}),
         launchConfigured: configured,
         message: configured
-          ? 'Host started without --remote-debugging-port=0; launch shortcuts are configured—fully quit and reopen Antigravity (or run python manage.py launch).'
-          : 'Antigravity 2.33+ requires --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 (or python3 manage.py launch) for the inline widget.',
+          ? `Host started without --remote-debugging-port=0; launch shortcuts are configured—fully quit and reopen Antigravity (or run ${launchHintCmd}).`
+          : `Antigravity 2.33+ requires --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 (or ${launchHintCmd}) for the inline widget.`,
       };
     }
     return null;
   },
   onMissingDebugPort: async () => {
     if (autoRelaunchTriggered) return;
-    if (Date.now() - sidecarStartedAt > 20000) return;
+    if (Date.now() - sidecarStartedAt > AUTO_RELAUNCH_WINDOW_MS) return;
     if (ownership && !await ownership.isOwner()) return;
     const prefs = await preferences.snapshot();
     if (!prefs || prefs.error || prefs.autoRelaunchDebug === false) return;
@@ -332,6 +337,7 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     catch{return new Response(JSON.stringify({error:'Relaunch failed'}),{status:500,contentType:'application/json'});}
   },'POST');
   app.run();
+  sidecarStartedAt = Date.now();
   integration.start();
   const bridgePort = validateBridgePort(process.env.AG_PULSE_REMOTE_BRIDGE_PORT ?? runtimeSettings().remoteBridgePort);
   const remoteBridge = bridgePort

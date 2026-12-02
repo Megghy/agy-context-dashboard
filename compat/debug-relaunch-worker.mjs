@@ -149,10 +149,16 @@ export async function runRelaunchWorker(rawPayload, deps = {}) {
         await record({ outcome: 'quit-timeout', remainingPids: remaining });
         return { launched: false, reason: 'quit-timeout', remainingPids: remaining };
       }
-      if (platform === 'darwin' && !sigtermSent && (elapsed >= sigtermFallbackMs || ticks >= sigtermTicks)) {
+      if (!sigtermSent && (elapsed >= sigtermFallbackMs || ticks >= sigtermTicks)) {
         sigtermSent = true;
-        for (const pid of remaining) {
-          try { killImpl(pid, 'SIGTERM'); } catch {}
+        if (platform === 'darwin') {
+          for (const pid of remaining) {
+            try { killImpl(pid, 'SIGTERM'); } catch {}
+          }
+        } else if (platform === 'win32') {
+          for (const pid of remaining) {
+            await invokeExecFile(execFileImpl, 'taskkill', ['/PID', String(pid), '/F'], { windowsHide: true, timeout: 5000 }).catch(() => {});
+          }
         }
       }
       await sleepImpl(pollIntervalMs);

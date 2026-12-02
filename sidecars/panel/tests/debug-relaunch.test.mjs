@@ -85,12 +85,14 @@ test('inspectHostDebugState filters helpers/language_server and detects debug po
     execFileImpl: async (file, args, options) => {
       assert.equal(file, 'powershell.exe');
       assert.equal(options.windowsHide, true);
+      assert.ok(options.timeout >= 25000);
       assert.ok(args.at(-1).includes('Win32_Process'));
       return {
         stdout: '\uFEFF' + JSON.stringify([
           { ProcessId: 401, ExecutablePath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe', CommandLine: '"C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe"' },
           { ProcessId: 402, ExecutablePath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe', CommandLine: '"C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe" --type=gpu-process' },
           { ProcessId: 403, ExecutablePath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe', CommandLine: '"C:\\Users\\demo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe" --import=file:///register_loader.js main.mjs' },
+          { ProcessId: 404, ExecutablePath: 'C:\\Users\\中文\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe', CommandLine: 'C:\\Users\\中文\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe --max-old-space-size=192 main.mjs' },
         ]),
       };
     },
@@ -284,6 +286,32 @@ test('worker strips ELECTRON_RUN_AS_NODE and ANTIGRAVITY_* env, parses payloads,
   assert.deepEqual(winSpawns[0].args, DEBUG_ARGS);
   assert.equal(winSpawns[0].options.env.ELECTRON_RUN_AS_NODE, undefined);
   assert.equal(winSpawns[0].options.env.ANTIGRAVITY_CSRF_TOKEN, undefined);
+
+  // Win32 falls back to taskkill /PID <pid> /F (without /T) when soft taskkill stalls
+  let winClock = 0;
+  let forceKilled = false;
+  const winFallbackExecs = [];
+  const winFallbackSpawns = [];
+  const winFallbackRes = await runRelaunchWorker(
+    { platform: 'win32', pids: [998], targetPath: 'C:\\Apps\\Antigravity\\Antigravity.exe' },
+    {
+      now: () => winClock,
+      sleepImpl: async ms => { winClock += ms; },
+      execFileImpl: async (file, args) => {
+        winFallbackExecs.push({ file, args });
+        if (args.includes('/F')) forceKilled = true;
+        return { stdout: '' };
+      },
+      isPidAliveImpl: () => !forceKilled,
+      spawnImpl: (file, args, options) => { winFallbackSpawns.push({ file, args, options }); return { on() {}, unref() {} }; },
+    },
+  );
+  assert.equal(winFallbackRes.launched, true);
+  assert.deepEqual(winFallbackExecs, [
+    { file: 'taskkill', args: ['/PID', '998'] },
+    { file: 'taskkill', args: ['/PID', '998', '/F'] },
+  ]);
+  assert.equal(winFallbackSpawns.length, 1);
 });
 
 test('worker records quit-timeout, early exit, spawn error and healthy start to its log file', async () => {
