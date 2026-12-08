@@ -18,7 +18,6 @@ const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHARD_COUNT = 64;
 const STAT_CONCURRENCY = 16;
 const PARSE_CONCURRENCY = 2;
-const SHARD_CONCURRENCY = 4;
 const FLUSH_MAX_RECORDS = 64;
 const FLUSH_MAX_BYTES = 4 * 1024 * 1024;
 const ACTIVE_GAP_CAP_MS = 15 * 60 * 1000;
@@ -670,6 +669,8 @@ export class InsightsScanner {
     now = Date.now,
     cacheTtlMs = 30_000,
     useWorker = true,
+    idleEvictMs = 120_000,
+    workerTimeoutMs = 5 * 60_000,
   } = {}) {
     this.brainRoot = brainRoot;
     this.cacheDir = cacheDir;
@@ -677,14 +678,36 @@ export class InsightsScanner {
     this.now = now;
     this.cacheTtlMs = cacheTtlMs;
     this.useWorker = useWorker;
+    this.idleEvictMs = idleEvictMs;
+    this.workerTimeoutMs = workerTimeoutMs;
     this.lastSummaries = null;
     this.lastScannedAt = 0;
     this.lastCacheInfo = null;
     this.scanning = null;
     this.disposed = false;
+    this._idleTimer = null;
+    this._activeWorker = null;
+  }
+
+  scheduleIdleEvict() {
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+    if (this.disposed || !(this.idleEvictMs > 0) || !this.lastSummaries) return;
+    this._idleTimer = setTimeout(() => {
+      this._idleTimer = null;
+      if (!this.scanning) {
+        this.lastSummaries = null;
+        this.lastCacheInfo = null;
+        this.lastScannedAt = 0;
+      }
+    }, this.idleEvictMs);
+    this._idleTimer.unref?.();
   }
 
   runScanWorker(force) {
+    if (this.disposed) return Promise.reject(new Error('InsightsScanner disposed'));
     return new Promise((resolve, reject) => {
       const worker = new Worker(new URL('./insights-worker.mjs', import.meta.url), {
         execArgv: [],
@@ -696,15 +719,29 @@ export class InsightsScanner {
         },
         resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 8, stackSizeMb: 4 },
       });
+      this._activeWorker = worker;
       let result = null;
       let workerError = null;
       let settled = false;
+      let timeoutTimer = null;
       const done = (err, val) => {
         if (settled) return;
         settled = true;
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+        if (this._activeWorker === worker) this._activeWorker = null;
         if (err) reject(err);
         else resolve(val);
       };
+      if (this.workerTimeoutMs > 0) {
+        timeoutTimer = setTimeout(() => {
+          worker.terminate().catch(() => {});
+          done(new Error('Insights scan worker timeout'));
+        }, this.workerTimeoutMs);
+        timeoutTimer.unref?.();
+      }
       worker.on('message', msg => { result = msg; });
       worker.on('error', err => { workerError = err; });
       worker.on('exit', code => {
@@ -746,7 +783,15 @@ export class InsightsScanner {
     const payload = JSON.stringify({ schema: SCHEMA_VERSION, versions: VERSIONS, entries: shard.entries });
     try {
       await writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600 });
-      await rename(tmp, file);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await rename(tmp, file);
+          break;
+        } catch (err) {
+          if (attempt >= 2 || (err?.code !== 'EPERM' && err?.code !== 'EACCES' && err?.code !== 'EBUSY')) throw err;
+          await new Promise(resolve => setTimeout(resolve, 35 * (attempt + 1)));
+        }
+      }
     } finally {
       await unlink(tmp).catch(() => {});
     }
@@ -787,6 +832,7 @@ export class InsightsScanner {
   async scan({ force = false } = {}) {
     if (this.disposed) return { summaries: this.lastSummaries || [], cacheInfo: this.lastCacheInfo };
     if (!force && this.lastSummaries && this.now() - this.lastScannedAt < this.cacheTtlMs) {
+      this.scheduleIdleEvict();
       return { summaries: this.lastSummaries, cacheInfo: this.lastCacheInfo };
     }
     if (this.scanning) return this.scanning;
@@ -798,93 +844,92 @@ export class InsightsScanner {
           this.lastSummaries = res.summaries;
           this.lastScannedAt = this.now();
           this.lastCacheInfo = res.cacheInfo;
+          this.scheduleIdleEvict();
         }
         return res;
       }
       const started = this.now();
       const targets = await this.discoverSessionFiles();
-      const neededShards = [...new Set(targets.map(t => t.shardIdx))];
-      const shardMap = new Map();
-
-      await runPool(neededShards, SHARD_CONCURRENCY, async idx => {
-        shardMap.set(idx, await this.loadShard(idx));
-      });
-
-      const summaries = [];
-      const toParse = [];
-      let cacheHits = 0;
-
+      const byShard = new Map();
       for (const target of targets) {
-        const shard = shardMap.get(target.shardIdx);
-        const existing = shard?.entries?.[target.id];
-        const same = existing?.identity &&
-          existing.identity.path === target.identity.path &&
-          existing.identity.sizeBytes === target.identity.sizeBytes &&
-          existing.identity.mtimeMs === target.identity.mtimeMs &&
-          existing.summary;
-        if (same) {
-          cacheHits++;
-          summaries.push(existing.summary);
-        } else {
-          toParse.push(target);
+        let list = byShard.get(target.shardIdx);
+        if (!list) {
+          list = [];
+          byShard.set(target.shardIdx, list);
         }
+        list.push(target);
       }
 
-      const dirtyShards = new Set();
-      let pendingRecords = 0;
-      let pendingBytes = 0;
+      const shardIndices = [...byShard.keys()];
+      const summaries = [];
+      let parsedNow = 0;
+      let cacheHits = 0;
+      let shardCursor = 0;
 
-      const flushDirty = async () => {
-        if (!dirtyShards.size) return;
-        const indices = [...dirtyShards];
-        dirtyShards.clear();
-        pendingRecords = 0;
-        pendingBytes = 0;
-        await runPool(indices, SHARD_CONCURRENCY, async idx => {
-          const shard = shardMap.get(idx);
-          if (shard) await this.writeShard(idx, shard);
-        });
-      };
+      const shardWorkers = Array.from({ length: Math.min(PARSE_CONCURRENCY, shardIndices.length) }, async () => {
+        const parser = new TrajectoryJson({ projection: INSIGHTS_LINE_PROJECTION, maxRetainedBytes: 65536 });
+        const buffer = Buffer.allocUnsafe(65536);
+        while (shardCursor < shardIndices.length && !this.disposed) {
+          const idx = shardIndices[shardCursor++];
+          const shardTargets = byShard.get(idx) || [];
+          const shard = await this.loadShard(idx);
+          let dirty = false;
+          let pendingRecords = 0;
+          let pendingBytes = 0;
 
-      const sharedBuffer = Buffer.allocUnsafe(65536);
-      const sharedParser = new TrajectoryJson({ projection: INSIGHTS_LINE_PROJECTION, maxRetainedBytes: 65536 });
-      let cursor = 0;
-      const parseWorkers = Array.from({ length: Math.min(PARSE_CONCURRENCY, toParse.length) }, async (_item, workerIdx) => {
-        const parser = workerIdx === 0 ? sharedParser : new TrajectoryJson({ projection: INSIGHTS_LINE_PROJECTION, maxRetainedBytes: 65536 });
-        const buffer = workerIdx === 0 ? sharedBuffer : Buffer.allocUnsafe(65536);
-        while (cursor < toParse.length) {
-          const target = toParse[cursor++];
-          try {
-            const summary = await parseTranscriptSummaryStream(target.identity.path, target.id, { timeZone: this.timeZone, buffer, parser });
-            summaries.push(summary);
-            const shard = shardMap.get(target.shardIdx);
-            if (shard) {
-              const record = { identity: target.identity, summary };
-              shard.entries[target.id] = record;
-              dirtyShards.add(target.shardIdx);
-              pendingRecords++;
-              pendingBytes += Buffer.byteLength(JSON.stringify(record));
-              if (pendingRecords >= FLUSH_MAX_RECORDS || pendingBytes >= FLUSH_MAX_BYTES) {
-                await flushDirty();
-              }
+          for (const target of shardTargets) {
+            if (this.disposed) break;
+            const existing = shard?.entries?.[target.id];
+            const same = existing?.identity &&
+              existing.identity.path === target.identity.path &&
+              existing.identity.sizeBytes === target.identity.sizeBytes &&
+              existing.identity.mtimeMs === target.identity.mtimeMs &&
+              existing.summary;
+            if (same) {
+              cacheHits++;
+              summaries.push(existing.summary);
+              continue;
             }
-          } catch {}
+            parsedNow++;
+            try {
+              const summary = await parseTranscriptSummaryStream(target.identity.path, target.id, { timeZone: this.timeZone, buffer, parser });
+              summaries.push(summary);
+              if (shard) {
+                const record = { identity: target.identity, summary };
+                shard.entries[target.id] = record;
+                dirty = true;
+                pendingRecords++;
+                pendingBytes += Buffer.byteLength(JSON.stringify(record));
+                if (pendingRecords >= FLUSH_MAX_RECORDS || pendingBytes >= FLUSH_MAX_BYTES) {
+                  await this.writeShard(idx, shard);
+                  dirty = false;
+                  pendingRecords = 0;
+                  pendingBytes = 0;
+                }
+              }
+            } catch {}
+          }
+
+          if (dirty && !this.disposed) {
+            await this.writeShard(idx, shard);
+          }
         }
       });
-      await Promise.all(parseWorkers);
-
-      await flushDirty();
+      await Promise.all(shardWorkers);
 
       const cacheInfo = {
         totalScanned: targets.length,
-        parsedNow: toParse.length,
+        parsedNow,
         cacheHits,
         scanMs: Math.max(0, Math.round(this.now() - started)),
         shardCount: SHARD_COUNT,
       };
-      this.lastSummaries = summaries;
-      this.lastScannedAt = this.now();
-      this.lastCacheInfo = cacheInfo;
+      if (!this.disposed) {
+        this.lastSummaries = summaries;
+        this.lastScannedAt = this.now();
+        this.lastCacheInfo = cacheInfo;
+        this.scheduleIdleEvict();
+      }
       return { summaries, cacheInfo };
     })().finally(() => {
       this.scanning = null;
@@ -918,7 +963,17 @@ export class InsightsScanner {
 
   dispose() {
     this.disposed = true;
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+    if (this._activeWorker) {
+      const worker = this._activeWorker;
+      this._activeWorker = null;
+      worker.terminate().catch(() => {});
+    }
     this.lastSummaries = null;
     this.lastCacheInfo = null;
+    this.lastScannedAt = 0;
   }
 }

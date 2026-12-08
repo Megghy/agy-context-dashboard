@@ -1,8 +1,44 @@
 // App-independent preferences: no renderer origin, account or conversation data.
-import { readFile, mkdir, open, rename, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { readFile, mkdir, open, rename, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { platformPaths } from './platform.mjs';
+
+const DEFAULT_PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+
+export async function syncBundledHandoffSkill(enabled, { pluginRoot = DEFAULT_PLUGIN_ROOT, allowSourceDir = false } = {}) {
+  if (!pluginRoot) return { changed: false, skipped: 'no-root' };
+  if (!allowSourceDir && existsSync(join(pluginRoot, '.git'))) {
+    return { changed: false, skipped: 'source-repo' };
+  }
+  const dir = join(pluginRoot, 'skills', 'agy-handoff');
+  const active = join(dir, 'SKILL.md');
+  const disabled = join(dir, 'SKILL.md.disabled');
+  const hasActive = existsSync(active);
+  const hasDisabled = existsSync(disabled);
+  if (enabled === false) {
+    if (hasActive) {
+      if (hasDisabled) await rm(disabled, { force: true });
+      await rename(active, disabled);
+      return { changed: true, enabled: false };
+    }
+    return { changed: false, enabled: false, ...(hasDisabled ? {} : { skipped: 'missing' }) };
+  }
+  if (hasActive) {
+    if (hasDisabled) {
+      await rm(disabled, { force: true });
+      return { changed: true, enabled: true };
+    }
+    return { changed: false, enabled: true };
+  }
+  if (hasDisabled) {
+    await rename(disabled, active);
+    return { changed: true, enabled: true };
+  }
+  return { changed: false, enabled: true, skipped: 'missing' };
+}
 
 export function validateUsageScope(value) {
   if(!['local','account'].includes(value))throw new Error('Invalid usage scope preference');
@@ -22,13 +58,21 @@ export const BAR_CARDS=['speed','cache','quota','context'];
 export const CONTEXT_CHIP_MODES=['rounds','label','compact'];
 export const CACHE_CHIP_MODES=['both','tokens','hit'];
 export const STRIP_MODES=['full','minimal'];
-export const BAR_PLACEMENTS=['inline','footer'];
+export const BAR_PLACEMENTS=['inline','footer','topbar'];
+export const BAR_VISUAL_STYLES=['pill','classic'];
 export function validateBarPlacement(value) {
   if(!BAR_PLACEMENTS.includes(value))throw new Error('Invalid bar placement preference');
   return value;
 }
 function storedBarPlacement(value) {
   return BAR_PLACEMENTS.includes(value)?value:undefined;
+}
+export function validateBarVisualStyle(value) {
+  if(!BAR_VISUAL_STYLES.includes(value))throw new Error('Invalid bar visual style preference');
+  return value;
+}
+function storedBarVisualStyle(value) {
+  return BAR_VISUAL_STYLES.includes(value)?value:undefined;
 }
 export function validateStripMode(value) {
   if(!STRIP_MODES.includes(value))throw new Error('Invalid strip mode preference');
@@ -67,6 +111,10 @@ function storedCacheChipMode(value) {
 }
 export const BAR_COLOR_KEYS=['speed','token','quota','context','cacheHit','cacheHitHigh','cacheHitMid','cacheHitLow','cacheHitCold'];
 export const THEME_MODES=['auto','light','dark'];
+export const PANEL_THEMES=['host','tokyo-night','catppuccin','nord','warm-paper','matcha'];
+export const PANEL_WALLPAPER_TYPES=['none','preset','custom'];
+export const PANEL_WALLPAPER_PRESETS=['aurora','dawn','nebula','paper-grain'];
+export const DEFAULT_PANEL_WALLPAPER=Object.freeze({type:'none',scrim:68,blur:4,cardOpacity:82,rev:0});
 export const CACHE_HIT_TONES=['accent','semantic'];
 function normalizeHexColor(value) {
   if(typeof value!=='string')return null;
@@ -103,6 +151,58 @@ export function validateThemeMode(value) {
 }
 function storedThemeMode(value) {
   return THEME_MODES.includes(value)?value:undefined;
+}
+export function validatePanelTheme(value) {
+  if(!PANEL_THEMES.includes(value))throw new Error('Invalid panel theme preference');
+  return value;
+}
+function storedPanelTheme(value) {
+  return PANEL_THEMES.includes(value)?value:undefined;
+}
+function parseBoundedInt(value, min, max, fallback, strict) {
+  if (value === undefined) return fallback;
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : NaN;
+  if (!Number.isFinite(n) || (strict && (n < min || n > max))) {
+    if (strict) throw new Error('Invalid panel wallpaper preference');
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, n));
+}
+export function validatePanelWallpaper(value) {
+  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Invalid panel wallpaper preference');
+  const allowedKeys=['type','id','scrim','blur','cardOpacity','rev'];
+  if(Object.keys(value).some(k=>!allowedKeys.includes(k)))throw new Error('Invalid panel wallpaper preference');
+  const type=value.type;
+  if(!PANEL_WALLPAPER_TYPES.includes(type))throw new Error('Invalid panel wallpaper preference');
+  const scrim=parseBoundedInt(value.scrim,20,92,DEFAULT_PANEL_WALLPAPER.scrim,true);
+  const blur=parseBoundedInt(value.blur,0,18,DEFAULT_PANEL_WALLPAPER.blur,true);
+  const cardOpacity=parseBoundedInt(value.cardOpacity,60,95,DEFAULT_PANEL_WALLPAPER.cardOpacity,true);
+  const rev=value.rev===undefined?0:(Number.isSafeInteger(value.rev)&&value.rev>=0?value.rev:(()=>{throw new Error('Invalid panel wallpaper preference');})());
+  if(type==='preset'){
+    if(!PANEL_WALLPAPER_PRESETS.includes(value.id))throw new Error('Invalid panel wallpaper preference');
+    return {type:'preset',id:value.id,scrim,blur,cardOpacity,rev:0};
+  }
+  if(type==='custom'){
+    return {type:'custom',scrim,blur,cardOpacity,rev};
+  }
+  return {type:'none',scrim,blur,cardOpacity,rev:0};
+}
+function storedPanelWallpaper(value) {
+  if(!value||typeof value!=='object'||Array.isArray(value))return undefined;
+  const type=PANEL_WALLPAPER_TYPES.includes(value.type)?value.type:null;
+  if(!type)return undefined;
+  const scrim=parseBoundedInt(value.scrim,20,92,DEFAULT_PANEL_WALLPAPER.scrim,false);
+  const blur=parseBoundedInt(value.blur,0,18,DEFAULT_PANEL_WALLPAPER.blur,false);
+  const cardOpacity=parseBoundedInt(value.cardOpacity,60,95,DEFAULT_PANEL_WALLPAPER.cardOpacity,false);
+  if(type==='preset'){
+    if(!PANEL_WALLPAPER_PRESETS.includes(value.id))return undefined;
+    return {type:'preset',id:value.id,scrim,blur,cardOpacity,rev:0};
+  }
+  if(type==='custom'){
+    const rev=Number.isSafeInteger(value.rev)&&value.rev>=0?value.rev:0;
+    return {type:'custom',scrim,blur,cardOpacity,rev};
+  }
+  return {type:'none',scrim,blur,cardOpacity,rev:0};
 }
 export function validateCacheHitTone(value) {
   if(!CACHE_HIT_TONES.includes(value))throw new Error('Invalid cache hit tone preference');
@@ -153,16 +253,52 @@ export function validateQuotaFetch(value) {
 function storedQuotaFetch(value) {
   return typeof value==='boolean'?value:undefined;
 }
+export function validateLiveSessions(value) {
+  if(typeof value!=='boolean')throw new Error('Invalid live sessions preference');
+  return value;
+}
+function storedLiveSessions(value) {
+  return typeof value==='boolean'?value:undefined;
+}
+export function validateQuotaForecast(value) {
+  if(typeof value!=='boolean')throw new Error('Invalid quota forecast preference');
+  return value;
+}
+function storedQuotaForecast(value) {
+  return typeof value==='boolean'?value:undefined;
+}
+export function validateHandoff(value) {
+  if(typeof value!=='boolean')throw new Error('Invalid handoff preference');
+  return value;
+}
+function storedHandoff(value) {
+  return typeof value==='boolean'?value:undefined;
+}
+export function validateHandoffSkill(value) {
+  if(typeof value!=='boolean')throw new Error('Invalid handoff skill preference');
+  return value;
+}
+function storedHandoffSkill(value) {
+  return typeof value==='boolean'?value:undefined;
+}
+export function validateAccountSwitcher(value) {
+  if(typeof value!=='boolean')throw new Error('Invalid account switcher preference');
+  return value;
+}
+function storedAccountSwitcher(value) {
+  return typeof value==='boolean'?value:undefined;
+}
 export function validateLanguage(value) {
   if (value!=='en'&&value!=='zh-CN'&&value!=='zh-TW') throw new Error('Invalid language preference');
   return value;
 }
 
+export const SPEED_STYLES=['minimal','bolt'];
 export function validateSpeedStyle(value) {
-  if (value!=='minimal'&&value!=='cat') throw new Error('Invalid speed style preference');
+  if (!SPEED_STYLES.includes(value)) throw new Error('Invalid speed style preference');
   return value;
 }
-const storedSpeedStyle=value=>value==='minimal'||value==='cat'?value:null;
+const storedSpeedStyle=value=>SPEED_STYLES.includes(value)?value:null;
 export function validateQuotaDisplay(value) {
   if (value!=='both'&&value!=='auto'&&value!=='compact'&&value!=='weekly') throw new Error('Invalid quota display preference');
   return value;
@@ -212,13 +348,25 @@ function storedContextLimitOverrides(value) {
   return count?out:undefined;
 }
 
+function clonePrefs(v) {
+  const out = { ...v };
+  if (v.barColors) out.barColors = { ...v.barColors };
+  if (v.barOrder) out.barOrder = [...v.barOrder];
+  if (v.barHidden) out.barHidden = [...v.barHidden];
+  if (v.panelWallpaper) out.panelWallpaper = { ...v.panelWallpaper };
+  return out;
+}
+
 export class PreferencesStore {
-  constructor({file=join(dirname(platformPaths().settings),'preferences.json')}={}) {
-    this.file=file;this.queue=Promise.resolve();
+  constructor({file=join(dirname(platformPaths().settings),'preferences.json'),pluginRoot=DEFAULT_PLUGIN_ROOT,allowSourceDir=false}={}) {
+    this.file=file;this.pluginRoot=pluginRoot;this.allowSourceDir=allowSourceDir;this.queue=Promise.resolve();this._cache=null;
   }
   async get() {
     await this.queue;
     try {
+      const info=await stat(this.file,{bigint:true});
+      const stamp=`${info.mtimeNs??info.mtimeMs}:${info.ctimeNs??info.ctimeMs}:${info.size}:${info.ino}`;
+      if(this._cache&&this._cache.stamp===stamp)return clonePrefs(this._cache.value);
       const value=JSON.parse((await readFile(this.file,'utf8')).replace(/^\uFEFF/,''));
       if(value.schema!==1)throw new Error('Invalid preferences schema');
       const usageScope=storedUsageScope(value.usageScope);
@@ -227,6 +375,8 @@ export class PreferencesStore {
       const inlineCacheHit=storedInlineCacheHit(value.inlineCacheHit);
       const barColors=storedBarColors(value.barColors);
       const themeMode=storedThemeMode(value.themeMode);
+      const panelTheme=storedPanelTheme(value.panelTheme);
+      const panelWallpaper=storedPanelWallpaper(value.panelWallpaper);
       const cacheHitTone=storedCacheHitTone(value.cacheHitTone);
       const cacheHitTiers=storedCacheHitTiers(value.cacheHitTiers);
       const barOrder=storedBarOrder(value.barOrder);
@@ -235,19 +385,28 @@ export class PreferencesStore {
       const cacheChipMode=storedCacheChipMode(value.cacheChipMode);
       const stripMode=storedStripMode(value.stripMode);
       const barPlacement=storedBarPlacement(value.barPlacement);
+      const barVisualStyle=storedBarVisualStyle(value.barVisualStyle);
       const turnFooter=storedTurnFooter(value.turnFooter);
       const sidebarDashboard=storedSidebarDashboard(value.sidebarDashboard);
       const quotaFetch=storedQuotaFetch(value.quotaFetch);
+      const liveSessions=storedLiveSessions(value.liveSessions);
+      const quotaForecast=storedQuotaForecast(value.quotaForecast);
+      const handoff=storedHandoff(value.handoff);
+      const handoffSkill=storedHandoffSkill(value.handoffSkill);
+      const accountSwitcher=storedAccountSwitcher(value.accountSwitcher);
       const contextLimitTokens=storedContextLimitTokens(value.contextLimitTokens);
       const contextLimitOverrides=storedContextLimitOverrides(value.contextLimitOverrides);
-      return {language:value.language===null?null:validateLanguage(value.language),languageGuideDismissed:value.languageGuideDismissed===true,usageGuideDismissed:value.usageGuideDismissed===true,speedStyle:storedSpeedStyle(value.speedStyle),quotaDisplay:storedQuotaDisplay(value.quotaDisplay),...(usageScope?{usageScope}:{}),...(typeof autoRelaunchDebug==='boolean'?{autoRelaunchDebug}:{}),...(typeof hostUiLocalization==='boolean'?{hostUiLocalization}:{}),...(typeof inlineCacheHit==='boolean'?{inlineCacheHit}:{}),...(cacheChipMode?{cacheChipMode}:{}),...(barColors?{barColors}:{}),...(themeMode?{themeMode}:{}),...(cacheHitTone?{cacheHitTone}:{}),...(typeof cacheHitTiers==='boolean'?{cacheHitTiers}:{}),...(barOrder?{barOrder}:{}),...(barHidden?{barHidden}:{}),...(contextChipMode?{contextChipMode}:{}),...(stripMode?{stripMode}:{}),...(barPlacement?{barPlacement}:{}),...(typeof turnFooter==='boolean'?{turnFooter}:{}),...(typeof sidebarDashboard==='boolean'?{sidebarDashboard}:{}),...(typeof quotaFetch==='boolean'?{quotaFetch}:{}),...(contextLimitTokens?{contextLimitTokens}:{}),...(contextLimitOverrides?{contextLimitOverrides}:{}),revision:Number.isSafeInteger(value.revision)&&value.revision>=0?value.revision:0};
+      const parsed={language:value.language===null?null:validateLanguage(value.language),languageGuideDismissed:value.languageGuideDismissed===true,usageGuideDismissed:value.usageGuideDismissed===true,speedStyle:storedSpeedStyle(value.speedStyle),quotaDisplay:storedQuotaDisplay(value.quotaDisplay),...(usageScope?{usageScope}:{}),...(typeof autoRelaunchDebug==='boolean'?{autoRelaunchDebug}:{}),...(typeof hostUiLocalization==='boolean'?{hostUiLocalization}:{}),...(typeof inlineCacheHit==='boolean'?{inlineCacheHit}:{}),...(cacheChipMode?{cacheChipMode}:{}),...(barColors?{barColors}:{}),...(themeMode?{themeMode}:{}),...(panelTheme?{panelTheme}:{}),...(panelWallpaper?{panelWallpaper}:{}),...(cacheHitTone?{cacheHitTone}:{}),...(typeof cacheHitTiers==='boolean'?{cacheHitTiers}:{}),...(barOrder?{barOrder}:{}),...(barHidden?{barHidden}:{}),...(contextChipMode?{contextChipMode}:{}),...(stripMode?{stripMode}:{}),...(barPlacement?{barPlacement}:{}),...(barVisualStyle?{barVisualStyle}:{}),...(typeof turnFooter==='boolean'?{turnFooter}:{}),...(typeof sidebarDashboard==='boolean'?{sidebarDashboard}:{}),...(typeof quotaFetch==='boolean'?{quotaFetch}:{}),...(typeof liveSessions==='boolean'?{liveSessions}:{}),...(typeof quotaForecast==='boolean'?{quotaForecast}:{}),...(typeof handoff==='boolean'?{handoff}:{}),...(typeof handoffSkill==='boolean'?{handoffSkill}:{}),...(typeof accountSwitcher==='boolean'?{accountSwitcher}:{}),...(contextLimitTokens?{contextLimitTokens}:{}),...(contextLimitOverrides?{contextLimitOverrides}:{}),revision:Number.isSafeInteger(value.revision)&&value.revision>=0?value.revision:0};
+      this._cache={stamp,value:parsed};
+      return clonePrefs(parsed);
     } catch(error) {
+      this._cache=null;
       if(error.code==='ENOENT')return {language:null,languageGuideDismissed:false,usageGuideDismissed:false,speedStyle:null,quotaDisplay:null,revision:0};
       throw new Error('Language preference could not be read');
     }
   }
   async set(input) {
-    if(!input||typeof input!=='object'||Array.isArray(input)||!Object.keys(input).length||Object.keys(input).some(key=>!['language','languageGuideDismissed','usageGuideDismissed','speedStyle','quotaDisplay','usageScope','autoRelaunchDebug','hostUiLocalization','inlineCacheHit','cacheChipMode','barColors','themeMode','cacheHitTone','cacheHitTiers','barOrder','barHidden','contextChipMode','stripMode','barPlacement','turnFooter','sidebarDashboard','quotaFetch','contextLimitTokens','contextLimitOverrides'].includes(key)))throw new Error('Invalid preferences request');
+    if(!input||typeof input!=='object'||Array.isArray(input)||!Object.keys(input).length||Object.keys(input).some(key=>!['language','languageGuideDismissed','usageGuideDismissed','speedStyle','quotaDisplay','usageScope','autoRelaunchDebug','hostUiLocalization','inlineCacheHit','cacheChipMode','barColors','themeMode','panelTheme','panelWallpaper','cacheHitTone','cacheHitTiers','barOrder','barHidden','contextChipMode','stripMode','barPlacement','barVisualStyle','turnFooter','sidebarDashboard','quotaFetch','liveSessions','quotaForecast','handoff','handoffSkill','accountSwitcher','contextLimitTokens','contextLimitOverrides'].includes(key)))throw new Error('Invalid preferences request');
     if(Object.hasOwn(input,'language'))validateLanguage(input.language);
     if(Object.hasOwn(input,'speedStyle'))validateSpeedStyle(input.speedStyle);
     if(Object.hasOwn(input,'quotaDisplay'))validateQuotaDisplay(input.quotaDisplay);
@@ -258,6 +417,8 @@ export class PreferencesStore {
     if(Object.hasOwn(input,'cacheChipMode'))validateCacheChipMode(input.cacheChipMode);
     if(Object.hasOwn(input,'barColors'))input={...input,barColors:validateBarColors(input.barColors)};
     if(Object.hasOwn(input,'themeMode'))validateThemeMode(input.themeMode);
+    if(Object.hasOwn(input,'panelTheme'))validatePanelTheme(input.panelTheme);
+    if(Object.hasOwn(input,'panelWallpaper'))input={...input,panelWallpaper:validatePanelWallpaper(input.panelWallpaper)};
     if(Object.hasOwn(input,'cacheHitTone'))validateCacheHitTone(input.cacheHitTone);
     if(Object.hasOwn(input,'cacheHitTiers'))validateCacheHitTiers(input.cacheHitTiers);
     if(Object.hasOwn(input,'barOrder'))validateBarOrder(input.barOrder);
@@ -265,17 +426,23 @@ export class PreferencesStore {
     if(Object.hasOwn(input,'contextChipMode'))validateContextChipMode(input.contextChipMode);
     if(Object.hasOwn(input,'stripMode'))validateStripMode(input.stripMode);
     if(Object.hasOwn(input,'barPlacement'))validateBarPlacement(input.barPlacement);
+    if(Object.hasOwn(input,'barVisualStyle'))validateBarVisualStyle(input.barVisualStyle);
     if(Object.hasOwn(input,'turnFooter'))validateTurnFooter(input.turnFooter);
     if(Object.hasOwn(input,'sidebarDashboard'))validateSidebarDashboard(input.sidebarDashboard);
     if(Object.hasOwn(input,'quotaFetch'))validateQuotaFetch(input.quotaFetch);
+    if(Object.hasOwn(input,'liveSessions'))validateLiveSessions(input.liveSessions);
+    if(Object.hasOwn(input,'quotaForecast'))validateQuotaForecast(input.quotaForecast);
+    if(Object.hasOwn(input,'handoff'))validateHandoff(input.handoff);
+    if(Object.hasOwn(input,'handoffSkill'))validateHandoffSkill(input.handoffSkill);
+    if(Object.hasOwn(input,'accountSwitcher'))validateAccountSwitcher(input.accountSwitcher);
     const validatedContextLimit=Object.hasOwn(input,'contextLimitTokens')?validateContextLimitTokens(input.contextLimitTokens):undefined;
     const validatedContextOverrides=Object.hasOwn(input,'contextLimitOverrides')?validateContextLimitOverrides(input.contextLimitOverrides):undefined;
     if(Object.hasOwn(input,'languageGuideDismissed')&&input.languageGuideDismissed!==true)throw new Error('Invalid guide preference');
     if(Object.hasOwn(input,'usageGuideDismissed')&&input.usageGuideDismissed!==true)throw new Error('Invalid usage guide preference');
     const operation=this.queue.then(async()=>{
       await mkdir(dirname(this.file),{recursive:true});
-      let prior=0,previous={language:null,languageGuideDismissed:false,usageGuideDismissed:false,speedStyle:null,quotaDisplay:null,usageScope:undefined,autoRelaunchDebug:undefined,hostUiLocalization:undefined,inlineCacheHit:undefined,cacheChipMode:undefined,barColors:undefined,themeMode:undefined,cacheHitTone:undefined,cacheHitTiers:undefined,barOrder:undefined,barHidden:undefined,contextChipMode:undefined,stripMode:undefined,barPlacement:undefined,turnFooter:undefined,sidebarDashboard:undefined,quotaFetch:undefined,contextLimitTokens:undefined,contextLimitOverrides:undefined};
-      try {const value=JSON.parse((await readFile(this.file,'utf8')).replace(/^\uFEFF/,''));if(Number.isSafeInteger(value.revision))prior=value.revision;previous={language:['en','zh-CN','zh-TW'].includes(value.language)?value.language:null,languageGuideDismissed:value.languageGuideDismissed===true,usageGuideDismissed:value.usageGuideDismissed===true,speedStyle:storedSpeedStyle(value.speedStyle),quotaDisplay:storedQuotaDisplay(value.quotaDisplay),usageScope:storedUsageScope(value.usageScope),autoRelaunchDebug:storedAutoRelaunchDebug(value.autoRelaunchDebug),hostUiLocalization:storedHostUiLocalization(value.hostUiLocalization),inlineCacheHit:storedInlineCacheHit(value.inlineCacheHit),cacheChipMode:storedCacheChipMode(value.cacheChipMode),barColors:storedBarColors(value.barColors),themeMode:storedThemeMode(value.themeMode),cacheHitTone:storedCacheHitTone(value.cacheHitTone),cacheHitTiers:storedCacheHitTiers(value.cacheHitTiers),barOrder:storedBarOrder(value.barOrder),barHidden:storedBarHidden(value.barHidden),contextChipMode:storedContextChipMode(value.contextChipMode),stripMode:storedStripMode(value.stripMode),barPlacement:storedBarPlacement(value.barPlacement),turnFooter:storedTurnFooter(value.turnFooter),sidebarDashboard:storedSidebarDashboard(value.sidebarDashboard),quotaFetch:storedQuotaFetch(value.quotaFetch),contextLimitTokens:storedContextLimitTokens(value.contextLimitTokens),contextLimitOverrides:storedContextLimitOverrides(value.contextLimitOverrides)};}catch{}
+      let prior=0,previous={language:null,languageGuideDismissed:false,usageGuideDismissed:false,speedStyle:null,quotaDisplay:null,usageScope:undefined,autoRelaunchDebug:undefined,hostUiLocalization:undefined,inlineCacheHit:undefined,cacheChipMode:undefined,barColors:undefined,themeMode:undefined,panelTheme:undefined,panelWallpaper:undefined,cacheHitTone:undefined,cacheHitTiers:undefined,barOrder:undefined,barHidden:undefined,contextChipMode:undefined,stripMode:undefined,barPlacement:undefined,barVisualStyle:undefined,turnFooter:undefined,sidebarDashboard:undefined,quotaFetch:undefined,liveSessions:undefined,quotaForecast:undefined,handoff:undefined,handoffSkill:undefined,accountSwitcher:undefined,contextLimitTokens:undefined,contextLimitOverrides:undefined};
+      try {const value=JSON.parse((await readFile(this.file,'utf8')).replace(/^\uFEFF/,''));if(Number.isSafeInteger(value.revision))prior=value.revision;previous={language:['en','zh-CN','zh-TW'].includes(value.language)?value.language:null,languageGuideDismissed:value.languageGuideDismissed===true,usageGuideDismissed:value.usageGuideDismissed===true,speedStyle:storedSpeedStyle(value.speedStyle),quotaDisplay:storedQuotaDisplay(value.quotaDisplay),usageScope:storedUsageScope(value.usageScope),autoRelaunchDebug:storedAutoRelaunchDebug(value.autoRelaunchDebug),hostUiLocalization:storedHostUiLocalization(value.hostUiLocalization),inlineCacheHit:storedInlineCacheHit(value.inlineCacheHit),cacheChipMode:storedCacheChipMode(value.cacheChipMode),barColors:storedBarColors(value.barColors),themeMode:storedThemeMode(value.themeMode),panelTheme:storedPanelTheme(value.panelTheme),panelWallpaper:storedPanelWallpaper(value.panelWallpaper),cacheHitTone:storedCacheHitTone(value.cacheHitTone),cacheHitTiers:storedCacheHitTiers(value.cacheHitTiers),barOrder:storedBarOrder(value.barOrder),barHidden:storedBarHidden(value.barHidden),contextChipMode:storedContextChipMode(value.contextChipMode),stripMode:storedStripMode(value.stripMode),barPlacement:storedBarPlacement(value.barPlacement),barVisualStyle:storedBarVisualStyle(value.barVisualStyle),turnFooter:storedTurnFooter(value.turnFooter),sidebarDashboard:storedSidebarDashboard(value.sidebarDashboard),quotaFetch:storedQuotaFetch(value.quotaFetch),liveSessions:storedLiveSessions(value.liveSessions),quotaForecast:storedQuotaForecast(value.quotaForecast),handoff:storedHandoff(value.handoff),handoffSkill:storedHandoffSkill(value.handoffSkill),accountSwitcher:storedAccountSwitcher(value.accountSwitcher),contextLimitTokens:storedContextLimitTokens(value.contextLimitTokens),contextLimitOverrides:storedContextLimitOverrides(value.contextLimitOverrides)};}catch{}
       const language=Object.hasOwn(input,'language')?input.language:previous.language;
       const languageGuideDismissed=previous.languageGuideDismissed||Object.hasOwn(input,'language')||input.languageGuideDismissed===true;
       const usageGuideDismissed=previous.usageGuideDismissed||input.usageGuideDismissed===true;
@@ -288,6 +455,8 @@ export class PreferencesStore {
       const cacheChipMode=Object.hasOwn(input,'cacheChipMode')?input.cacheChipMode:(Object.hasOwn(input,'inlineCacheHit')&&previous.cacheChipMode!==undefined?(input.inlineCacheHit?'both':'tokens'):previous.cacheChipMode);
       const barColors=Object.hasOwn(input,'barColors')?input.barColors:previous.barColors;
       const themeMode=Object.hasOwn(input,'themeMode')?input.themeMode:previous.themeMode;
+      const panelTheme=Object.hasOwn(input,'panelTheme')?input.panelTheme:previous.panelTheme;
+      const panelWallpaper=Object.hasOwn(input,'panelWallpaper')?input.panelWallpaper:previous.panelWallpaper;
       const cacheHitTone=Object.hasOwn(input,'cacheHitTone')?input.cacheHitTone:previous.cacheHitTone;
       const cacheHitTiers=Object.hasOwn(input,'cacheHitTiers')?input.cacheHitTiers:previous.cacheHitTiers;
       const barOrder=Object.hasOwn(input,'barOrder')?validateBarOrder(input.barOrder):previous.barOrder;
@@ -295,20 +464,30 @@ export class PreferencesStore {
       const contextChipMode=Object.hasOwn(input,'contextChipMode')?validateContextChipMode(input.contextChipMode):previous.contextChipMode;
       const stripMode=Object.hasOwn(input,'stripMode')?input.stripMode:previous.stripMode;
       const barPlacement=Object.hasOwn(input,'barPlacement')?input.barPlacement:previous.barPlacement;
+      const barVisualStyle=Object.hasOwn(input,'barVisualStyle')?input.barVisualStyle:previous.barVisualStyle;
       const turnFooter=Object.hasOwn(input,'turnFooter')?input.turnFooter:previous.turnFooter;
       const sidebarDashboard=Object.hasOwn(input,'sidebarDashboard')?input.sidebarDashboard:previous.sidebarDashboard;
       const quotaFetch=Object.hasOwn(input,'quotaFetch')?input.quotaFetch:previous.quotaFetch;
+      const liveSessions=Object.hasOwn(input,'liveSessions')?input.liveSessions:previous.liveSessions;
+      const quotaForecast=Object.hasOwn(input,'quotaForecast')?input.quotaForecast:previous.quotaForecast;
+      const handoff=Object.hasOwn(input,'handoff')?input.handoff:previous.handoff;
+      const handoffSkill=Object.hasOwn(input,'handoffSkill')?input.handoffSkill:previous.handoffSkill;
+      const accountSwitcher=Object.hasOwn(input,'accountSwitcher')?input.accountSwitcher:previous.accountSwitcher;
       const contextLimitTokens=Object.hasOwn(input,'contextLimitTokens')?(validatedContextLimit??undefined):previous.contextLimitTokens;
       const contextLimitOverrides=Object.hasOwn(input,'contextLimitOverrides')?(validatedContextOverrides??undefined):previous.contextLimitOverrides;
       const revision=Math.max(Date.now(),prior+1);
-      const extra={...(usageScope?{usageScope}:{}),...(typeof autoRelaunchDebug==='boolean'?{autoRelaunchDebug}:{}),...(typeof hostUiLocalization==='boolean'?{hostUiLocalization}:{}),...(typeof inlineCacheHit==='boolean'?{inlineCacheHit}:{}),...(cacheChipMode?{cacheChipMode}:{}),...(barColors?{barColors}:{}),...(themeMode?{themeMode}:{}),...(cacheHitTone?{cacheHitTone}:{}),...(typeof cacheHitTiers==='boolean'?{cacheHitTiers}:{}),...(barOrder?{barOrder}:{}),...(barHidden?{barHidden}:{}),...(contextChipMode?{contextChipMode}:{}),...(stripMode?{stripMode}:{}),...(barPlacement?{barPlacement}:{}),...(typeof turnFooter==='boolean'?{turnFooter}:{}),...(typeof sidebarDashboard==='boolean'?{sidebarDashboard}:{}),...(typeof quotaFetch==='boolean'?{quotaFetch}:{}),...(contextLimitTokens?{contextLimitTokens}:{}),...(contextLimitOverrides?{contextLimitOverrides}:{})};
+      const extra={...(usageScope?{usageScope}:{}),...(typeof autoRelaunchDebug==='boolean'?{autoRelaunchDebug}:{}),...(typeof hostUiLocalization==='boolean'?{hostUiLocalization}:{}),...(typeof inlineCacheHit==='boolean'?{inlineCacheHit}:{}),...(cacheChipMode?{cacheChipMode}:{}),...(barColors?{barColors}:{}),...(themeMode?{themeMode}:{}),...(panelTheme?{panelTheme}:{}),...(panelWallpaper?{panelWallpaper}:{}),...(cacheHitTone?{cacheHitTone}:{}),...(typeof cacheHitTiers==='boolean'?{cacheHitTiers}:{}),...(barOrder?{barOrder}:{}),...(barHidden?{barHidden}:{}),...(contextChipMode?{contextChipMode}:{}),...(stripMode?{stripMode}:{}),...(barPlacement?{barPlacement}:{}),...(barVisualStyle?{barVisualStyle}:{}),...(typeof turnFooter==='boolean'?{turnFooter}:{}),...(typeof sidebarDashboard==='boolean'?{sidebarDashboard}:{}),...(typeof quotaFetch==='boolean'?{quotaFetch}:{}),...(typeof liveSessions==='boolean'?{liveSessions}:{}),...(typeof quotaForecast==='boolean'?{quotaForecast}:{}),...(typeof handoff==='boolean'?{handoff}:{}),...(typeof handoffSkill==='boolean'?{handoffSkill}:{}),...(typeof accountSwitcher==='boolean'?{accountSwitcher}:{}),...(contextLimitTokens?{contextLimitTokens}:{}),...(contextLimitOverrides?{contextLimitOverrides}:{})};
       const temporary=this.file+'.'+process.pid+'.'+randomUUID()+'.tmp';
       try {
         const handle=await open(temporary,'wx',0o600);
         try {await handle.writeFile(JSON.stringify({schema:1,language,languageGuideDismissed,usageGuideDismissed,speedStyle,quotaDisplay,...extra,revision})+'\n','utf8');await handle.sync();}
         finally {await handle.close();}
         await rename(temporary,this.file);
+        this._cache=null;
       } finally {await rm(temporary,{force:true});}
+      if(Object.hasOwn(input,'handoffSkill')){
+        try {await syncBundledHandoffSkill(handoffSkill===true,{pluginRoot:this.pluginRoot,allowSourceDir:this.allowSourceDir});}catch{}
+      }
       return {language,languageGuideDismissed,usageGuideDismissed,speedStyle,quotaDisplay,...extra,revision};
     });
     this.queue=operation.catch(()=>{});
@@ -316,5 +495,9 @@ export class PreferencesStore {
   }
   async snapshot() {
     try {return await this.get();}catch{return {error:'Language preference could not be read'};}
+  }
+  async syncBundledHandoffSkill() {
+    const current=await this.get();
+    return syncBundledHandoffSkill(current.handoffSkill===true,{pluginRoot:this.pluginRoot,allowSourceDir:this.allowSourceDir});
   }
 }

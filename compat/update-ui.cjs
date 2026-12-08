@@ -1,4 +1,4 @@
-// Shared theme tokens; text-only release notes. Network checks require a click.
+// Shared theme tokens; text-only release notes. Updates apply only after a click.
 module.exports = function createUpdateMenu({root,row,language,setMarkup,request,onOpen,onStateChange,getBounds}){
  const button=document.createElement('button');button.type='button';button.className='update-trigger';button.id='check-update';
  setMarkup(button,'<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M12 6a5 5 0 1 0 0 4M12 2v4H8"/></svg><span id="check-update-label"></span><span class="update-hint-badge" id="check-update-badge" hidden><i class="update-hint-dot" aria-hidden="true"></i><span id="check-update-ver"></span></span>');
@@ -188,7 +188,7 @@ module.exports = function createUpdateMenu({root,row,language,setMarkup,request,
    }
    if(container)notesEl.append(container);
   }
-  const errors={network:w('连接失败，请稍后重试','Connection failed. Please retry.','連線失敗，請稍後重試'),python:w('未找到 Python','Python was not found.','找不到 Python'),verification:w('未通过安装包校验','Package verification failed.','安裝套件驗證未通過'),location:w('无法确认插件安装目录，请检查目录位置或链接后重试','Plugin installation location could not be verified. Check its location or links and retry.','無法確認外掛安裝目錄，請檢查目錄位置或連結後重試'),busy:w('已有更新正在进行','Another update is in progress.','已有更新正在進行中'),install:w('未能确认安装完成，请重新检查更新','Installation could not be confirmed. Check for updates again.','未能確認安裝完成，請重新檢查更新'),rollback:w('恢复失败，可从备份恢复','Recovery failed; a local backup is available.','還原失敗，可從本機備份還原')};
+  const errors={network:w('连接失败，请稍后重试','Connection failed. Please retry.','連線失敗，請稍後重試'),python:w('未找到 Python','Python was not found.','找不到 Python'),verification:w('未通过安装包校验','Package verification failed.','安裝套件驗證未通過'),location:w('无法确认插件安装目录：请检查 ~/.gemini/config/plugins/antigravity-pulse 及同级目录，或在外部源码目录运行 manage.py status','Plugin installation location could not be verified. Check ~/.gemini/config/plugins/antigravity-pulse and its siblings, or run manage.py status from your source folder.','無法確認外掛安裝目錄：請檢查 ~/.gemini/config/plugins/antigravity-pulse 及同層目錄，或在外部原始碼目錄執行 manage.py status'),busy:w('已有更新正在进行','Another update is in progress.','已有更新正在進行中'),install:w('未能确认安装完成，请重新检查更新','Installation could not be confirmed. Check for updates again.','未能確認安裝完成，請重新檢查更新'),rollback:w('恢复失败，可从备份恢复','Recovery failed; a local backup is available.','還原失敗，可從本機備份還原')};
   const details={
    timeout:w('连接超时，请检查网络后重试','Connection timed out. Check your network and retry.','連線逾時，請檢查網路後重試'),
    dns:w('无法解析 GitHub 地址，请检查网络','Could not resolve GitHub. Check your network.','無法解析 GitHub 位址，請檢查網路'),
@@ -200,6 +200,10 @@ module.exports = function createUpdateMenu({root,row,language,setMarkup,request,
    'python-version':w('需要 Python 3.10 或更新版本','Python 3.10 or newer is required.','需要 Python 3.10 或更新版本'),
    'python-missing':w('未找到可用的 Python，请安装 Python 3.10+','No working Python found. Install Python 3.10+.','找不到可用的 Python，請安裝 Python 3.10+'),
    'install-location':errors.location,
+   'plugin-conflict':w('检测到同名插件目录冲突：请将多出的源码或解压目录移出 ~/.gemini/config/plugins，重新安装并完全重启 Antigravity','Duplicate plugin folder detected: move the extra source or extracted folder outside ~/.gemini/config/plugins, reinstall, and fully restart Antigravity.','偵測到同名外掛目錄衝突：請將多出的原始碼或解壓縮目錄移出 ~/.gemini/config/plugins，重新安裝並完全重新啟動 Antigravity'),
+   'non-native-location':w('当前副本运行在非标准位置：请在外部源码目录运行安装命令，并完全重启以加载 ~/.gemini/config/plugins/antigravity-pulse','Running outside the standard plugin directory: run install from an external source folder and restart to load ~/.gemini/config/plugins/antigravity-pulse.','目前副本執行於非標準位置：請在外部原始碼目錄執行安裝指令，並完全重新啟動以載入 ~/.gemini/config/plugins/antigravity-pulse'),
+   'linked-location':w('插件根目录不支持符号链接或联接点：请安装到普通目录（上层 .gemini 迁盘可保留）','Plugin root cannot be a symlink or junction: install into a regular folder (a relocated parent .gemini may stay).','外掛根目錄不支援符號連結或接合點：請安裝到一般目錄（上層 .gemini 搬移可保留）'),
+   'runtime-missing':w('当前运行目录缺少插件文件：请完全重启 Antigravity，并在外部源码目录运行 manage.py status 检查','Plugin files are missing from the running directory: fully restart Antigravity and run manage.py status from your source folder.','目前執行目錄缺少外掛檔案：請完全重新啟動 Antigravity，並在外部原始碼目錄執行 manage.py status 檢查'),
    'plan-expired':w('更新信息已变化或过期，请重新检查更新','Update information changed or expired. Check for updates again.','更新資訊已變更或過期，請重新檢查更新'),
   };
   $('update-feedback').textContent=state.state==='error'?(details[state.errorDetail]||errors[state.error]||errors.network):state.state==='available'?w('设置和统计记录将保留','Settings and statistics are retained','現有設定與統計記錄將會保留'):'';

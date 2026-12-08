@@ -305,7 +305,7 @@ def install_launcher(home: Path, local: Path, app_asar: Path, platform=None):
     base = _launcher_base(home, local, plat)
     _verify_safe_launcher_path(base, dest)
     if dest.exists() and not _has_ownership(dest, plat):
-        raise RuntimeError(f'Existing launcher at {dest} is not owned by Antigrative Dashboard; refusing to overwrite it.')
+        raise RuntimeError(f'Existing launcher at {dest} is not owned by Antigravity Dashboard; refusing to overwrite it.')
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     if plat == 'darwin':
@@ -360,7 +360,7 @@ def uninstall_launcher(home: Path, local: Path, platform=None):
     if not dest.exists():
         return {'removed': False, 'path': str(dest), 'platform': plat}
     if not _has_ownership(dest, plat):
-        raise RuntimeError(f'Launcher at {dest} is not owned by Antigrative Dashboard; refusing to remove it.')
+        raise RuntimeError(f'Launcher at {dest} is not owned by Antigravity Dashboard; refusing to remove it.')
     if plat == 'darwin':
         shutil.rmtree(dest)
     else:

@@ -1,4 +1,4 @@
-"""Dependency-free Antigrative Dashboard installer, switch, uninstaller and packager."""
+"""Dependency-free Antigravity Dashboard installer, switch, uninstaller and packager."""
 import argparse
 import hashlib
 import importlib.util
@@ -14,10 +14,24 @@ from urllib.parse import urlparse
 import zipfile
 from functools import wraps
 
-SOURCE = Path(__file__).resolve().parent
-_path_spec = importlib.util.spec_from_file_location('pulse_paths', SOURCE / 'compat' / 'platform_paths.py')
-_paths_module = importlib.util.module_from_spec(_path_spec)
-_path_spec.loader.exec_module(_paths_module)
+_INITIAL_SOURCE_LEXICAL = Path(__file__).expanduser().absolute().parent
+_INITIAL_SOURCE_RESOLVED = Path(__file__).resolve().parent
+SOURCE = _INITIAL_SOURCE_RESOLVED
+
+
+def _load_local_module(name, path):
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.dont_write_bytecode = prev
+
+
+_paths_module = _load_local_module('pulse_paths', SOURCE / 'compat' / 'platform_paths.py')
 _paths = _paths_module.platform_paths()
 HOME = _paths['home']
 LOCAL = _paths['local']
@@ -26,22 +40,248 @@ CONFIG = HOME / '.gemini' / 'config' / 'config.json'
 SETTINGS = _paths['settings']
 APP = _paths['app']
 BACKUPS = _paths['backups']
-RUNTIME_FILES = ('assets', 'compat', 'sidecars', 'plugin.json')
-DIST_FILES = ('plugin.json', 'assets', 'sidecars', 'compat', 'cli', 'ide', 'manage.py', 'install.ps1',
+RUNTIME_FILES = ('assets', 'compat', 'sidecars', 'skills', 'plugin.json')
+DIST_FILES = ('plugin.json', 'assets', 'sidecars', 'compat', 'skills', 'cli', 'ide', 'manage.py', 'install.ps1',
               'uninstall.ps1', 'install.sh', 'uninstall.sh', 'README.md', 'LICENSE', 'CHANGELOG.md', 'COMPATIBILITY.md', 'docs', 'package.json',
               '.gitignore', '.gitattributes', '.github', 'tests', 'tools', 'GITHUB_RELEASE.md', 'README.en.md')
 IGNORED = {'__pycache__', '.data', 'node_modules', '.git', 'dist', 'data', 'history-v1', 'usage-v1', 'sdk'}
 
 
+MIXED_SOURCE_MARKERS = ('manage.py', '.git', 'install.ps1', 'install.sh')
+RESERVED_PLUGIN_ENTRIES = frozenset({
+    '.antigravity-pulse-update-transaction',
+    '.antigravity-pulse-update-backups',
+    '.antigravity-pulse-update.lock',
+})
+
+
 def _python_cmd():
     return 'python' if sys.platform == 'win32' else 'python3'
+
+
+def _load_update_lock():
+    return _load_local_module('pulse_update_lock', SOURCE / 'compat' / 'update-lock.py')
+
+
+def _containment_relation(candidate, root):
+    cand_path = Path(candidate)
+    root_path = Path(root)
+    cand_norm = Path(os.path.normcase(str(cand_path)))
+    root_norm = Path(os.path.normcase(str(root_path)))
+    if cand_norm == root_norm:
+        return 'equal'
+    if cand_norm.is_relative_to(root_norm):
+        return 'descendant'
+    try:
+        root_stat = root_path.stat()
+    except OSError:
+        return None
+    try:
+        if os.path.samestat(cand_path.stat(), root_stat):
+            return 'equal'
+    except OSError:
+        pass
+    for ancestor in cand_path.parents:
+        try:
+            if os.path.samestat(ancestor.stat(), root_stat):
+                return 'descendant'
+        except OSError:
+            continue
+    return None
+
+
+def _path_within(candidate, root):
+    return _containment_relation(candidate, root) is not None
+
+
+def _source_candidates():
+    source_abs = Path(SOURCE).expanduser().absolute()
+    candidates = [source_abs]
+    try:
+        resolved = source_abs.resolve()
+        if resolved not in candidates:
+            candidates.append(resolved)
+    except OSError:
+        pass
+    if source_abs == _INITIAL_SOURCE_RESOLVED and _INITIAL_SOURCE_LEXICAL not in candidates:
+        candidates.insert(0, _INITIAL_SOURCE_LEXICAL)
+    return candidates
+
+
+def _plugins_roots():
+    lexical = PLUGIN.parent.expanduser().absolute()
+    roots = [lexical]
+    if lexical.exists():
+        try:
+            resolved = lexical.resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+        except OSError:
+            pass
+    return roots
+
+
+def _validate_source_outside_plugins():
+    plugins_roots = _plugins_roots()
+    py = _python_cmd()
+    for candidate in _source_candidates():
+        for root in plugins_roots:
+            relation = _containment_relation(candidate, root)
+            if relation == 'equal':
+                raise RuntimeError(
+                    f'Source or archive files were placed directly inside the shared Antigravity plugins root '
+                    f'({PLUGIN.parent}). Do NOT move or delete {PLUGIN.parent} as a whole—keep other installed '
+                    f'plugins in place, extract or clone a fresh copy into a standalone folder outside '
+                    f'{PLUGIN.parent} (for example ~/src/agy-context-dashboard), remove only this project\'s '
+                    f'misplaced files from {PLUGIN.parent}, and run `{py} manage.py install` from the standalone folder.'
+                )
+            if relation == 'descendant':
+                raise RuntimeError(
+                    f'Source or extracted directory ({candidate}) must not live inside the Antigravity plugins directory '
+                    f'({PLUGIN.parent}). Quit Antigravity, move the entire folder outside {PLUGIN.parent} '
+                    f'(for example ~/src/agy-context-dashboard), and run `{py} manage.py install` from there.'
+                )
+
+
+def _has_mixed_source_markers(directory):
+    if not directory.exists():
+        return False
+    if any((directory / marker).exists() for marker in MIXED_SOURCE_MARKERS):
+        return True
+    runtime_set = set(RUNTIME_FILES)
+    try:
+        with os.scandir(directory) as entries:
+            children = list(entries)
+    except OSError:
+        return True
+    child_markers = (*MIXED_SOURCE_MARKERS, 'plugin.json')
+    for child in children:
+        if child.name in runtime_set:
+            continue
+        child_path = directory / child.name
+        try:
+            if not child.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            return True
+        if any((child_path / marker).exists() for marker in child_markers):
+            return True
+        walk_error = False
+        def _on_walk_error(_err):
+            nonlocal walk_error
+            walk_error = True
+        visited = 0
+        for _root_dir, dirs, files in os.walk(child_path, followlinks=False, onerror=_on_walk_error):
+            if walk_error or any(m in files or m in dirs for m in child_markers):
+                return True
+            visited += 1
+            if visited >= 64:
+                return True
+        if walk_error:
+            return True
+    return False
+
+
+def _ensure_clean_canonical_target(action):
+    if _has_mixed_source_markers(PLUGIN) or (PLUGIN.exists() and any(_path_within(c, PLUGIN) for c in _source_candidates())):
+        py = _python_cmd()
+        next_cmd = 'uninstall' if action == 'uninstall' else 'install'
+        raise RuntimeError(
+            f'Plugin directory ({PLUGIN}) contains repository or archive source files (such as manage.py or .git); '
+            f'refusing to {action} over a source directory. Fully quit Antigravity, move {PLUGIN} intact to a '
+            f'standalone folder outside {PLUGIN.parent}, and run `{py} manage.py {next_cmd}` from there.'
+        )
+
+
+def _is_canonical_plugin_entry(entry, plugins_dir, lock_mod, canonical_lstat):
+    if entry.name == PLUGIN.name or (os.name == 'nt' and entry.name.lower() == PLUGIN.name.lower()):
+        return True
+    if canonical_lstat is None:
+        return False
+    entry_path = plugins_dir / entry.name
+    if lock_mod.linked(entry_path) or lock_mod.linked(PLUGIN):
+        return False
+    try:
+        return os.path.samestat(entry.stat(follow_symlinks=False), canonical_lstat)
+    except OSError:
+        return False
+
+
+def _scan_plugin_conflicts(strict=False):
+    plugins_dir = PLUGIN.parent
+    if not plugins_dir.exists() and not plugins_dir.is_symlink():
+        return [], []
+    lock_mod = _load_update_lock()
+    try:
+        canonical_lstat = PLUGIN.lstat()
+    except OSError:
+        canonical_lstat = None
+    conflicts, warnings = [], []
+    try:
+        with os.scandir(plugins_dir) as entries:
+            items = list(entries)
+    except OSError as error:
+        if strict:
+            raise RuntimeError(f'Cannot inspect plugins directory ({plugins_dir}): {error}') from error
+        return [], [f'{plugins_dir}: {error}']
+    for entry in items:
+        if entry.name in RESERVED_PLUGIN_ENTRIES or _is_canonical_plugin_entry(entry, plugins_dir, lock_mod, canonical_lstat):
+            continue
+        entry_path = plugins_dir / entry.name
+        try:
+            if not entry.is_dir(follow_symlinks=True):
+                continue
+        except PermissionError as error:
+            warnings.append(f'{entry_path}: {error}')
+            continue
+        except OSError:
+            continue
+        manifest = entry_path / 'plugin.json'
+        try:
+            info = manifest.lstat()
+        except FileNotFoundError:
+            continue
+        except PermissionError as error:
+            warnings.append(f'{manifest}: {error}')
+            continue
+        except OSError:
+            continue
+        if not (info.st_mode & 0o170000 == 0o100000) or info.st_size > 65536:
+            continue
+        try:
+            payload = json.loads(manifest.read_text(encoding='utf-8-sig'))
+        except PermissionError as error:
+            warnings.append(f'{manifest}: {error}')
+            continue
+        except (OSError, ValueError):
+            continue
+        if isinstance(payload, dict) and payload.get('name') == 'antigravity-pulse':
+            conflicts.append(str(entry_path))
+    conflicts = sorted(conflicts)
+    warnings = sorted(warnings)
+    if strict and not conflicts and warnings:
+        raise RuntimeError(
+            'Cannot verify plugin directory state because one or more entries could not be read: '
+            + '; '.join(warnings)
+        )
+    return conflicts, warnings
+
+
+def _reject_conflicting_plugins(action):
+    conflicts, _ = _scan_plugin_conflicts(strict=True)
+    if conflicts:
+        joined = ', '.join(conflicts)
+        raise RuntimeError(
+            f'Duplicate plugin directory declaring "antigravity-pulse" found under {PLUGIN.parent}: {joined}. '
+            f'Refusing to {action} while a shadow copy can override {PLUGIN}. '
+            f'Quit Antigravity, move any source/extracted folder outside {PLUGIN.parent} (or remove duplicate copies), then retry.'
+        )
+
 
 def lifecycle_operation(function):
     @wraps(function)
     def locked(*args, **kwargs):
-        spec = importlib.util.spec_from_file_location('pulse_update_lock', SOURCE / 'compat/update-lock.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = _load_update_lock()
         with module.lifecycle_lock(PLUGIN):
             transaction = PLUGIN.parent / '.antigravity-pulse-update-transaction'
             if (transaction / 'journal.json').exists():
@@ -60,16 +300,24 @@ def atomic_json(file, value):
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     os.replace(temporary, file)
 
+def _same_directory(first, second):
+    if first == second:
+        return True
+    try:
+        return os.path.samestat(Path(first).stat(), Path(second).stat())
+    except OSError:
+        return False
+
+
 def own_plugin():
-    if PLUGIN.is_symlink() or (PLUGIN.exists() and PLUGIN.resolve().parent != (HOME / '.gemini' / 'config' / 'plugins').resolve()):
+    lock_mod = _load_update_lock()
+    if lock_mod.linked(PLUGIN) or (PLUGIN.exists() and not _same_directory(PLUGIN.resolve().parent, PLUGIN.parent.resolve())):
         raise RuntimeError('Plugin destination must be a regular directory inside the customization root.')
     if PLUGIN.exists() and json_read(PLUGIN / 'plugin.json').get('name') != 'antigravity-pulse':
-        raise RuntimeError('Destination is not an Antigrative Dashboard installation; refusing to overwrite it.')
+        raise RuntimeError('Destination is not an Antigravity Dashboard installation; refusing to overwrite it.')
 
 def adapter():
-    spec = importlib.util.spec_from_file_location('pulse_adapter', SOURCE / 'compat' / 'patch-loader.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = _load_local_module('pulse_adapter', SOURCE / 'compat' / 'patch-loader.py')
     module.APP = APP
     module.BACKUPS = BACKUPS
     return module
@@ -87,10 +335,9 @@ def original_for_current(current):
             return original
     return None
 
-def set_enabled(enabled):
-    own_plugin()
+def _write_enabled_state(enabled):
     if not (PLUGIN / 'plugin.json').exists():
-        raise RuntimeError('Install Antigrative Dashboard before changing its state.')
+        raise RuntimeError('Install Antigravity Dashboard before changing its state.')
     config = json_read(CONFIG)
     entry = config.setdefault('plugins', {}).setdefault('antigravity-pulse', {})
     entry['enabled'] = bool(enabled)
@@ -98,7 +345,37 @@ def set_enabled(enabled):
     settings = json_read(SETTINGS)
     settings['enabled'] = bool(enabled)
     atomic_json(SETTINGS, settings)
-    print('Antigrative Dashboard enabled.' if enabled else 'Antigrative Dashboard disabled; the toolbar hides on its next poll.')
+    print('Antigravity Dashboard enabled.' if enabled else 'Antigravity Dashboard disabled; the toolbar hides on its next poll.')
+
+
+def _apply_enabled(enabled):
+    own_plugin()
+    _write_enabled_state(enabled)
+
+
+def set_enabled(enabled, _source_checked=False):
+    if enabled and not _source_checked:
+        _validate_source_outside_plugins()
+    own_plugin()
+    if enabled:
+        _ensure_clean_canonical_target('enable')
+        _reject_conflicting_plugins('enable')
+    _write_enabled_state(enabled)
+
+
+@lifecycle_operation
+def _enable_locked():
+    return set_enabled(True, _source_checked=True)
+
+
+def enable():
+    _validate_source_outside_plugins()
+    return _enable_locked()
+
+
+@lifecycle_operation
+def disable():
+    return set_enabled(False)
 
 def remove_verified_legacy_adapter():
     if not APP.is_file():
@@ -115,31 +392,19 @@ def remove_verified_legacy_adapter():
 
 
 def cli_lifecycle():
-    spec = importlib.util.spec_from_file_location('pulse_cli_lifecycle', SOURCE / 'cli' / 'lifecycle.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _load_local_module('pulse_cli_lifecycle', SOURCE / 'cli' / 'lifecycle.py')
 
 
 def launch_config():
-    spec = importlib.util.spec_from_file_location('pulse_launch_config', SOURCE / 'compat' / 'launch_config.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _load_local_module('pulse_launch_config', SOURCE / 'compat' / 'launch_config.py')
 
 
 def desktop_launcher():
-    spec = importlib.util.spec_from_file_location('pulse_desktop_launcher', SOURCE / 'compat' / 'desktop_launcher.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _load_local_module('pulse_desktop_launcher', SOURCE / 'compat' / 'desktop_launcher.py')
 
 
 def sidecar_runtime():
-    spec = importlib.util.spec_from_file_location('pulse_sidecar_runtime', SOURCE / 'compat' / 'sidecar_runtime.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _load_local_module('pulse_sidecar_runtime', SOURCE / 'compat' / 'sidecar_runtime.py')
 
 
 def _current_profile():
@@ -201,9 +466,10 @@ def restart_active_sidecar():
         return False
 
 
-@lifecycle_operation
-def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, language=None, with_launcher=False, remote_bridge_port=None):
+def _install_locked(panel_only=False, legacy_loader=False, with_cli=False, node=None, language=None, with_launcher=False, remote_bridge_port=None, hide_claude=False, show_model=False):
     own_plugin()
+    _ensure_clean_canonical_target('install')
+    _reject_conflicting_plugins('install')
     config = json_read(CONFIG)
     if not isinstance(config, dict) or not isinstance(config.get('plugins', {}), dict):
         raise RuntimeError('Existing customization configuration has an incompatible shape.')
@@ -223,13 +489,26 @@ def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, la
     existing_sidecar = sr.read_sidecar_config(installed_sidecar)
     for name in RUNTIME_FILES:
         source, target = SOURCE / name, PLUGIN / name
-        if source.resolve() == target.resolve():
+        if not source.exists() or source.resolve() == target.resolve():
             continue
         if source.is_dir():
             shutil.copytree(source, target, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.log', '.data', 'node_modules', 'data', 'history-v1', 'sdk'))
         else:
             shutil.copy2(source, target)
+    prefs_file = SETTINGS.parent / 'preferences.json'
+    handoff_skill_enabled = json_read(prefs_file).get('handoffSkill') is True
+    skill_dir = PLUGIN / 'skills' / 'agy-handoff'
+    active_skill = skill_dir / 'SKILL.md'
+    disabled_skill = skill_dir / 'SKILL.md.disabled'
+    if skill_dir.is_dir():
+        if handoff_skill_enabled:
+            if disabled_skill.exists():
+                disabled_skill.unlink(missing_ok=True)
+        elif active_skill.is_file():
+            if disabled_skill.exists():
+                disabled_skill.unlink(missing_ok=True)
+            active_skill.replace(disabled_skill)
     source_sidecar = SOURCE / 'sidecars' / 'panel' / 'sidecar.json'
     sidecar_result = {'patched': False, 'warning': None}
     if installed_sidecar.is_file() and (not source_sidecar.exists() or source_sidecar.resolve() != installed_sidecar.resolve()):
@@ -269,7 +548,7 @@ def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, la
     else:
         settings.pop('managedLaunch', None)
     atomic_json(SETTINGS, settings)
-    set_enabled(True)
+    _apply_enabled(True)
     if not legacy_loader and restart_active_sidecar():
         print('Restarted active plugin sidecar so updated UI/runtime code takes effect immediately.')
     host = lc.inspect_host_archive(APP)
@@ -284,7 +563,7 @@ def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, la
     else:
         print('Fully quit and reopen Antigravity to start the plugin runtime. App updates no longer overwrite the inline adapter.')
     if with_cli:
-        cli_lifecycle().install(SOURCE, HOME, node, language)
+        cli_lifecycle().install(SOURCE, HOME, node, language, hide_claude=hide_claude, show_model=show_model)
     else:
         try:
             cli_state = cli_lifecycle().inspect_status(HOME, SOURCE)
@@ -300,6 +579,15 @@ def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, la
     if with_launcher:
         launcher_result = desktop_launcher().install_launcher(HOME, LOCAL, APP)
         print('Desktop debug launcher installed:', launcher_result['path'])
+
+
+def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, language=None, with_launcher=False, remote_bridge_port=None, hide_claude=False, show_model=False):
+    _validate_source_outside_plugins()
+    return lifecycle_operation(_install_locked)(
+        panel_only=panel_only, legacy_loader=legacy_loader, with_cli=with_cli, node=node,
+        language=language, with_launcher=with_launcher, remote_bridge_port=remote_bridge_port,
+        hide_claude=hide_claude, show_model=show_model,
+    )
 
 
 def _normalize_remote_host(raw, allow_wildcard=False):
@@ -455,6 +743,8 @@ def launch(workspace=None, exe=None, relaunch=False, extra_args=(), spawn=None):
 @lifecycle_operation
 def uninstall():
     own_plugin()
+    _ensure_clean_canonical_target('uninstall')
+    remaining_shadows, _ = _scan_plugin_conflicts(strict=False)
     # Restore before deleting the runtime. An unknown archive is never overwritten.
     if APP.exists():
         module = adapter()
@@ -479,7 +769,7 @@ def uninstall():
         print(f'Warning: could not revert launch entry points ({error})', file=sys.stderr)
         managed = {}
     if PLUGIN.exists():
-        set_enabled(False)
+        _apply_enabled(False)
         settings = json_read(SETTINGS)
         settings['enabled'] = False
         if managed:
@@ -488,8 +778,8 @@ def uninstall():
             settings.pop('managedLaunch', None)
         atomic_json(SETTINGS, settings)
         resolved = PLUGIN.resolve()
-        expected_parent = (HOME / '.gemini' / 'config' / 'plugins').resolve()
-        if PLUGIN.is_symlink() or resolved.parent != expected_parent or resolved.name != 'antigravity-pulse':
+        expected_parent = PLUGIN.parent.resolve()
+        if _load_update_lock().linked(PLUGIN) or not _same_directory(resolved.parent, expected_parent) or resolved.name.lower() != 'antigravity-pulse':
             raise RuntimeError('Plugin target is outside the expected directory; refusing to delete it.')
         shutil.rmtree(resolved)
     else:
@@ -503,12 +793,20 @@ def uninstall():
     if launcher_mod.inspect_launcher(HOME, LOCAL)['installed']:
         launcher_result = launcher_mod.uninstall_launcher(HOME, LOCAL)
         print('Desktop debug launcher removed:', launcher_result['path'])
-    print('Antigrative Dashboard removed. Backups and diagnostic logs are retained for recovery.')
+    print('Antigravity Dashboard removed. Backups and diagnostic logs are retained for recovery.')
+    if remaining_shadows:
+        print(
+            'Note: duplicate plugin directory entry still present under '
+            f'{PLUGIN.parent} and not deleted automatically: ' + ', '.join(remaining_shadows)
+            + '. Move or remove it manually before reopening Antigravity so the host does not reload a shadow copy.'
+        )
     print('Fully quit and reopen Antigravity to unload the UI adapter.')
 
 def status():
     installed = (PLUGIN / 'plugin.json').is_file()
     enabled = installed and json_read(CONFIG).get('plugins', {}).get('antigravity-pulse', {}).get('enabled', True)
+    mixed_source = _has_mixed_source_markers(PLUGIN)
+    conflicts, scan_warnings = _scan_plugin_conflicts(strict=False)
     health_file = _sidecar_data_dir() / 'integration-state.json'
     lc = launch_config()
     host = lc.inspect_host_archive(APP)
@@ -526,6 +824,8 @@ def status():
         'installed': installed,
         'enabled': bool(enabled),
         'pluginDirectory': str(PLUGIN),
+        'conflictingPluginDirectories': conflicts,
+        'mixedSourceInPluginDirectory': mixed_source,
         'integrationMode': saved_settings.get('mode', 'legacy'),
         'hostVersion': host['version'],
         'hostRequiresDebugFlag': host['requiresDebugFlag'],
@@ -538,6 +838,21 @@ def status():
         'remoteBridgePort': saved_settings.get('remoteBridgePort'),
         'cli': cli_state,
     }
+    if scan_warnings:
+        payload['pluginScanWarnings'] = scan_warnings
+    if conflicts or mixed_source:
+        py = _python_cmd()
+        hints = []
+        if mixed_source:
+            hints.append(
+                f'{PLUGIN} contains source/archive files; quit Antigravity and move that folder intact outside {PLUGIN.parent}.'
+            )
+        if conflicts:
+            hints.append(
+                f'Move or remove duplicate plugin folder(s) under {PLUGIN.parent}: {", ".join(conflicts)}.'
+            )
+        hints.append(f'Then run `{py} manage.py install` from your external source folder and fully restart Antigravity.')
+        payload['pluginConflictHint'] = ' '.join(hints)
     if not debug_port_available:
         py = _python_cmd()
         payload['debugPortHint'] = (
@@ -569,7 +884,7 @@ def package(output=None):
 
 def main():
     global APP
-    parser = argparse.ArgumentParser(description='Antigrative Dashboard lifecycle manager')
+    parser = argparse.ArgumentParser(description='Antigravity Dashboard lifecycle manager')
     sub = parser.add_subparsers(dest='action', required=True)
     p = sub.add_parser('install'); group = p.add_mutually_exclusive_group()
     group.add_argument('--panel-only', action='store_true')
@@ -580,6 +895,8 @@ def main():
     p.add_argument('--remote-bridge-port', type=int, help='Enable optional loopback-only Remote SSH metrics bridge on 127.0.0.1:<port>')
     p.add_argument('--node', help='Node.js 20+ executable when installing the CLI adapter with --with-cli')
     p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'), help='Override shared desktop language choice when used with --with-cli')
+    p.add_argument('--hide-claude', action='store_true', help='Hide the known Claude (3p) quota row when used with --with-cli')
+    p.add_argument('--show-model', action='store_true', help='Show the active model name on the top line when used with --with-cli')
     for action in ('enable', 'disable', 'uninstall'): sub.add_parser(action)
     p = sub.add_parser('set-remote-bridge', help='Enable or disable the optional 127.0.0.1 Remote SSH metrics bridge port')
     bg = p.add_mutually_exclusive_group(required=True)
@@ -603,6 +920,8 @@ def main():
     p = sub.add_parser('install-cli', help='Install the official CLI statusLine adapter independently of desktop')
     p.add_argument('--node', help='Node.js 20+ executable (defaults to PATH)')
     p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'), help='Override shared desktop language choice')
+    p.add_argument('--hide-claude', action='store_true', help='Hide the known Claude (3p) quota row')
+    p.add_argument('--show-model', action='store_true', help='Show the active model name on the top line (useful on narrow terminals)')
     for action in ('uninstall-cli', 'status-cli'): sub.add_parser(action)
     p = sub.add_parser('package'); p.add_argument('--output')
     args = parser.parse_args()
@@ -611,27 +930,28 @@ def main():
     try:
         if args.action in ('install-cli', 'uninstall-cli', 'status-cli'):
             cli = cli_lifecycle()
-            if args.action == 'install-cli': cli.install(SOURCE, HOME, args.node, args.language)
+            if args.action == 'install-cli': cli.install(SOURCE, HOME, args.node, args.language, hide_claude=args.hide_claude, show_model=args.show_model)
             elif args.action == 'uninstall-cli': cli.uninstall(HOME)
             else: cli.status(HOME, SOURCE)
             return 0
         if args.action == 'install':
             install(args.panel_only, args.legacy_loader, with_cli=args.with_cli, node=args.node,
                     language=args.language, with_launcher=args.with_launcher,
-                    remote_bridge_port=args.remote_bridge_port)
+                    remote_bridge_port=args.remote_bridge_port,
+                    hide_claude=args.hide_claude, show_model=args.show_model)
         elif args.action == 'set-remote-bridge': set_remote_bridge(None if args.off else args.port)
         elif args.action == 'set-remote-endpoint': set_remote_endpoint(args.host, args.endpoint)
         elif args.action == 'remove-remote-endpoint': remove_remote_endpoint(args.host)
         elif args.action == 'install-launcher': install_launcher()
         elif args.action == 'uninstall-launcher': uninstall_launcher()
         elif args.action == 'launch': launch(workspace=args.workspace, exe=args.exe, relaunch=args.relaunch)
-        elif args.action == 'enable': set_enabled(True)
-        elif args.action == 'disable': set_enabled(False)
+        elif args.action == 'enable': enable()
+        elif args.action == 'disable': disable()
         elif args.action == 'uninstall': uninstall()
         elif args.action == 'status': status()
         elif args.action == 'package': package(args.output)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-        print(f'Antigrative Dashboard: {error}', file=sys.stderr)
+        print(f'Antigravity Dashboard: {error}', file=sys.stderr)
         return 1
     return 0
 

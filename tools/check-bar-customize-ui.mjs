@@ -37,10 +37,16 @@ const snapshot = () => ({
 });
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>
-body{margin:0;background:#ffffff;color:#202631;font:13px sans-serif;padding:40px}
-.rounded-composer{max-width:960px;margin:280px auto 0;background:#f6f7f9;padding:12px;border-radius:18px}
+body{margin:0;background:#ffffff;color:#202631;font:13px sans-serif}
+.desktop-shell{display:flex;width:100vw;height:100vh}
+.conv-pane{flex:1;min-width:0;display:flex;flex-direction:column}
+.pane-titlebar{display:flex;align-items:center;justify-content:space-between;height:40px;padding:0 8px;border-bottom:1px solid #e5e7eb;-webkit-app-region:drag}
+.pane-breadcrumb{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#596575}
+[data-testid="pane-titlebar-toolbar"]{display:flex;align-items:center;justify-content:flex-end;flex:none;gap:4px;width:72px;height:28px}
+.right-sidebar{width:200px;flex:none;border-left:1px solid #e5e7eb;background:#f9fafb}
+.rounded-composer{max-width:860px;width:calc(100% - 40px);margin:260px auto 0;background:#f6f7f9;padding:12px;border-radius:18px;box-sizing:border-box}
 .editor{height:40px}.actions{display:flex;align-items:center;gap:6px}.left{display:flex;flex:1;min-width:0;gap:6px}.right{display:flex;gap:5px}button{background:transparent;border:0;color:inherit;height:28px}
-</style></head><body><div class="rounded-composer"><div class="editor" contenteditable="true" role="combobox" aria-label="Message input"></div><div class="actions"><div class="left"><button aria-label="Add context">＋</button><button data-testid="model-selector-trigger">Gemini 4 Hydrogen (High)</button></div><div class="right"><button aria-label="Record voice memo">♩</button><button aria-label="Send message">➜</button></div></div></div><script>
+</style></head><body><div class="desktop-shell"><div class="conv-pane"><div class="pane-titlebar"><div class="pane-breadcrumb">Workspace / Current Conversation</div><div data-testid="pane-titlebar-toolbar"><button aria-label="Pane action">⋮</button></div></div><div class="rounded-composer"><div class="editor" contenteditable="true" role="combobox" aria-label="Message input"></div><div class="actions"><div class="left"><button aria-label="Add context">＋</button><button data-testid="model-selector-trigger">Gemini 4 Hydrogen (High)</button></div><div class="right"><button aria-label="Record voice memo">♩</button><button aria-label="Send message">➜</button></div></div></div></div><aside class="right-sidebar"></aside></div><script>
 history.replaceState({}, '', '/c/${cid}');
 window.agPulseHost = {
   getMetrics: async () => await (await fetch('/api/metrics')).json(),
@@ -87,8 +93,52 @@ try {
   assert.equal(await s.locator('#context-rounds').isVisible(), true);
   assert.equal(await s.locator('[data-card=context] .context-label').isVisible(), false);
 
-  // Open Context card and click Settings button to open non-modal anchored Settings popover above the bar
+  // Verify default pill style is transparent & borderless at rest, reveals a soft borderless pill on hover, and clears when pointer leaves
+  assert.equal(await s.getAttribute('data-visual-style'), 'pill');
+  await page.mouse.move(4, 4);
+  const idleBarBg = await s.locator('.bar').evaluate(el => getComputedStyle(el).backgroundColor);
+  const idleBarBorder = await s.locator('.bar').evaluate(el => getComputedStyle(el).borderTopWidth);
+  const idleBarShadow = await s.locator('.bar').evaluate(el => getComputedStyle(el).boxShadow);
+  const idleBarRadius = await s.locator('.bar').evaluate(el => getComputedStyle(el).borderRadius);
+  assert.equal(idleBarBg, 'rgba(0, 0, 0, 0)');
+  assert.equal(idleBarBorder, '0px');
+  assert.equal(idleBarShadow, 'none');
+  assert.equal(idleBarRadius, '999px');
+  await s.locator('.bar').hover();
+  await page.waitForFunction(() => {
+    const bar = document.getElementById('ag-pulse-status-bar')?.shadowRoot?.querySelector('.bar');
+    return bar && getComputedStyle(bar).backgroundColor !== 'rgba(0, 0, 0, 0)';
+  });
+  assert.equal(await s.locator('.bar').evaluate(el => getComputedStyle(el).borderTopWidth), '0px');
+  assert.equal(await s.locator('.bar').evaluate(el => getComputedStyle(el).boxShadow), 'none');
+  await page.mouse.move(4, 4);
+  await page.waitForFunction(() => {
+    const bar = document.getElementById('ag-pulse-status-bar')?.shadowRoot?.querySelector('.bar');
+    return bar && getComputedStyle(bar).backgroundColor === 'rgba(0, 0, 0, 0)';
+  });
+
+  // Open Context card: verify pill stays softly revealed while an inline card is expanded, and first-run tip jumps to Settings
   await s.locator('[data-card=context]').click();
+  await s.locator('#pill-style-tip').waitFor({ state: 'visible' });
+  await page.mouse.move(4, 4);
+  const expandedBar = await s.locator('.bar').evaluate(el => {
+    const cs = getComputedStyle(el);
+    return { bg: cs.backgroundColor, borderTop: cs.borderTopWidth, shadow: cs.boxShadow };
+  });
+  assert.notEqual(expandedBar.bg, 'rgba(0, 0, 0, 0)');
+  assert.equal(expandedBar.borderTop, '0px');
+  assert.equal(expandedBar.shadow, 'none');
+  if (!(await s.locator('#pill-style-tip-btn').isVisible())) {
+    await s.locator('[data-card=context]').click();
+    await s.locator('#pill-style-tip-btn').waitFor({ state: 'visible' });
+  }
+  await s.locator('#pill-style-tip-btn').evaluate(el => el.click());
+  await s.locator('#pulse-settings-dialog').waitFor({ state: 'visible' });
+  assert.equal(await s.locator('[data-setting-key="barVisualStyle"]').getAttribute('data-highlighted'), 'true');
+  assert.equal(await s.locator('#pill-style-tip').isVisible(), false);
+  await s.locator('#pulse-settings-close').click();
+  await s.locator('[data-card=context]').click();
+  assert.equal(await s.locator('#pill-style-tip').isVisible(), false);
   await s.locator('#pulse-settings-toggle').click();
   await s.locator('#pulse-settings-dialog').waitFor({ state: 'visible' });
   assert.equal(await s.locator('#pulse-settings-dialog').getAttribute('data-open'), 'true');
@@ -97,13 +147,20 @@ try {
   const barBox = await s.locator('.bar').boundingBox();
   assert.ok(box && barBox && box.y + box.height <= barBox.y + 1, `settings panel (${box?.y}+${box?.height}) must stay above bar (${barBox?.y}) without covering it`);
 
-  // Verify bar stays transparent by default (no outer capsule) and context ring renders visibly before/during/after customization
-  const initialBarBg = await s.locator('.bar').evaluate(el => getComputedStyle(el).backgroundColor);
-  const initialBarBorder = await s.locator('.bar').evaluate(el => getComputedStyle(el).borderTopWidth);
+  // Verify bar stays transparent once card closes, classic stays transparent on hover, and context ring renders visibly before/during/after customization
+  assert.equal(await s.getAttribute('data-visual-style'), 'pill');
+  await page.mouse.move(4, 4);
+  await page.waitForFunction(() => {
+    const bar = document.getElementById('ag-pulse-status-bar')?.shadowRoot?.querySelector('.bar');
+    return bar && getComputedStyle(bar).backgroundColor === 'rgba(0, 0, 0, 0)';
+  });
   const initialCtxRingBg = await s.locator('#context-ring').evaluate(el => getComputedStyle(el).backgroundImage);
-  assert.equal(initialBarBg, 'rgba(0, 0, 0, 0)');
-  assert.equal(initialBarBorder, '0px');
   assert.match(initialCtxRingBg, /^conic-gradient\(/);
+  await s.locator('[data-bar-visual-style-choice=classic]').click();
+  await page.waitForFunction(() => document.getElementById('ag-pulse-status-bar')?.getAttribute('data-visual-style') === 'classic');
+  await s.locator('.bar').hover();
+  assert.equal(await s.locator('.bar').evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
+  assert.equal(await s.locator('.bar').evaluate(el => getComputedStyle(el).borderTopWidth), '0px');
 
   await s.locator('[data-bar-color-slot=speed][data-bar-color-preset="#7c3aed"]').click();
   await page.waitForFunction(() => getComputedStyle(document.getElementById('ag-pulse-status-bar')).getPropertyValue('--pulse-bar-speed') !== '');
@@ -137,9 +194,18 @@ try {
   assert.equal(s.locator('[data-cache-hit-tone-choice]').count ? await s.locator('[data-cache-hit-tone-choice]').count() : 0, 0);
 
   // Switch Context ring secondary label: rounds -> label -> compact -> rounds
+  // and verify scrolling the inline settings modal does not jump back to the top on change
+  const modalScrollBefore = await s.locator('#pulse-settings-body').evaluate(el => {
+    el.scrollTop = 180;
+    return el.scrollTop;
+  });
   await s.locator('[data-ctx-chip-mode=label]').click();
   await s.locator('[data-card=context] .context-label').waitFor({ state: 'visible' });
   assert.equal(await s.locator('#context-rounds').isVisible(), false);
+  if (modalScrollBefore > 50) {
+    const modalScrollAfter = await s.locator('#pulse-settings-body').evaluate(el => el.scrollTop);
+    assert.ok(modalScrollAfter > 50, `expected inline settings scrollTop to stay near ${modalScrollBefore}, got ${modalScrollAfter}`);
+  }
 
   await s.locator('[data-ctx-chip-mode=compact]').click();
   assert.equal(await s.locator('[data-card=context] .context-label').isVisible(), false);
@@ -205,8 +271,46 @@ try {
   assert.equal(await s.locator('#cache-hit').isVisible(), true);
   assert.equal(await s.locator('#cache-card-hit-on').getAttribute('aria-pressed'), 'true');
 
+  // Verify switching barPlacement to topbar anchors cleanly inside .pane-titlebar before [data-testid="pane-titlebar-toolbar"]
+  await s.locator('#pulse-settings-dialog [data-bar-placement-choice=topbar]').click();
+  await page.waitForFunction(() => document.getElementById('ag-pulse-status-bar')?.getAttribute('data-placement') === 'topbar');
+  const topbarCheck = await page.evaluate(() => {
+    const bar = document.getElementById('ag-pulse-status-bar');
+    const titlebar = document.querySelector('.pane-titlebar');
+    const toolbar = document.querySelector('[data-testid="pane-titlebar-toolbar"]');
+    const br = bar.getBoundingClientRect(), tr = toolbar.getBoundingClientRect(), pr = titlebar.getBoundingClientRect();
+    const innerBar = bar.shadowRoot.querySelector('.bar');
+    return {
+      topbarMode: bar.dataset.topbarMode,
+      inTitlebar: bar.parentElement === titlebar,
+      beforeToolbar: bar.nextElementSibling === toolbar,
+      barRight: br.right,
+      toolbarLeft: tr.left,
+      titlebarRight: pr.right,
+      noDrag: bar.style.cssText.includes('no-drag'),
+      clipped: innerBar.scrollWidth > innerBar.clientWidth + 1,
+    };
+  });
+  assert.equal(topbarCheck.topbarMode, 'titlebar');
+  assert.equal(topbarCheck.inTitlebar, true);
+  assert.equal(topbarCheck.beforeToolbar, true);
+  assert.equal(topbarCheck.noDrag, true);
+  assert.equal(topbarCheck.clipped, false, 'topbar pill must never clip text');
+  assert.ok(topbarCheck.barRight <= topbarCheck.toolbarLeft + 1, `topbar pill (${topbarCheck.barRight}) must sit left of native toolbar (${topbarCheck.toolbarLeft})`);
+  assert.ok(topbarCheck.barRight <= topbarCheck.titlebarRight + 1, 'topbar pill must stay inside conversation pane titlebar');
+  await s.locator('#pulse-settings-close').click();
+  await s.locator('[data-card=context]').click();
+  await s.locator('#context-card').waitFor({ state: 'visible' });
+  const dropBox = await s.locator('#context-card').boundingBox();
+  const topBarBox = await s.locator('.bar').boundingBox();
+  assert.ok(dropBox && topBarBox && dropBox.y >= topBarBox.y + topBarBox.height, `topbar popover (${dropBox?.y}) must open below titlebar (${topBarBox?.y}+${topBarBox?.height})`);
+  await s.locator('#pulse-settings-toggle').click();
+  await s.locator('#pulse-settings-dialog [data-bar-placement-choice=inline]').click();
+  await page.waitForFunction(() => document.getElementById('ag-pulse-status-bar')?.getAttribute('data-placement') === 'inline');
+  assert.equal(await page.evaluate(() => document.getElementById('ag-pulse-status-bar')?.parentElement?.className), 'actions');
+
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ barCustomizeUi: true, reorder: true, labelModes: true, keepOneGuard: true, footerMigration: true, reset: true, cacheHitQuickSync: true, pageErrors: [] }));
+  console.log(JSON.stringify({ barCustomizeUi: true, reorder: true, labelModes: true, keepOneGuard: true, footerMigration: true, reset: true, cacheHitQuickSync: true, nativeTopbarMount: true, pageErrors: [] }));
 } finally {
   await browser.close();
   server.closeAllConnections?.();

@@ -7,6 +7,13 @@ import {normalizeConversationId} from './delegation.mjs';
 
 const contains=(root,file)=>{const r=relative(root,file);return r!==''&&!r.startsWith('..')&&!isAbsolute(r);};
 const ROLES=new Set(['coordinator','worker','monitor','sidecar']);
+export const SWARM_PHASES=new Set(['running','waiting','stopped','killed','starting','idle','done','failed']);
+
+export function normalizeSwarmPhase(value){
+ if(typeof value!=='string')return null;
+ const norm=value.replace(/[\x00-\x1f\x7f]/g,'').trim().toLowerCase().replace(/^(?:swarm_member_phase_|member_phase_|phase_)/,'');
+ return SWARM_PHASES.has(norm)?norm:null;
+}
 
 export function cleanAgentLabel(value,maxLen=32){
  if(typeof value!=='string')return '';
@@ -58,10 +65,15 @@ export async function readSwarmMembers(brainRoot,conversationId,{maxBytes=512*10
   if(!cid)continue;
   const cleanName=cleanAgentLabel(name,28);
   const role=classifyAgentRole({isRoot:member.role==='coordinator',memberName:cleanName,memberRole:member.role});
-  const modelRaw=member.applied_model||member.model||member.desired_model||'';
-  const model=typeof modelRaw==='string'?(formatModelName(modelRaw)||''):'';
+  const phase=normalizeSwarmPhase(member.phase);
+  const desiredRaw=typeof member.desired_model==='string'?member.desired_model:'';
+  const appliedRaw=typeof member.applied_model==='string'?member.applied_model:(typeof member.model==='string'?member.model:'');
+  const desiredModel=desiredRaw?(formatModelName(desiredRaw,{stripBuiltInExecutorTag:true})||''):'';
+  const appliedModel=appliedRaw?(formatModelName(appliedRaw,{stripBuiltInExecutorTag:true})||''):'';
+  const model=appliedModel||desiredModel||'';
   const workspaceMode=['inherit','share','branch'].includes(member.workspace_mode)?member.workspace_mode:null;
-  byId.set(cid,{id:cid,name:cleanName,role,model,workspaceMode,killed:member.killed===true});
+  const killed=member.killed===true||phase==='killed';
+  byId.set(cid,{id:cid,name:cleanName,role,model,desiredModel,phase,workspaceMode,killed});
  }
  const title=cleanAgentLabel(raw.title||'',48)||null;
  return byId.size?{swarmId,title,byId,ids:[...byId.keys()]}:null;
@@ -87,6 +99,7 @@ export function agentDescriptor(conversationId,{isRoot=false,isSubagent=false,se
  else if(role==='monitor')label=baseName?`Monitor (${baseName})`:'Monitor';
  else label=baseName?`Worker (${baseName})`:'Worker';
  const rawModel=sm?.model||meta?.subagentSpec?.model||'';
- const modelHint=typeof rawModel==='string'?(formatModelName(rawModel)||''):'';
+ const stripBuiltInExecutorTag=Boolean(sm||metaIsSub||swarmMembers);
+ const modelHint=typeof rawModel==='string'?(formatModelName(rawModel,{stripBuiltInExecutorTag})||''):'';
  return {role,label:cleanAgentLabel(label,40)||'Worker',modelHint};
 }

@@ -355,6 +355,11 @@ test('strict exclusion guards protect code, monaco, terminals, chat prose, file 
   const effortBtn = make('button', { 'data-effort': 'high' }, 'General');
   const pulseWidget = make('div', { 'data-pulse-widget': 'true', 'aria-label': 'Settings' }, 'Overview');
   const pulseBar = make('div', { id: 'ag-pulse-status-bar', 'aria-label': 'Refresh' }, 'Settings');
+  const ptRoot = make('span', { 'data-agy-powertools-root': 'management', 'aria-label': 'Settings' });
+  const ptLink = make('a', { href: '/powertools' }, 'Settings');
+  ptRoot.append(ptLink);
+  const ptPage = make('div', { 'data-agy-management-page': 'true' }, 'Overview');
+  const noTranslate = make('div', { translate: 'no', title: 'Settings' }, 'New Conversation');
   const editorInput = make('div', { contenteditable: 'true', 'aria-label': 'Message input', placeholder: 'Ask anything, @ to mention, / for actions' }, 'Settings');
   const pastedInsideEditor = make('span', { title: 'Settings' }, 'Files');
   editorInput.append(pastedInsideEditor);
@@ -366,7 +371,7 @@ test('strict exclusion guards protect code, monaco, terminals, chat prose, file 
   dom.doc.body.append(
     safeNav, safeCancelTask, cancelGuardBtn, sidebarRow,
     codeBlock, monaco, xterm, chatProse, userBubble, filePill, fileTitle, breadcrumb,
-    modelBtn, effortBtn, pulseWidget, pulseBar, editorInput, searchInput, textarea,
+    modelBtn, effortBtn, pulseWidget, pulseBar, ptRoot, ptPage, noTranslate, editorInput, searchInput, textarea,
     teamworkFrame, pathSpan
   );
 
@@ -412,6 +417,11 @@ test('strict exclusion guards protect code, monaco, terminals, chat prose, file 
   assert.equal(pulseWidget.getAttribute('aria-label'), 'Settings');
   assert.equal(pulseBar.textContent, 'Settings');
   assert.equal(pulseBar.getAttribute('aria-label'), 'Refresh');
+  assert.equal(ptLink.textContent, 'Settings', 'agy-powertools root subtree must remain untouched');
+  assert.equal(ptRoot.getAttribute('aria-label'), 'Settings');
+  assert.equal(ptPage.textContent, 'Overview', 'agy-powertools management page must remain untouched');
+  assert.equal(noTranslate.textContent, 'New Conversation', 'translate="no" nodes must remain untouched');
+  assert.equal(noTranslate.getAttribute('title'), 'Settings');
   assert.equal(editorInput.childNodes[0].nodeValue, 'Settings', 'Contenteditable text untouched');
   assert.equal(pastedInsideEditor.getAttribute('title'), 'Settings', 'Descendants inside contenteditable untouched');
   assert.equal(pastedInsideEditor.textContent, 'Files');
@@ -655,6 +665,107 @@ test('Antigravity 2.34.0 Settings modal, Model selector & Thinking effort popove
   assert.equal(splitMultiText.textContent, 'Work locally on main');
   assert.equal(shortcutAria.getAttribute('aria-label'), 'Shortcut ⌘, for Open Settings');
   assert.deepEqual(ctrl.stats(), { enabled: false, translatedTextNodes: 0, translatedAttributes: 0 });
+  ctrl.dispose();
+});
+
+test('host i18n dictionary covers Antigravity 2.35–2.38 UI additions cleanly', () => {
+  const ctrl = createHostI18n({ dictionary: builtinDict });
+  for (const label of [
+    'Hide snow',
+    'Hide name and email',
+    'Same conversation each run',
+    'New conversation each run',
+    'Cookie name',
+    'Cookies by Site',
+    'Site Access',
+    'Gemini API Key',
+    'Orchestrator model selection',
+    'Show Plugins',
+    'Show Project',
+  ]) {
+    const translated = ctrl.translate(label);
+    assert.ok(translated && translated !== label, `Expected 2.38.0 label to translate: ${label}`);
+  }
+  ctrl.dispose();
+});
+
+test('Antigravity 2.38.0 Context Window panel localizes scoped labels, split text, and aria-labels losslessly', () => {
+  const dom = createTestDom();
+  const make = (tag, attrs = {}, text = '') => {
+    const el = dom.doc.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    if (text) el.textContent = text;
+    return el;
+  };
+
+  // DOM shape captured from Antigravity 2.38.0: React splits the percent and token lines into text nodes.
+  const panel = make('div', { 'data-testid': 'context-usage-panel' });
+  const title = make('div', { class: 'font-medium text-muted-foreground' }, 'Context Window');
+  const usedSpan = make('span', {});
+  usedSpan.append('20', '% used');
+  const tokensSpan = make('span', { class: 'text-muted-foreground' });
+  tokensSpan.append('137.1K', ' of', ' ', '840K', ' tokens');
+  const bar = make('div', { role: 'img', 'aria-label': '20% of the context window used' });
+  const list = make('dl', {});
+  const dtTools = make('dt', {}, 'Instructions and tools');
+  const ddTools = make('dd', {}, '46.2K');
+  const dtConversation = make('dt', {}, 'Conversation');
+  const ddConversation = make('dd', {}, '53.8K');
+  const dtFree = make('dt', {}, 'Free');
+  const ddFree = make('dd', {}, '412K');
+  list.append(dtTools, ddTools, dtConversation, ddConversation, dtFree, ddFree);
+  panel.append(title, usedSpan, tokensSpan, bar, list);
+
+  const indicator = make('button', { 'data-testid': 'context-usage-indicator', 'aria-label': 'Context window 20% full' });
+  const indicatorCompacted = make('button', { 'data-testid': 'context-usage-indicator', 'aria-label': 'Context window about 20% full, compacted since the last response' });
+  const billingFree = make('span', { class: 'rounded-full' }, 'Free');
+  const settingsContextWindow = make('div', {}, 'Context Window');
+  dom.doc.body.append(panel, indicator, indicatorCompacted, billingFree, settingsContextWindow);
+
+  const ctrl = createHostI18n({
+    dictionary: builtinDict,
+    document: dom.doc,
+    window: dom.win,
+    MutationObserver: dom.MutationObserver,
+    NodeFilter: dom.NodeFilter,
+    enabled: true,
+  });
+
+  assert.equal(title.textContent, '上下文窗口');
+  assert.equal(usedSpan.textContent, '20% 已用');
+  assert.equal(usedSpan.childNodes.length, 2, 'percent span keeps both text nodes');
+  assert.equal(usedSpan.childNodes[1].nodeValue, '% 已用');
+  // Static fragments translate in place so React value updates never lose "of"/"tokens".
+  assert.equal(tokensSpan.textContent, '137.1K / 840K 个 Token');
+  assert.deepEqual(tokensSpan.childNodes.map(n => n.nodeValue), ['137.1K', ' /', ' ', '840K', ' 个 Token']);
+  assert.equal(bar.getAttribute('aria-label'), '上下文窗口已用 20%');
+  assert.equal(dtTools.textContent, '指令与工具');
+  assert.equal(dtConversation.textContent, '会话');
+  assert.equal(dtFree.textContent, '剩余');
+  assert.equal(ddFree.textContent, '412K');
+  assert.equal(indicator.getAttribute('aria-label'), '上下文窗口已用 20%');
+  assert.equal(indicatorCompacted.getAttribute('aria-label'), '上下文窗口已用约 20%，上次回复后已压缩');
+  assert.equal(billingFree.textContent, 'Free', 'Free outside the panel stays untouched');
+  assert.equal(settingsContextWindow.textContent, '上下文窗口大小', 'global Context Window wording stays for settings');
+
+  // React rewrites only the numeric text nodes in place; static fragments must stay localized.
+  usedSpan.childNodes[0].nodeValue = '18';
+  tokensSpan.childNodes[0].nodeValue = '150K';
+  tokensSpan.childNodes[3].nodeValue = '1M';
+  dom.flushObservers();
+  assert.equal(usedSpan.textContent, '18% 已用');
+  assert.equal(tokensSpan.textContent, '150K / 1M 个 Token');
+
+  ctrl.setEnabled(false);
+  assert.equal(title.textContent, 'Context Window');
+  assert.equal(usedSpan.textContent, '18% used');
+  assert.equal(usedSpan.childNodes[1].nodeValue, '% used');
+  assert.equal(tokensSpan.textContent, '150K of 1M tokens');
+  assert.equal(bar.getAttribute('aria-label'), '20% of the context window used');
+  assert.equal(dtFree.textContent, 'Free');
+  assert.equal(indicator.getAttribute('aria-label'), 'Context window 20% full');
+  assert.equal(indicatorCompacted.getAttribute('aria-label'), 'Context window about 20% full, compacted since the last response');
+  assert.equal(settingsContextWindow.textContent, 'Context Window');
   ctrl.dispose();
 });
 

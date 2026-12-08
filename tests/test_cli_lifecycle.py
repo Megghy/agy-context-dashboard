@@ -204,6 +204,35 @@ class CliLifecycleTests(unittest.TestCase):
         self.assertIsNone(reported['version'])
         self.assertEqual(reported['sourceVersion'], expected)
 
+    def test_install_and_command_forward_hide_claude_and_show_model_flags(self):
+        self.assertEqual(
+            cli.command('/node path/node', '/home/user/test.mjs', 'zh-CN', 'darwin', hide_claude=True, show_model=True),
+            "'/node path/node' /home/user/test.mjs --language zh-CN --hide-claude --show-model",
+        )
+        win_cmd = cli.command('C:\\node.exe', 'C:\\test.mjs', 'en', 'win32', hide_claude=True, show_model=True)
+        self.assertNotIn('"', win_cmd)
+        decoded = base64.b64decode(win_cmd.split()[-1]).decode('utf-16-le')
+        self.assertIn('--language en --hide-claude --show-model', decoded)
+
+        cli.install(ROOT, self.home, language='zh-CN', hide_claude=True, show_model=True)
+        self.assertTrue(cli.owns(cli.read(self.settings)['statusLine'], cli.read(self.backup)))
+        command = cli.read(self.settings)['statusLine']['command']
+        startup_timeout = 30 if os.name == 'nt' and os.environ.get('CI') else 10
+        payload = {
+            'model': {'id': 'gemini-4-hydrogen-xhigh'},
+            'agent_state': 'working',
+            'terminal_width': 42,
+            'quota': {'gemini-5h': {'remaining_fraction': 0.8}, '3p-5h': {'remaining_fraction': 0.5}},
+        }
+        result = subprocess.run(command, shell=True, input=json.dumps(payload), capture_output=True, encoding='utf-8', timeout=startup_timeout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plain = re.sub(r'\x1b\[[\d;]+m', '', result.stdout).strip().splitlines()
+        self.assertEqual(plain[0], 'Gemini 4 Hydrogen (XHigh) · 生成中')
+        self.assertNotIn('Claude', '\n'.join(plain))
+        self.assertIn('Gemini', '\n'.join(plain))
+        cli.uninstall(self.home)
+        self.assertFalse(self.runtime.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

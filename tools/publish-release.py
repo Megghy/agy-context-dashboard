@@ -43,7 +43,7 @@ def checked_assets(root, tag):
         archive.getinfo(prefix + 'sidecars/panel/trajectory-json.mjs')
         archive.getinfo(prefix + 'sidecars/panel/trajectory-reader.mjs')
         archive.getinfo(prefix + 'sidecars/panel/transcript.mjs')
-        for required in ['delegation.mjs', 'swarm.mjs', 'task-usage.mjs', 'delegated-usage.mjs', 'composition.mjs', 'pricing.mjs', 'audit.mjs', 'insights.mjs', 'insights-worker.mjs']:
+        for required in ['delegation.mjs', 'swarm.mjs', 'task-usage.mjs', 'delegated-usage.mjs', 'composition.mjs', 'pricing.mjs', 'audit.mjs', 'handoff.mjs', 'insights.mjs', 'insights-worker.mjs', 'quota-snapshots.mjs', 'request-logs.mjs', 'live-sessions.mjs', 'wallpaper-store.mjs']:
             archive.getinfo(prefix + 'sidecars/panel/' + required)
         for required in ['compat/update-ui.cjs', 'compat/update-worker.py', 'compat/update-lock.py', 'compat/sidecar_runtime.py',
                          'sidecars/panel/updater.mjs', 'sidecars/panel/local-conversations.mjs', 'docs/UPDATES.md']:
@@ -74,7 +74,7 @@ def checked_assets(root, tag):
         archive.getinfo('extension/sidecars/panel/trajectory-json.mjs')
         archive.getinfo('extension/sidecars/panel/trajectory-reader.mjs')
         archive.getinfo('extension/sidecars/panel/transcript.mjs')
-        for required in ['delegation.mjs', 'swarm.mjs', 'task-usage.mjs', 'delegated-usage.mjs', 'composition.mjs', 'pricing.mjs', 'audit.mjs']:
+        for required in ['delegation.mjs', 'swarm.mjs', 'task-usage.mjs', 'delegated-usage.mjs', 'composition.mjs', 'pricing.mjs', 'audit.mjs', 'handoff.mjs', 'quota-snapshots.mjs', 'request-logs.mjs', 'live-sessions.mjs']:
             archive.getinfo('extension/sidecars/panel/' + required)
         archive.getinfo('extension/sidecars/panel/local-conversations.mjs')
     return [bundle, checksum, ide, ide_checksum]
@@ -84,7 +84,7 @@ class GitHub:
     def __init__(self, repository, token):
         self.base = 'https://api.github.com/repos/' + repository + '/'
         self.headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
-                        'User-Agent': 'Antigrative-Dashboard-Release'}
+                        'User-Agent': 'Antigravity-Dashboard-Release'}
 
     def request(self, method, path, data=None, content_type='application/json'):
         url = path if path.startswith('https://') else self.base + path
@@ -129,7 +129,7 @@ def publish(client, tag, commit, notes, assets):
         contrib = generate_contributor_notes(client, tag)
         if contrib:
             notes = notes.rstrip() + '\n\n---\n\n' + contrib
-    details = {'tag_name': tag, 'target_commitish': commit, 'name': 'Antigrative Dashboard ' + tag,
+    details = {'tag_name': tag, 'target_commitish': commit, 'name': 'Antigravity Dashboard ' + tag,
                'body': notes, 'draft': True, 'prerelease': False}
     release = client.request('PATCH', 'releases/' + str(release['id']), details) if release else client.request('POST', 'releases', details)
     # All replacements happen while the release is private. Failed uploads leave

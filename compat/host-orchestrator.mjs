@@ -1,8 +1,9 @@
 // Read only whitelisted Orchestrator model settings; never expose other config keys.
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { platformPaths } from './platform.mjs';
 import { formatModelName } from '../sidecars/panel/context.mjs';
 
+const orchCache = new Map();
 const GUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const CONTROL_OR_BIDI_RE = /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/;
 const UNSAFE_TEXT_RE = /(?:^|[^a-z0-9])(?:https?:\/\/|file:\/\/|var\s*\(|url\s*\(|expression\s*\()|[\\;<>{}`"']|\.\.|^[/~]/i;
@@ -18,18 +19,44 @@ function sanitizeOrchestratorModel(value) {
   return formatted;
 }
 
-export async function readHostOrchestrator({ file = platformPaths().pluginConfig, read = readFile } = {}) {
+export async function readHostOrchestrator({ file = platformPaths().pluginConfig, read = readFile, statFn = stat } = {}) {
   const empty = { orchestratorModel: null, orchestratorExecutorModel: null };
+  const useCache = read === readFile;
+  let stamp = null;
+  if (useCache) {
+    try {
+      const info = await statFn(file, { bigint: true });
+      stamp = `${info.mtimeNs ?? info.mtimeMs}:${info.ctimeNs ?? info.ctimeMs}:${info.size}:${info.ino}`;
+      const cached = orchCache.get(file);
+      if (cached && cached.stamp === stamp) return { ...cached.value };
+    } catch {
+      orchCache.delete(file);
+      return empty;
+    }
+  }
   try {
     const text = await read(file, 'utf8');
-    if (typeof text !== 'string' || text.length > 1048576 || Buffer.byteLength(text, 'utf8') > 1048576) return empty;
+    if (typeof text !== 'string' || text.length > 1048576 || Buffer.byteLength(text, 'utf8') > 1048576) {
+      if (useCache) orchCache.delete(file);
+      return empty;
+    }
     const settings = JSON.parse(text.replace(/^\uFEFF/, ''))?.userSettings;
-    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return empty;
-    return {
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+      if (useCache) orchCache.delete(file);
+      return empty;
+    }
+    const result = {
       orchestratorModel: sanitizeOrchestratorModel(settings.orchestratorModel),
       orchestratorExecutorModel: sanitizeOrchestratorModel(settings.orchestratorExecutorModel),
     };
+    if (useCache && stamp) {
+      orchCache.delete(file);
+      orchCache.set(file, { stamp, value: result });
+      while (orchCache.size > 16) orchCache.delete(orchCache.keys().next().value);
+    }
+    return { ...result };
   } catch {
+    if (useCache) orchCache.delete(file);
     return empty;
   }
 }

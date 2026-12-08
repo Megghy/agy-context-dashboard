@@ -253,6 +253,229 @@ class JunctionUpdateTests(unittest.TestCase):
         self.assertEqual((outside / 'i18n.cjs').read_text(), 'must not be replaced')
         self.assertTrue((working / 'recovery-backup/plugin.json').is_file())
 
+    def test_windows_non_surrogate_reparse_points_are_accepted_while_links_remain_rejected(self):
+        from types import SimpleNamespace
+        fake_home = (self.root / 'reparse-home').resolve()
+        plugin = fake_home / '.gemini/config/plugins/antigravity-pulse'
+        for name in worker.REQUIRED:
+            self.write(plugin / name, self.content(name, '1.0.12'))
+        real_lstat = Path.lstat
+        def with_reparse_tags(overrides):
+            norm_map = {os.path.normpath(str(k)): v for k, v in overrides.items()}
+            def fake_lstat(path_self, *args, **kwargs):
+                info = real_lstat(path_self, *args, **kwargs)
+                pair = norm_map.get(os.path.normpath(str(path_self)))
+                if pair is None:
+                    return info
+                attrs, tag = pair
+                return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=attrs, st_reparse_tag=tag)
+            return patch.object(Path, 'lstat', fake_lstat)
+
+        non_surrogate_tags = (
+            0x80000017,  # IO_REPARSE_TAG_WOF (CompactOS)
+            0x9000001A,  # IO_REPARSE_TAG_CLOUD (OneDrive)
+            0x9000101A,  # IO_REPARSE_TAG_CLOUD_1
+            0x80000013,  # IO_REPARSE_TAG_DEDUP
+        )
+        for tag in non_surrogate_tags:
+            overrides = {
+                plugin: (0x400, tag),
+                plugin / 'compat': (0x400, tag),
+                plugin / 'compat/inline-widget.cjs': (0x400, tag),
+            }
+            with self.subTest(allowed_tag=hex(tag)), with_reparse_tags(overrides):
+                self.assertFalse(worker.linked(plugin))
+                self.assertFalse(worker.linked(plugin / 'compat/inline-widget.cjs'))
+                self.assertEqual(worker.validate_target(plugin, fake_home), '1.0.12')
+
+        rejected_tags = (
+            0xA000000C,  # IO_REPARSE_TAG_SYMLINK
+            0xA0000003,  # IO_REPARSE_TAG_MOUNT_POINT (Junction)
+            0xA0000027,  # Generic name-surrogate reparse point
+            0,           # Fail closed when tag is missing/zero
+        )
+        for tag in rejected_tags:
+            with self.subTest(rejected_tag=hex(tag)), with_reparse_tags({plugin: (0x400, tag)}):
+                self.assertTrue(worker.linked(plugin))
+                with self.assertRaises(worker.LocationError) as ctx:
+                    worker.validate_target(plugin, fake_home)
+                self.assertEqual(ctx.exception.detail, 'linked-location')
+            with self.subTest(rejected_child_tag=hex(tag)), with_reparse_tags({plugin / 'compat/inline-widget.cjs': (0x400, tag)}):
+                self.assertTrue(worker.linked(plugin / 'compat/inline-widget.cjs'))
+                with self.assertRaises(worker.LocationError):
+                    worker.validate_target(plugin, fake_home)
+
+    def test_shadow_and_sibling_conflicts_emit_static_details_while_backups_and_recovery_stay_unblocked(self):
+        # Nested backup manifests must never trigger duplicate-plugin rejection.
+        backup_manifest = self.target.parent / '.antigravity-pulse-update-backups/backup-1/plugin.json'
+        self.write(backup_manifest, self.content('plugin.json', '0.8.11'))
+        self.assertEqual(worker.validate_target(self.logical, self.home), '0.8.12')
+
+        # Existing external non-native directory without sibling conflicts -> non-native-location.
+        outside = self.root / 'standalone-checkout'
+        for name in worker.REQUIRED:
+            self.write(outside / name, self.content(name, '0.8.12'))
+        out_ext = io.StringIO()
+        with patch.object(worker.Path, 'home', return_value=self.home), patch.object(
+            worker.sys, 'argv', ['worker', 'check', '--target', str(outside)]
+        ), patch.object(worker.sys, 'stdout', out_ext):
+            self.assertEqual(worker.main(), 1)
+        self.assertEqual(json.loads(out_ext.getvalue()), {'ok': False, 'code': 'location', 'detail': 'non-native-location'})
+        self.assertNotIn(str(self.root), out_ext.getvalue())
+
+        # Shadow plugin directory under plugins/ -> plugin-conflict for both shadow and canonical targets.
+        shadow = self.target.parent / 'agy-context-dashboard'
+        for name in worker.REQUIRED:
+            self.write(shadow / name, self.content(name, '0.8.12'))
+        for candidate in (shadow, self.logical, self.target):
+            buf = io.StringIO()
+            with self.subTest(candidate=candidate.name), patch.object(worker.Path, 'home', return_value=self.home), patch.object(
+                worker.sys, 'argv', ['worker', 'check', '--target', str(candidate)]
+            ), patch.object(worker.sys, 'stdout', buf):
+                self.assertEqual(worker.main(), 1)
+            self.assertEqual(json.loads(buf.getvalue()), {'ok': False, 'code': 'location', 'detail': 'plugin-conflict'})
+            self.assertNotIn(str(self.root), buf.getvalue())
+
+        # A duplicate arising after check must block apply before replacing installed files.
+        plan, fetch = self.prepare()
+        before = self.snapshot()
+        with patch.object(worker.Path, 'home', return_value=self.home), patch.object(worker, 'fetch', side_effect=fetch):
+            with self.assertRaises(worker.LocationError) as conflict_err:
+                worker.perform(plan, self.logical, self.root / 'updates')
+        self.assertEqual(conflict_err.exception.detail, 'plugin-conflict')
+        self.assertEqual(self.snapshot(), before)
+
+        # Saved recovery helper must still recover an interrupted transaction despite a sibling shadow.
+        working = self.target.parent / '.antigravity-pulse-update-transaction'
+        working.mkdir()
+        stage = working / 'stage'
+        worker.stage_archive(self.root / 'fixture.zip', stage, '0.8.13')
+        worker.install_staged(stage, self.target, self.root / 'recover-backup', '0.8.12', '0.8.13', strategy='files')
+        journal = json.loads((working / 'journal.json').read_text())
+        journal['phase'] = 'installing'
+        worker.write_journal(working, journal)
+        rec_buf = io.StringIO()
+        with patch.object(worker.Path, 'home', return_value=self.home), patch.object(
+            worker.sys, 'argv', ['worker', 'recover', '--target', str(self.logical)]
+        ), patch.object(worker.sys, 'stdout', rec_buf):
+            self.assertEqual(worker.main(), 0)
+        self.assertTrue(json.loads(rec_buf.getvalue())['ok'])
+
+        # Mixed source markers inside canonical plugin directory (top-level or nested) fail check with install-location.
+        import shutil
+        shutil.rmtree(shadow)
+        self.write(self.target / 'manage.py', '# mixed checkout\n')
+        mixed_buf = io.StringIO()
+        with patch.object(worker.Path, 'home', return_value=self.home), patch.object(
+            worker.sys, 'argv', ['worker', 'check', '--target', str(self.logical)]
+        ), patch.object(worker.sys, 'stdout', mixed_buf):
+            self.assertEqual(worker.main(), 1)
+        self.assertEqual(json.loads(mixed_buf.getvalue()), {'ok': False, 'code': 'location', 'detail': 'install-location'})
+        (self.target / 'manage.py').unlink()
+
+        nested_checkout = self.target / 'agy-context-dashboard'
+        self.write(nested_checkout / 'manage.py', '# nested checkout\n')
+        nested_buf = io.StringIO()
+        with patch.object(worker.Path, 'home', return_value=self.home), patch.object(
+            worker.sys, 'argv', ['worker', 'check', '--target', str(self.logical)]
+        ), patch.object(worker.sys, 'stdout', nested_buf):
+            self.assertEqual(worker.main(), 1)
+        self.assertEqual(json.loads(nested_buf.getvalue()), {'ok': False, 'code': 'location', 'detail': 'install-location'})
+        shutil.rmtree(nested_checkout)
+
+        # Unrelated plugin inside plugins/ with a different manifest name gets non-native-location, not plugin-conflict.
+        unrelated_plugin = self.target.parent / 'unrelated-plugin'
+        self.write(unrelated_plugin / 'plugin.json', json.dumps({'name': 'other-plugin', 'version': '1.0.0'}))
+        unrel_buf = io.StringIO()
+        with patch.object(worker.Path, 'home', return_value=self.home), patch.object(
+            worker.sys, 'argv', ['worker', 'check', '--target', str(unrelated_plugin)]
+        ), patch.object(worker.sys, 'stdout', unrel_buf):
+            self.assertEqual(worker.main(), 1)
+        self.assertEqual(json.loads(unrel_buf.getvalue()), {'ok': False, 'code': 'location', 'detail': 'non-native-location'})
+
+        # Unlistable plugins root or unreadable sibling manifest fails closed on check before network, while recover stays exempt.
+        if os.name != 'nt' and getattr(os, 'geteuid', lambda: -1)() != 0:
+            unreadable_manifest = unrelated_plugin / 'plugin.json'
+            unreadable_manifest.chmod(0)
+            try:
+                unread_buf = io.StringIO()
+                with patch.object(worker.Path, 'home', return_value=self.home), patch.object(
+                    worker, 'latest_release', side_effect=AssertionError('must not contact network')
+                ), patch.object(
+                    worker.sys, 'argv', ['worker', 'check', '--target', str(self.logical)]
+                ), patch.object(worker.sys, 'stdout', unread_buf):
+                    self.assertEqual(worker.main(), 1)
+                self.assertEqual(json.loads(unread_buf.getvalue()), {'ok': False, 'code': 'location', 'detail': 'install-location'})
+            finally:
+                unreadable_manifest.chmod(0o600)
+
+            plugins_dir = self.target.parent
+            # Pre-create lock file so lifecycle_lock can open it when plugins_dir is +x/-r/-w (0o111)
+            (plugins_dir / '.antigravity-pulse-update.lock').touch()
+            plugins_dir.chmod(0o111)
+            try:
+                unlist_buf = io.StringIO()
+                with patch.object(worker.Path, 'home', return_value=self.home), patch.object(
+                    worker, 'latest_release', side_effect=AssertionError('must not contact network')
+                ), patch.object(
+                    worker.sys, 'argv', ['worker', 'check', '--target', str(self.logical)]
+                ), patch.object(worker.sys, 'stdout', unlist_buf):
+                    self.assertEqual(worker.main(), 1)
+                self.assertEqual(json.loads(unlist_buf.getvalue()), {'ok': False, 'code': 'location', 'detail': 'install-location'})
+            finally:
+                plugins_dir.chmod(0o700)
+
+        # Case-insensitive volume check: both 'antigravity-pulse' and on-disk 'Antigravity-Pulse' spellings pass worker check.
+        shutil.rmtree(unrelated_plugin)
+        case_home = self.root / 'case-spelling-home'
+        cased_dir = case_home / '.gemini/config/plugins/Antigravity-Pulse'
+        for name in worker.REQUIRED:
+            self.write(cased_dir / name, self.content(name, '0.8.12'))
+        lower_dir = case_home / '.gemini/config/plugins/antigravity-pulse'
+        if lower_dir.exists() and os.path.samestat(lower_dir.stat(), cased_dir.stat()):
+            for spelling in (lower_dir, cased_dir):
+                spell_buf = io.StringIO()
+                with self.subTest(spelling=spelling.name), patch.object(
+                    worker.Path, 'home', return_value=case_home
+                ), patch.object(
+                    worker, 'latest_release', return_value={'tag_name': 'v0.8.12', 'assets': []}
+                ), patch.object(
+                    worker.sys, 'argv', ['worker', 'check', '--target', str(spelling)]
+                ), patch.object(worker.sys, 'stdout', spell_buf):
+                    self.assertEqual(worker.main(), 0, spell_buf.getvalue())
+                self.assertTrue(json.loads(spell_buf.getvalue())['ok'])
+
+            # Interrupted apply started with on-disk 'Antigravity-Pulse' spelling must recover cleanly via saved recover.py using lowercase 'antigravity-pulse'.
+            import subprocess
+            import sys
+            before_case = self.snapshot(cased_dir)
+            case_working = cased_dir.parent / '.antigravity-pulse-update-transaction'
+            case_working.mkdir()
+            case_stage = case_working / 'stage'
+            worker.stage_archive(self.root / 'fixture.zip', case_stage, '0.8.13')
+            crash_script = (
+                'import importlib.util,os,sys\n'
+                'from pathlib import Path\n'
+                "s=importlib.util.spec_from_file_location('w',sys.argv[1]);w=importlib.util.module_from_spec(s);s.loader.exec_module(w)\n"
+                'h=Path(sys.argv[2]);t=w.validate_location(Path(sys.argv[3]),h)\n'
+                "def fault(name):\n if name=='plugin.json':os._exit(93)\n"
+                "with w.lifecycle_lock(t):w.install_staged(Path(sys.argv[4]),t,Path(sys.argv[5]),'0.8.12','0.8.13',fault=fault)\n"
+            )
+            crash_res = subprocess.run(
+                [sys.executable, '-c', crash_script, str(ROOT / 'compat/update-worker.py'),
+                 str(case_home), str(cased_dir), str(case_stage), str(self.root / 'case-backup')],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(crash_res.returncode, 93, crash_res.stderr)
+            rec_env = {**os.environ, 'HOME': str(case_home), 'USERPROFILE': str(case_home)}
+            rec_res = subprocess.run(
+                [sys.executable, str(case_working / 'recover.py'), 'recover', '--target', str(lower_dir)],
+                env=rec_env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(rec_res.returncode, 0, rec_res.stdout + rec_res.stderr)
+            self.assertTrue(json.loads(rec_res.stdout)['result']['recovered'])
+            self.assertEqual(self.snapshot(cased_dir), before_case)
+
 
 if __name__ == '__main__':
     unittest.main()

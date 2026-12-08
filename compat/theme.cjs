@@ -1,7 +1,19 @@
 // Shared theme controller for the injected Shadow DOM and the SDK side panel.
 module.exports = function createAgPulseTheme() {
   const THEME_MODES = ['auto', 'light', 'dark'];
+  const PANEL_THEME_IDS = ['host', 'tokyo-night', 'catppuccin', 'nord', 'warm-paper', 'matcha'];
+  const PANEL_THEMES = {
+    'tokyo-night': { mode: 'dark', background: '#161822', card: '#212536', foreground: '#d5ddf8', accent: '#7aa2f7' },
+    catppuccin: { mode: 'dark', background: '#1b1b2b', card: '#26263a', foreground: '#dce2f9', accent: '#cba6f7' },
+    nord: { mode: 'dark', background: '#222731', card: '#2c3340', foreground: '#eceff4', accent: '#88c0d0' },
+    'warm-paper': { mode: 'light', background: '#f5f0e6', card: '#fffcf6', foreground: '#29231c', accent: '#b45309' },
+    matcha: { mode: 'light', background: '#edf4ee', card: '#f9fcf9', foreground: '#1c2d23', accent: '#2b7a4b' },
+  };
   const BAR_COLOR_KEYS = ['speed', 'token', 'quota', 'context', 'cacheHit', 'cacheHitHigh', 'cacheHitMid', 'cacheHitLow', 'cacheHitCold'];
+  // Categorical context-composition colors. They never follow the host accent:
+  // accent, ring and emphasis share one hue, which made six of the eight host
+  // token groups render as the same blue.
+  const SEG_COLOR_KEYS = ['seg-chat', 'seg-tool', 'seg-system', 'seg-rules', 'seg-skills', 'seg-subagents', 'seg-plugins', 'seg-mcp', 'seg-thinking', 'seg-reply', 'seg-assistant', 'seg-other'];
   function normalizeHexColor(value) {
     if (typeof value !== 'string') return null;
     const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value.trim());
@@ -21,9 +33,16 @@ module.exports = function createAgPulseTheme() {
   function normalizeThemeMode(value) {
     return typeof value === 'string' && THEME_MODES.includes(value) ? value : 'auto';
   }
+  function normalizePanelTheme(value) {
+    return typeof value === 'string' && PANEL_THEME_IDS.includes(value) ? value : 'host';
+  }
   const palettes = {
-    dark: { scheme:'dark', page:'#121315', background:'#1c1d1f', card:'#2a2c2f', 'card-end':'#303235', foreground:'#e1e3e7', chip:'#aaaeb6', muted:'#adb2ba', subtle:'#a3aab5', label:'#b8bdc5', hover:'#292b2e', 'hover-text':'#d9dce2', accent:'#85a8ff', 'context-accent':'#7688b2', 'quota-accent':'#7ea5ff', emphasis:'#dbe5ff', border:'#41454d', separator:'#ffffff15', track:'#ffffff15', control:'#383b3f', 'control-text':'#c2c7d1', menu:'#303338', selected:'#444950', ring:'#9fadc7', 'ring-track':'#565c67', dot:'#777c84', success:'#8bb19b', warning:'#d7b079', danger:'#e99b9b', shadow:'#0005' },
-    light: { scheme:'light', page:'#f5f6f8', background:'#ffffff', card:'#ffffff', 'card-end':'#f5f7fa', foreground:'#202631', chip:'#485261', muted:'#596575', subtle:'#626d7c', label:'#515c6b', hover:'#e9edf3', 'hover-text':'#172333', accent:'#315fc4', 'context-accent':'#4e6799', 'quota-accent':'#4678e6', emphasis:'#284e9b', border:'#ccd3df', separator:'#18253b20', track:'#dce2ec', control:'#e8edf4', 'control-text':'#354255', menu:'#ffffff', selected:'#e4ebf6', ring:'#4667a0', 'ring-track':'#c5cedd', dot:'#707b8a', success:'#347451', warning:'#8b601b', danger:'#b13c3c', shadow:'#14234026' },
+    dark: { scheme:'dark', page:'#121315', background:'#1c1d1f', card:'#2a2c2f', 'card-end':'#303235', foreground:'#e1e3e7', chip:'#aaaeb6', muted:'#adb2ba', subtle:'#a3aab5', label:'#b8bdc5', hover:'#292b2e', 'hover-text':'#d9dce2', accent:'#85a8ff', 'context-accent':'#7688b2', 'quota-accent':'#7ea5ff', emphasis:'#dbe5ff', border:'#41454d', separator:'#ffffff15', track:'#ffffff15', control:'#383b3f', 'control-text':'#c2c7d1', menu:'#303338', selected:'#444950', ring:'#9fadc7', 'ring-track':'#565c67', dot:'#777c84', success:'#8bb19b', warning:'#f59e0b', danger:'#e99b9b', shadow:'#0005',
+      'seg-chat':'#2ee6a6','seg-tool':'#f28c38','seg-system':'#94a3b8','seg-rules':'#f05a67','seg-skills':'#38d97c','seg-subagents':'#cf79f2',
+      'seg-plugins':'#f5b82e','seg-mcp':'#ec5a96','seg-thinking':'#a78bfa','seg-reply':'#60a5fa','seg-assistant':'#7494b8','seg-other':'#64748b' },
+    light: { scheme:'light', page:'#f5f6f8', background:'#ffffff', card:'#ffffff', 'card-end':'#f5f7fa', foreground:'#202631', chip:'#485261', muted:'#596575', subtle:'#626d7c', label:'#515c6b', hover:'#e9edf3', 'hover-text':'#172333', accent:'#315fc4', 'context-accent':'#4e6799', 'quota-accent':'#4678e6', emphasis:'#284e9b', border:'#ccd3df', separator:'#18253b20', track:'#dce2ec', control:'#e8edf4', 'control-text':'#354255', menu:'#ffffff', selected:'#e4ebf6', ring:'#4667a0', 'ring-track':'#c5cedd', dot:'#707b8a', success:'#347451', warning:'#d97706', danger:'#b13c3c', shadow:'#14234026',
+      'seg-chat':'#0f9f74','seg-tool':'#d97706','seg-system':'#64748b','seg-rules':'#dc3545','seg-skills':'#16a34a','seg-subagents':'#a855f7',
+      'seg-plugins':'#ca8a04','seg-mcp':'#db2777','seg-thinking':'#7c3aed','seg-reply':'#2563eb','seg-assistant':'#476f95','seg-other':'#475569' },
   };
   const declarations = theme => Object.entries(palettes[theme]).map(([key,value])=>`--pulse-${key}:${value}`).join(';');
   function css(selector) {
@@ -92,7 +111,7 @@ module.exports = function createAgPulseTheme() {
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const canvas = document.createElement('canvas'); canvas.width=canvas.height=1;
     const context = canvas.getContext('2d', { willReadFrequently:true });
-    let stopped=false,hostTheme={},themeMode='auto',barColors={},lastSig=null;
+    let stopped=false,hostTheme={},themeMode='auto',panelTheme='host',barColors={},lastSig=null;
     function rgb(color) {
       if (!color || !context || !CSS.supports('color',color)) return null;
       context.clearRect(0,0,1,1); context.fillStyle='transparent';context.fillStyle=color; context.fillRect(0,0,1,1);
@@ -135,6 +154,8 @@ module.exports = function createAgPulseTheme() {
       return media.matches ? 'dark' : 'light';
     }
     function resolve() {
+      const preset = !embedded && panelTheme !== 'host' ? PANEL_THEMES[panelTheme] : null;
+      if (preset) return preset.mode;
       if (themeMode==='light'||themeMode==='dark') return themeMode;
       return resolveHostScheme();
     }
@@ -230,19 +251,28 @@ module.exports = function createAgPulseTheme() {
     }
     function update() {
       if (stopped) return;
+      const preset = !embedded && panelTheme !== 'host' ? PANEL_THEMES[panelTheme] : null;
       const theme=resolve();
-      const hostMatchesTheme=themeMode==='auto'||resolveHostScheme()===theme;
+      const hostMatchesTheme=!preset&&(themeMode==='auto'||resolveHostScheme()===theme);
       if (target.dataset.pulseTheme!==theme) target.dataset.pulseTheme=theme;
+      if (preset) {
+        if (target.dataset.pulsePanelTheme !== panelTheme) target.dataset.pulsePanelTheme = panelTheme;
+      } else if (target.dataset.pulsePanelTheme) {
+        delete target.dataset.pulsePanelTheme;
+      }
       if (target.dataset.pulseSkin) delete target.dataset.pulseSkin;
       if (target.dataset.pulseBarSkinned) delete target.dataset.pulseBarSkinned;
-      const values=surfaceColors(theme);
+      const values = preset
+        ? deriveSurfaceValues(rgb(preset.background), rgb(preset.card), rgb(preset.foreground), preset.mode === 'dark').values
+        : surfaceColors(theme);
+      for(const key of SEG_COLOR_KEYS)values[key]=palettes[theme][key];
       const surfaces=[values.card||palettes[theme].card,values.background||palettes[theme].background,values.control||palettes[theme].control].map(rgb);
       const primarySurfaces=[values.background||palettes[theme].background,values.card||palettes[theme].card].map(rgb);
       const domPrimary=hostMatchesTheme?hostColor(['--primary','--color-primary']):null;
       // Ignore host --primary tokens that are dark/low-contrast button surfaces
       // (e.g. Antigravity IDE dark #404754 on #1a1c22) instead of foreground accents.
       const usableDomPrimary=domPrimary&&primarySurfaces.every(surface=>contrast(domPrimary,surface)>=2.2)?domPrimary:null;
-      const primary=usableDomPrimary||rgb(hostTheme[theme]?.primary);
+      const primary=preset?rgb(preset.accent):(usableDomPrimary||rgb(hostTheme[theme]?.primary));
       if(primary){
         values.accent=colorCss(primary);
         values.ring=colorCss(primary);
@@ -265,7 +295,7 @@ module.exports = function createAgPulseTheme() {
         if(value){if(target.style.getPropertyValue(property)!==value)target.style.setProperty(property,value);}
         else if(target.style.getPropertyValue(property))target.style.removeProperty(property);
       }
-      const nextSig=JSON.stringify([theme,themeMode,barColors,values.background,values.card,values.accent,fonts.font,fonts.fontMono]);
+      const nextSig=JSON.stringify([theme,themeMode,panelTheme,barColors,values.background,values.card,values.accent,fonts.font,fonts.fontMono]);
       if(lastSig!==null&&lastSig!==nextSig){lastSig=nextSig;onChange?.(theme);}else lastSig=nextSig;
       return theme;
     }
@@ -279,7 +309,7 @@ module.exports = function createAgPulseTheme() {
     // Catch stylesheet replacement and reparented composers without observing chat text.
     const timer=setInterval(update,1500);
     update();
-    return { update, setHostTheme(value) { hostTheme=normalizeHostTheme(value);return update(); }, setThemeMode(value) { const next=normalizeThemeMode(value);if(next===themeMode)return resolve();themeMode=next;return update(); }, setBarColors(value) { const next=normalizeBarColors(value);if(JSON.stringify(next)===JSON.stringify(barColors))return resolve();barColors=next;return update(); }, dispose() { stopped=true;observer.disconnect();media.removeEventListener('change',update);clearInterval(timer); } };
+    return { update, setHostTheme(value) { hostTheme=normalizeHostTheme(value);return update(); }, setThemeMode(value) { const next=normalizeThemeMode(value);if(next===themeMode)return resolve();themeMode=next;return update(); }, setPanelTheme(value) { const next=normalizePanelTheme(value);if(next===panelTheme)return resolve();panelTheme=next;return update(); }, setBarColors(value) { const next=normalizeBarColors(value);if(JSON.stringify(next)===JSON.stringify(barColors))return resolve();barColors=next;return update(); }, dispose() { stopped=true;observer.disconnect();media.removeEventListener('change',update);clearInterval(timer); } };
   }
-  return { css, shadowCss, attach, normalizeHostTheme, normalizeThemeMode, normalizeBarColors, THEME_MODES, BAR_COLOR_KEYS };
+  return { css, shadowCss, attach, normalizeHostTheme, normalizeThemeMode, normalizePanelTheme, normalizeBarColors, THEME_MODES, PANEL_THEME_IDS, PANEL_THEMES, BAR_COLOR_KEYS };
 };

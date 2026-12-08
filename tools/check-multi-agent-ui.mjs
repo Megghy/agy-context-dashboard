@@ -178,7 +178,7 @@ try {
   assert.ok(poolText.includes('Gemini') && poolText.includes('Claude / 3p') && poolText.includes('Local / BYOM'), poolText);
 
   // 3. Narrow ~270px card non-clipping assertions (#34 defect 3) in both inline and panel
-  const assertNoClipping = async (container, bodyLocator) => {
+  const assertNoClipping = async (container, bodyLocator, expectEllipsis = true) => {
     const metrics = await bodyLocator.evaluate((body, boxEl) => {
       const boxRect = boxEl.getBoundingClientRect();
       const breakdownRows = [...body.querySelectorAll('.breakdown-row')].map(r => {
@@ -188,7 +188,7 @@ try {
         return {
           nameText: name?.textContent || '',
           valText: val?.textContent || '',
-          ellipsized: Boolean(name && name.scrollWidth > name.clientWidth),
+          ellipsized: Boolean(name && name.scrollWidth > name.clientWidth && getComputedStyle(name).textOverflow === 'ellipsis'),
           valRight: valRect ? valRect.right : 0,
         };
       });
@@ -201,7 +201,7 @@ try {
         return {
           nameText: name?.textContent || '',
           valText: tok?.textContent || '',
-          ellipsized: Boolean(name && name.scrollWidth > name.clientWidth),
+          ellipsized: Boolean(name && name.scrollWidth > name.clientWidth && getComputedStyle(name).textOverflow === 'ellipsis'),
           valRight: Math.max(tokRect ? tokRect.right : 0, reqRect ? reqRect.right : 0),
         };
       });
@@ -216,7 +216,7 @@ try {
     }, await container.elementHandle());
     assert.ok(metrics.rows.length > 0, 'Expected visible breakdown rows');
     assert.ok(metrics.scrollWidth <= metrics.clientWidth + 1, `Horizontal overflow in breakdown body: ${JSON.stringify(metrics)}`);
-    assert.ok(metrics.rows.some(r => r.ellipsized), `Expected long row name to ellipsize cleanly: ${JSON.stringify(metrics.rows)}`);
+    if (expectEllipsis) assert.ok(metrics.rows.some(r => r.ellipsized), `Expected long row name to ellipsize cleanly: ${JSON.stringify(metrics.rows)}`);
     for (const r of metrics.rows) {
       assert.ok(r.valRight <= metrics.boxRight + 1, `Value clipped past right edge (${r.valRight} > ${metrics.boxRight}): ${JSON.stringify(r)}`);
     }
@@ -245,11 +245,14 @@ try {
   await narrowPanel.locator('#cache-tab').click();
   await narrowPanel.locator('#orchestration-breakdown').waitFor({ state: 'visible' });
   await narrowPanel.locator('#orchestration-breakdown summary').click();
+  await assertNoClipping(narrowPanel.locator('#cache-card'), narrowPanel.locator('#orch-body'), false);
+  await narrowPanel.setViewportSize({ width: 230, height: 640 });
   await assertNoClipping(narrowPanel.locator('#cache-card'), narrowPanel.locator('#orch-body'));
   await narrowPanel.locator('#context-tab').click();
   await narrowPanel.locator('#context-breakdown').waitFor({ state: 'visible' });
   await narrowPanel.locator('#context-breakdown summary').click();
   await assertNoClipping(narrowPanel.locator('#context-card'), narrowPanel.locator('#ctx-breakdown-body'));
+  await narrowPanel.close();
 
   // 4. Worker/subagent fallback renders distinct role label (#34 defect 1) in en & zh-CN
   workerMode = true;
@@ -501,6 +504,34 @@ try {
   const narrowSwarmMetrics = await assertNoClipping(narrowSwarmStrip.locator('#cache-card'), narrowSwarmStrip.locator('#orch-body'));
   assert.equal(narrowSwarmMetrics.boxWidth, 270);
   await narrowSwarm.close();
+
+  prefs = { language: 'en', languageGuideDismissed: true, revision: 1 };
+  const rosterPanel = await browser.newPage({ viewport: { width: 294, height: 340 } });
+  rosterPanel.on('pageerror', e => errors.push(e.message));
+  await rosterPanel.goto(base + '/');
+  await rosterPanel.locator('#cache-tab').click();
+  await rosterPanel.locator('#orchestration-breakdown summary').click();
+  await rosterPanel.locator('#orch-roster-filter [data-roster-filter="all"]').click();
+  const roster = rosterPanel.locator('#orch-body .roster-list');
+  assert.equal(await roster.locator('.roster-item').count(), swarmAgents.length);
+  const before = await roster.evaluate(e => ({
+    overflowY: getComputedStyle(e).overflowY,
+    excess: e.scrollHeight - e.clientHeight,
+    documentTop: document.scrollingElement.scrollTop,
+    lastBottom: e.lastElementChild.getBoundingClientRect().bottom,
+    viewportBottom: document.documentElement.clientHeight,
+  }));
+  assert.equal(before.overflowY, 'visible');
+  assert.ok(before.excess <= 1 && before.lastBottom > before.viewportBottom, JSON.stringify(before));
+  await rosterPanel.mouse.move(140, 300);
+  const wheelDelta = Math.max(120, Math.ceil(before.lastBottom - before.viewportBottom + 16));
+  await rosterPanel.mouse.wheel(0, wheelDelta);
+  await rosterPanel.waitForFunction(initialTop => {
+    const row = document.querySelector('#orch-body .roster-list').lastElementChild.getBoundingClientRect();
+    const header = document.getElementById('panel-sticky-head').getBoundingClientRect();
+    return document.scrollingElement.scrollTop > initialTop && row.top >= header.bottom && row.bottom <= document.documentElement.clientHeight;
+  }, before.documentTop, { timeout: 2000 });
+  await rosterPanel.close();
 
   // 7. Issue #57 separated Orchestrator card (#orchestrator-breakdown) vs Swarm card (#orchestration-breakdown)
   const switchedOrch = {

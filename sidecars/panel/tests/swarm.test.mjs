@@ -28,8 +28,9 @@ test('readSwarmMembers loads members securely, strips private workspaces/titles,
   assert.equal(swarm.byId.get(coord).role,'coordinator');
   assert.equal(swarm.byId.get(coord).model,'Orchestrator (Neon)');
   assert.equal(swarm.byId.get(w1).role,'worker');
-  assert.equal(swarm.byId.get(w1).model,'Gemini 4 Hydrogen (Orchestrator)');
+  assert.equal(swarm.byId.get(w1).model,'Gemini 4 Hydrogen');
   assert.equal(swarm.byId.get(w2).model,'Claude Sonnet 5.5 (High)');
+  assert.equal(swarm.byId.get(w2).desiredModel,'Claude Sonnet 5.5 (High)');
   assert.equal(swarm.byId.get(w2).killed,true);
   assert.equal(swarm.byId.get(mon).role,'monitor');
   const serialized=JSON.stringify([...swarm.byId.values()]);
@@ -64,7 +65,7 @@ test('classifyAgentRole and agentDescriptor separate coordinator, worker, monito
   assert.deepEqual(delegatedIds(coord,{trajectory:{steps:[]}},summaries),[w1]);
   const desc=agentDescriptor(w1,{summaries});
   assert.equal(desc.role,'worker');
-  assert.equal(desc.modelHint,'Gemini 4 Hydrogen (Orchestrator)');
+  assert.equal(desc.modelHint,'Gemini 4 Hydrogen');
 });
 
 test('subagent/worker never owns swarm or overwrites role to coordinator (#34 defects 1 & 2)',async t=>{

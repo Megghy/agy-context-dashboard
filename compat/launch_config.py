@@ -455,7 +455,7 @@ def configure_desktop_launch(platform=None, home=None, local=None, env=None, man
 
 def remove_desktop_launch(platform=None, home=None, local=None, env=None, managed=None,
                           shortcut_writer=write_windows_shortcut_args, system_desktop_dirs=None):
-    """Revert only launch entry point changes recorded by Antigrative Dashboard."""
+    """Revert only launch entry point changes recorded by Antigravity Dashboard."""
     platform = platform or sys.platform
     home = Path(home) if home is not None else Path.home()
     env = os.environ if env is None else env

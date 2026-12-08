@@ -195,36 +195,41 @@ try {
       assert.equal(await scope.locator('#cache-write-row').isVisible(),true);
       assert.deepEqual(await scope.locator('#cache-card dl>div').evaluateAll(rows=>rows.slice(-2).map(row=>row.id)),['task-own-row','task-subagents-row']);
       assert.equal((await scope.locator('#cache-card').textContent()).includes('≥'),false);
-      assert.equal(await scope.locator('#cache-card .hero-label').textContent(),'Token · 缓存');
+      assert.equal(await scope.locator('#cache-card .hero-label').textContent(),'本会话 Token · 缓存');
       await page.screenshot({path:join(output,mode+'-ready-zh-CN.png')});
 
       await chooseLanguage('zh-TW');assert.equal(await scope.locator('#task-own-row dt').textContent(),'目前代理');
-      assert.equal(await scope.locator('#cache-card .hero-label').textContent(),'Token · 快取');
+      assert.equal(await scope.locator('#cache-card .hero-label').textContent(),'本對話 Token · 快取');
       snapshots[ids.root]=task(own,[child],{state:'partial',subagents:2,loadedSubagents:1});
       await expectText('cache-note','部分子代理暫時無法讀取');await expectText('task-subagents','5,900 toks');
       await expectMarker(false,'僅目前代理；子代理統計暫時無法取得');
       await expectText('cache-coverage','11,400');
       assert.equal(await scope.locator('#cache-write-row').isVisible(),false);
       await chooseLanguage('en');await expectText('cache-note','Some subagents unavailable');
-      assert.equal(await scope.locator('#cache-card .hero-label').textContent(),'Token · Cache');
+      assert.equal(await scope.locator('#cache-card .hero-label').textContent(),'Session Token · Cache');
       assert.equal(await scope.locator('#task-own-row dt').textContent(),'Current agent');
       await expectOwn(own);
       snapshots[ids.root]=task(own,[child,leaf]);await expectText('cache-coverage','12,600');
       await expectText('cache-note','');
+      const documentScroll=!inline&&mode==='panel';
+      if(documentScroll)await page.setViewportSize({width:360,height:300});
       const callsBefore=metricCalls;
-      const stable=await page.evaluate(async inline=>{
+      const stable=await page.evaluate(async ({inline,documentScroll})=>{
         const root=inline?document.getElementById('ag-pulse-status-bar').shadowRoot:document;
         const card=root.getElementById('cache-card'),chip=root.querySelector('[data-card=cache]');
-        card.scrollTop=20;const scroll=card.scrollTop,changes=[];
+        const scroller=documentScroll?document.scrollingElement:card;
+        scroller.scrollTop=20;const scroll=scroller.scrollTop,changes=[];
         const observer=new MutationObserver(records=>changes.push(...records.map(record=>({id:record.target.id,type:record.type,attribute:record.attributeName}))));
         observer.observe(card,{subtree:true,childList:true,characterData:true,attributes:true});
         observer.observe(chip,{subtree:true,childList:true,characterData:true,attributes:true});
         await new Promise(resolve=>setTimeout(resolve,6500));observer.disconnect();
-        return {changes,scrollBefore:scroll,scrollAfter:card.scrollTop};
-      },inline);
+        return {changes,scrollBefore:scroll,scrollAfter:scroller.scrollTop};
+      },{inline,documentScroll});
       assert.ok(metricCalls-callsBefore>=2,'Observe at least two real polling refreshes');
       assert.deepEqual(stable.changes,[],`${mode}: unchanged task/cache data must not mutate the card or pill on polling`);
+      if(documentScroll)assert.ok(stable.scrollBefore>0,'Polling check must start at a nonzero panel document offset');
       assert.equal(stable.scrollAfter,stable.scrollBefore);
+      if(documentScroll)await page.setViewportSize({width:1180,height:900});
 
       // Open a child which owns a grandchild: its own values, not the root's,
       // must remain the first breakdown row and the rate/context source.

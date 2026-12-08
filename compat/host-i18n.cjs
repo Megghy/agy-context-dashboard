@@ -9,6 +9,7 @@ module.exports = function createHostI18n(options = {}) {
   const MAX_OVERRIDE_ENTRIES = 2000;
   const MAX_KEY_LENGTH = 200;
   const MAX_VALUE_LENGTH = 400;
+  const MAX_TRANSLATE_CACHE = 1024;
   const PRUNE_MIN_REFS = 2048;
   const UNSAFE_TEXT_RE = /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/;
   const METADATA_KEYS = new Set(['$schema', 'schema', 'license', 'locale', 'version', '_comment', 'sources', 'patterns', 'exact', 'scoped']);
@@ -78,6 +79,11 @@ module.exports = function createHostI18n(options = {}) {
     'embed',
     '[data-testid*="teamwork-frame"]',
     '[data-teamwork-frame]',
+    '[data-agy-powertools-root]',
+    '[data-agy-ext-root]',
+    '[data-agy-management-page]',
+    '[data-testid="agy-powertools-page"]',
+    '[translate="no"]',
     '[data-ag-i18n-ignore]',
     '[data-ag-localization-skip]',
   ].join(',');
@@ -112,6 +118,12 @@ module.exports = function createHostI18n(options = {}) {
     '[data-radix-popper-content-wrapper]',
     '[data-floating-ui-portal]',
     '[data-base-ui-portal]',
+  ].join(',');
+
+  // Antigravity 2.38.0 native Context Window popover and its status-bar ring button.
+  const CONTEXT_USAGE_SELECTOR = [
+    '[data-testid="context-usage-panel"]',
+    '[data-testid="context-usage-indicator"]',
   ].join(',');
 
   const IMMUTABLE_TAGS = new Set([
@@ -186,6 +198,133 @@ module.exports = function createHostI18n(options = {}) {
     return map;
   }
 
+  const END_BOUNDARY = String.raw`(?=$|\$|[\s:,!\/\-]|\\\.|\\s|\\b|\\\()`;
+  const WORD_PREFIX_RE = new RegExp(`^\\^([A-Za-z][A-Za-z0-9_]*)${END_BOUNDARY}`);
+  const CHAR_CLASS_WORD_RE = new RegExp(`^\\^\\[([A-Za-z]{2,4})\\]([A-Za-z0-9_]+)(\\??)${END_BOUNDARY}`);
+  const ALT_WORD_RE = new RegExp(`^\\^\\((?:\\?:)?([A-Za-z0-9_|]+)\\)${END_BOUNDARY}`);
+  const DIGIT_PREFIX_RE = /^\^(?:\\d|\(\?:\\d|\(\[\\d|\[0-9\]|\(\\d|\\\(\(\\d|\\\(\[\\d)/;
+  const LEAD_WORD_RE = /^[A-Za-z][A-Za-z0-9_]*/;
+  const LEAD_DIGIT_RE = /^[0-9(]/;
+
+  function hasTopLevelAlternation(src) {
+    let depth = 0;
+    let inClass = false;
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '\\') { i++; continue; }
+      if (inClass) {
+        if (ch === ']') inClass = false;
+        continue;
+      }
+      if (ch === '[') { inClass = true; continue; }
+      if (ch === '(') { depth++; continue; }
+      if (ch === ')') { if (depth > 0) depth--; continue; }
+      if (ch === '|' && depth === 0) return true;
+    }
+    return false;
+  }
+
+  function classifyPattern(regex) {
+    const src = regex.source;
+    if (regex.ignoreCase || regex.multiline || regex.dotAll || hasTopLevelAlternation(src)) {
+      return { type: 'fallback' };
+    }
+    const wordMatch = src.match(WORD_PREFIX_RE);
+    if (wordMatch) return { type: 'word', words: [wordMatch[1]] };
+    if (DIGIT_PREFIX_RE.test(src)) return { type: 'digits' };
+    const ccMatch = src.match(CHAR_CLASS_WORD_RE);
+    if (ccMatch) {
+      const chars = ccMatch[1].split('');
+      const stem = ccMatch[2];
+      if (ccMatch[3] !== '?') return { type: 'word', words: chars.map(c => c + stem) };
+      if (stem.length >= 2) {
+        const base = stem.slice(0, -1);
+        const words = [];
+        for (const c of chars) words.push(c + base, c + stem);
+        return { type: 'word', words };
+      }
+    }
+    const altMatch = src.match(ALT_WORD_RE);
+    if (altMatch) {
+      const alts = altMatch[1].split('|').filter(Boolean);
+      if (alts.length > 0 && alts.every(w => /^[A-Za-z][A-Za-z0-9_]*$/.test(w))) {
+        return { type: 'word', words: alts };
+      }
+    }
+    return { type: 'fallback' };
+  }
+
+  function buildPatternIndex(compiledPatterns) {
+    const wordBuckets = new Map();
+    const digitPatterns = [];
+    const fallbackPatterns = [];
+    for (let i = 0; i < compiledPatterns.length; i++) {
+      const raw = compiledPatterns[i];
+      const entry = { regex: raw.regex, replacement: raw.replacement, order: i };
+      const cls = classifyPattern(raw.regex);
+      if (cls.type === 'word') {
+        for (const w of cls.words) {
+          let arr = wordBuckets.get(w);
+          if (!arr) { arr = []; wordBuckets.set(w, arr); }
+          arr.push(entry);
+        }
+      } else if (cls.type === 'digits') {
+        digitPatterns.push(entry);
+      } else {
+        fallbackPatterns.push(entry);
+      }
+    }
+    return { wordBuckets, digitPatterns, fallbackPatterns };
+  }
+
+  function matchEntryList(list, trimmed, norm, hasNorm, bestOrder) {
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      if (entry.order >= bestOrder) break;
+      if (entry.regex.test(trimmed)) return { entry, text: trimmed };
+      if (hasNorm && entry.regex.test(norm)) return { entry, text: norm };
+    }
+    return null;
+  }
+
+  function matchIndexedPatterns(index, trimmed, norm) {
+    const hasNorm = norm !== trimmed;
+    let best = null;
+    let bestOrder = Infinity;
+
+    const m1 = trimmed.match(LEAD_WORD_RE);
+    const w1 = m1 ? m1[0] : '';
+    const b1 = w1 ? index.wordBuckets.get(w1) : null;
+    if (b1) {
+      const hit = matchEntryList(b1, trimmed, norm, hasNorm, bestOrder);
+      if (hit) { best = hit; bestOrder = hit.entry.order; }
+    }
+    if (hasNorm) {
+      const m2 = norm.match(LEAD_WORD_RE);
+      const w2 = m2 ? m2[0] : '';
+      if (w2 && w2 !== w1) {
+        const b2 = index.wordBuckets.get(w2);
+        if (b2) {
+          const hit = matchEntryList(b2, trimmed, norm, hasNorm, bestOrder);
+          if (hit) { best = hit; bestOrder = hit.entry.order; }
+        }
+      }
+    }
+
+    if ((LEAD_DIGIT_RE.test(trimmed) || (hasNorm && LEAD_DIGIT_RE.test(norm)))
+      && index.digitPatterns.length && index.digitPatterns[0].order < bestOrder) {
+      const hit = matchEntryList(index.digitPatterns, trimmed, norm, hasNorm, bestOrder);
+      if (hit) { best = hit; bestOrder = hit.entry.order; }
+    }
+
+    if (index.fallbackPatterns.length && index.fallbackPatterns[0].order < bestOrder) {
+      const hit = matchEntryList(index.fallbackPatterns, trimmed, norm, hasNorm, bestOrder);
+      if (hit) { best = hit; bestOrder = hit.entry.order; }
+    }
+
+    return best ? best.text.replace(best.entry.regex, best.entry.replacement) : undefined;
+  }
+
   function compileDictionary(baseDict, overrideInput) {
     const exactMap = new Map();
     const lowerMap = new Map();
@@ -217,6 +356,7 @@ module.exports = function createHostI18n(options = {}) {
     }
     const modelMenuMap = loadScopedMap(baseDict?.scoped?.modelMenu);
     const badgeMap = loadScopedMap(baseDict?.scoped?.badge);
+    const contextUsagePanelMap = loadScopedMap(baseDict?.scoped?.contextUsagePanel);
     const overrideMap = normalizeOverrides(overrideInput);
     for (const [key, value] of overrideMap) {
       exactMap.set(key, value);
@@ -224,23 +364,41 @@ module.exports = function createHostI18n(options = {}) {
         lowerMap.set(normalizeKey(key).toLowerCase(), value);
       }
     }
-    return { exactMap, lowerMap, modelMenuMap, badgeMap, overrideMap, compiledPatterns };
+    return { exactMap, lowerMap, modelMenuMap, badgeMap, contextUsagePanelMap, overrideMap, patternIndex: buildPatternIndex(compiledPatterns) };
   }
 
   const baseDictionary = options.dictionary ?? win?.__agPulseHostI18nDict ?? {};
   let overrideData = options.overrides || null;
-  let { exactMap, lowerMap, modelMenuMap, badgeMap, overrideMap, compiledPatterns } = compileDictionary(baseDictionary, overrideData);
+  let compiled = null;
+  const translateCache = new Map();
+
+  function ensureCompiled() {
+    if (!compiled) compiled = compileDictionary(baseDictionary, overrideData);
+    return compiled;
+  }
+
+  function cacheSet(key, value) {
+    if (translateCache.has(key)) translateCache.delete(key);
+    else if (translateCache.size >= MAX_TRANSLATE_CACHE) {
+      translateCache.delete(translateCache.keys().next().value);
+    }
+    translateCache.set(key, value);
+  }
 
   const origText = new WeakMap();
   const origAttrs = new WeakMap();
   const trackedTextRefs = new Set();
   const trackedElementRefs = new Set();
+  let trackedTextSet = new WeakSet();
+  let trackedElementSet = new WeakSet();
   let nextTextPrune = PRUNE_MIN_REFS;
   let nextElementPrune = PRUNE_MIN_REFS;
   let observer = null;
   let enabled = false;
 
   const trackText = node => {
+    if (trackedTextSet.has(node)) return;
+    trackedTextSet.add(node);
     if (trackedTextRefs.size >= nextTextPrune) {
       for (const ref of trackedTextRefs) {
         if (ref.deref() === undefined) trackedTextRefs.delete(ref);
@@ -250,6 +408,8 @@ module.exports = function createHostI18n(options = {}) {
     trackedTextRefs.add(makeRef(node));
   };
   const trackElement = el => {
+    if (trackedElementSet.has(el)) return;
+    trackedElementSet.add(el);
     if (trackedElementRefs.size >= nextElementPrune) {
       for (const ref of trackedElementRefs) {
         if (ref.deref() === undefined) trackedElementRefs.delete(ref);
@@ -272,6 +432,48 @@ module.exports = function createHostI18n(options = {}) {
     return idx > 0 ? kids[idx - 1] : null;
   };
 
+  function checkSelfImmutableAttrs(cur) {
+    const tag = cur.tagName ? cur.tagName.toUpperCase() : '';
+    if (IMMUTABLE_TAGS.has(tag)) return true;
+    if (typeof cur.hasAttribute === 'function') {
+      const testId = cur.getAttribute('data-testid') || '';
+      if (cur.hasAttribute('data-markdown-root') || cur.hasAttribute('data-pulse-widget')
+        || cur.hasAttribute('data-ag-pulse-bar') || cur.hasAttribute('data-ag-i18n-ignore')
+        || cur.hasAttribute('data-ag-localization-skip') || cur.hasAttribute('data-model-base')
+        || cur.hasAttribute('data-agy-powertools-root') || cur.hasAttribute('data-agy-ext-root')
+        || cur.hasAttribute('data-agy-management-page') || cur.getAttribute('translate') === 'no'
+        || testId === 'agy-powertools-page'
+        || (cur.hasAttribute('data-effort') && testId !== 'model-selector-effort-option')
+        || cur.hasAttribute('data-teamwork-frame')) return true;
+      if (testId === 'model-selector-trigger' || testId === 'model-selector-orchestrator-model') return true;
+      if (testId.startsWith('settings-nav-item-') && !KNOWN_SETTINGS_NAV_IDS.has(testId)) return true;
+      if (tag === 'NAV' && cur.getAttribute('aria-label') === 'File path breadcrumbs') return true;
+      if (hasClass(cur, 'text-muted-foreground')
+        && (hasClass(cur, 'line-clamp-2') || hasClass(cur, 'leading-relaxed'))
+        && typeof cur.closest === 'function'
+        && cur.closest('[data-testid="workspace-customizations-view"], [data-testid="customization-card"]')) return true;
+      const id = cur.getAttribute('id') || '';
+      if (id.startsWith('ag-pulse-status-bar') || id === 'usage-dashboard' || id === 'plugin-update-dialog') return true;
+      const uri = cur.getAttribute('data-uri') || '';
+      if (uri.startsWith('file:') || uri.startsWith('vscode-')) return true;
+    }
+    return false;
+  }
+
+  function isSelfImmutableElement(el) {
+    if (!el || el.nodeType !== 1) return true;
+    if (typeof el.matches === 'function') {
+      try {
+        if (el.matches(IMMUTABLE_SELECTOR)) return true;
+      } catch { /* Fall back to ancestor check below if selector engine differs. */ }
+    } else if (typeof el.closest === 'function') {
+      try {
+        if (el.closest(IMMUTABLE_SELECTOR)) return true;
+      } catch { /* Fall back to attribute check below if selector engine differs. */ }
+    }
+    return checkSelfImmutableAttrs(el);
+  }
+
   function isImmutableElement(el) {
     if (!el || el.nodeType !== 1) return true;
     if (typeof el.closest === 'function') {
@@ -280,27 +482,7 @@ module.exports = function createHostI18n(options = {}) {
       } catch { /* Fall back to ancestor check below if selector engine differs. */ }
     }
     for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-      const tag = cur.tagName ? cur.tagName.toUpperCase() : '';
-      if (IMMUTABLE_TAGS.has(tag)) return true;
-      if (typeof cur.hasAttribute === 'function') {
-        const testId = cur.getAttribute('data-testid') || '';
-        if (cur.hasAttribute('data-markdown-root') || cur.hasAttribute('data-pulse-widget')
-          || cur.hasAttribute('data-ag-pulse-bar') || cur.hasAttribute('data-ag-i18n-ignore')
-          || cur.hasAttribute('data-ag-localization-skip') || cur.hasAttribute('data-model-base')
-          || (cur.hasAttribute('data-effort') && testId !== 'model-selector-effort-option')
-          || cur.hasAttribute('data-teamwork-frame')) return true;
-        if (testId === 'model-selector-trigger' || testId === 'model-selector-orchestrator-model') return true;
-        if (testId.startsWith('settings-nav-item-') && !KNOWN_SETTINGS_NAV_IDS.has(testId)) return true;
-        if (tag === 'NAV' && cur.getAttribute('aria-label') === 'File path breadcrumbs') return true;
-        if (hasClass(cur, 'text-muted-foreground')
-          && (hasClass(cur, 'line-clamp-2') || hasClass(cur, 'leading-relaxed'))
-          && typeof cur.closest === 'function'
-          && cur.closest('[data-testid="workspace-customizations-view"], [data-testid="customization-card"]')) return true;
-        const id = cur.getAttribute('id') || '';
-        if (id.startsWith('ag-pulse-status-bar') || id === 'usage-dashboard' || id === 'plugin-update-dialog') return true;
-        const uri = cur.getAttribute('data-uri') || '';
-        if (uri.startsWith('file:') || uri.startsWith('vscode-')) return true;
-      }
+      if (checkSelfImmutableAttrs(cur)) return true;
     }
     return false;
   }
@@ -349,37 +531,54 @@ module.exports = function createHostI18n(options = {}) {
     }
   }
 
-  function lookupExact(candidate, element) {
-    if (overrideMap.has(candidate)) return overrideMap.get(candidate);
-    if (element) {
-      if (modelMenuMap.has(candidate) && inModelMenuContext(element)) return modelMenuMap.get(candidate);
-      if (badgeMap.has(candidate) && isBadgeContext(element)) return badgeMap.get(candidate);
+  function inContextUsagePanel(el) {
+    if (!el || typeof el.closest !== 'function') return false;
+    try {
+      return Boolean(el.closest(CONTEXT_USAGE_SELECTOR));
+    } catch {
+      return false;
     }
-    if (exactMap.has(candidate)) return exactMap.get(candidate);
+  }
+
+  function lookupExact(candidate, element, dict, scopedRef) {
+    if (dict.overrideMap.has(candidate)) return dict.overrideMap.get(candidate);
+    if (dict.contextUsagePanelMap.has(candidate)) {
+      if (scopedRef) scopedRef.value = true;
+      if (element && inContextUsagePanel(element)) return dict.contextUsagePanelMap.get(candidate);
+    }
+    if (dict.modelMenuMap.has(candidate)) {
+      if (scopedRef) scopedRef.value = true;
+      if (element && inModelMenuContext(element)) return dict.modelMenuMap.get(candidate);
+    }
+    if (dict.badgeMap.has(candidate)) {
+      if (scopedRef) scopedRef.value = true;
+      if (element && isBadgeContext(element)) return dict.badgeMap.get(candidate);
+    }
+    if (dict.exactMap.has(candidate)) return dict.exactMap.get(candidate);
     return undefined;
   }
 
-  function translateCore(trimmed, element) {
-    const direct = lookupExact(trimmed, element);
+  function translateCore(trimmed, element, dict, scopedRef) {
+    const direct = lookupExact(trimmed, element, dict, scopedRef);
     if (direct !== undefined) return direct;
 
     const norm = normalizeKey(trimmed);
     if (norm !== trimmed) {
-      const normHit = lookupExact(norm, element);
+      const normHit = lookupExact(norm, element, dict, scopedRef);
       if (normHit !== undefined) return normHit;
-      const ellipHit = lookupExact(norm.replace(/\.\.\./g, '…'), element);
+      const ellipHit = lookupExact(norm.replace(/\.\.\./g, '…'), element, dict, scopedRef);
       if (ellipHit !== undefined) return ellipHit;
     }
 
     if (norm.length >= 10 || /\s/.test(norm)) {
       const low = norm.toLowerCase();
-      if (lowerMap.has(low)) return lowerMap.get(low);
+      if (dict.lowerMap.has(low)) return dict.lowerMap.get(low);
     }
 
     const shortcutMatch = norm.match(/^(?:(Shortcut|Remove shortcut) (.+?) for|Add shortcut for) (.+)$/);
     if (shortcutMatch) {
       const action = shortcutMatch[3];
-      const actionCn = lookupExact(action, null) || lowerMap.get(normalizeKey(action).toLowerCase());
+      const actionCn = lookupExact(action, null, dict, scopedRef) || dict.lowerMap.get(normalizeKey(action).toLowerCase());
       if (typeof actionCn === 'string' && actionCn) {
         if (shortcutMatch[1] === 'Shortcut') return `快捷键 ${shortcutMatch[2]}：${actionCn}`;
         if (shortcutMatch[1] === 'Remove shortcut') return `移除 ${actionCn} 的快捷键 ${shortcutMatch[2]}`;
@@ -390,23 +589,21 @@ module.exports = function createHostI18n(options = {}) {
     const resetShortcutMatch = norm.match(/^Reset (.+) to default$/);
     if (resetShortcutMatch) {
       const action = resetShortcutMatch[1];
-      const actionCn = lookupExact(action, null) || lowerMap.get(normalizeKey(action).toLowerCase());
+      const actionCn = lookupExact(action, null, dict, scopedRef) || dict.lowerMap.get(normalizeKey(action).toLowerCase());
       if (typeof actionCn === 'string' && actionCn) return `将${actionCn}恢复为默认设置`;
     }
 
     if (trimmed.length <= MAX_PATTERN_TEXT_LENGTH) {
-      for (const entry of compiledPatterns) {
-        if (entry.regex.test(trimmed)) return trimmed.replace(entry.regex, entry.replacement);
-        if (norm !== trimmed && entry.regex.test(norm)) return norm.replace(entry.regex, entry.replacement);
-      }
+      const patternHit = matchIndexedPatterns(dict.patternIndex, trimmed, norm);
+      if (patternHit !== undefined) return patternHit;
     }
 
     const puncMatch = norm.match(/^([\w\s\-'’/()]+?)([:：…\.？\?!！]+)$/);
     if (puncMatch) {
       const base = puncMatch[1].trim();
       const punc = puncMatch[2];
-      if (base.length >= 2 && /[a-zA-Z]/.test(base) && overrideMap.get(base) !== null) {
-        const baseHit = lookupExact(base, element);
+      if (base.length >= 2 && /[a-zA-Z]/.test(base) && dict.overrideMap.get(base) !== null) {
+        const baseHit = lookupExact(base, element, dict, scopedRef);
         if (typeof baseHit === 'string' && baseHit) {
           const zhPunc = punc === ':' ? '：' : (punc === '.' && /[\u4e00-\u9fa5]$/.test(baseHit) ? '。' : punc);
           return baseHit + zhPunc;
@@ -425,8 +622,23 @@ module.exports = function createHostI18n(options = {}) {
     if (attrName === 'aria-label' && trimmed === 'Cancel') return null;
     if (isPathOrUrl(trimmed)) return null;
 
-    let result = translateCore(trimmed, element);
-    if (result === null) return null;
+    const dict = ensureCompiled();
+    if (translateCache.has(trimmed)) {
+      const cached = translateCache.get(trimmed);
+      translateCache.delete(trimmed);
+      translateCache.set(trimmed, cached);
+      if (cached === null) return null;
+      const lead = rawText.match(/^\s*/)[0];
+      const trail = rawText.match(/\s*$/)[0];
+      return lead + cached + trail;
+    }
+
+    const scopedRef = { value: false };
+    let result = translateCore(trimmed, element, dict, scopedRef);
+    if (result === null) {
+      if (!scopedRef.value) cacheSet(trimmed, null);
+      return null;
+    }
 
     if (result === undefined && (trimmed.includes('. ') || trimmed.includes('? ') || trimmed.includes('! '))) {
       const parts = trimmed.split(/([.!?]\s+)/);
@@ -440,8 +652,8 @@ module.exports = function createHostI18n(options = {}) {
             out.push(part.replace(/\.\s*/g, '。').replace(/\?\s*/g, '？').replace(/!\s*/g, '！'));
             continue;
           }
-          let hit = translateCore(pt, element);
-          if (hit === undefined && !/[.!?]$/.test(pt)) hit = translateCore(pt + '.', element);
+          let hit = translateCore(pt, element, dict, scopedRef);
+          if (hit === undefined && !/[.!?]$/.test(pt)) hit = translateCore(pt + '.', element, dict, scopedRef);
           if (typeof hit === 'string' && hit) {
             anyTranslated = true;
             out.push(hit.replace(/。$/, ''));
@@ -454,7 +666,11 @@ module.exports = function createHostI18n(options = {}) {
       }
     }
 
-    if (typeof result !== 'string' || !result || result === trimmed) return null;
+    if (typeof result !== 'string' || !result || result === trimmed) {
+      if (!scopedRef.value) cacheSet(trimmed, null);
+      return null;
+    }
+    if (!scopedRef.value) cacheSet(trimmed, result);
     const lead = rawText.match(/^\s*/)[0];
     const trail = rawText.match(/\s*$/)[0];
     return lead + result + trail;
@@ -576,7 +792,7 @@ module.exports = function createHostI18n(options = {}) {
     if (typeof doc?.createTreeWalker === 'function') {
       const walker = doc.createTreeWalker(startEl, Filter.SHOW_ELEMENT, {
         acceptNode(node) {
-          return isImmutableElement(node) ? Filter.FILTER_REJECT : Filter.FILTER_ACCEPT;
+          return isSelfImmutableElement(node) ? Filter.FILTER_REJECT : Filter.FILTER_ACCEPT;
         },
       });
       for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
@@ -587,7 +803,7 @@ module.exports = function createHostI18n(options = {}) {
     const stack = Array.from(startEl.children || []);
     while (stack.length) {
       const cur = stack.pop();
-      if (!cur || cur.nodeType !== 1 || isImmutableElement(cur)) continue;
+      if (!cur || cur.nodeType !== 1 || isSelfImmutableElement(cur)) continue;
       processSingleElement(cur);
       if (cur.children) {
         for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]);
@@ -608,6 +824,7 @@ module.exports = function createHostI18n(options = {}) {
       origText.delete(node);
     }
     trackedTextRefs.clear();
+    trackedTextSet = new WeakSet();
     nextTextPrune = PRUNE_MIN_REFS;
 
     for (const ref of trackedElementRefs) {
@@ -622,6 +839,7 @@ module.exports = function createHostI18n(options = {}) {
       }
     }
     trackedElementRefs.clear();
+    trackedElementSet = new WeakSet();
     nextElementPrune = PRUNE_MIN_REFS;
   }
 
@@ -688,6 +906,7 @@ module.exports = function createHostI18n(options = {}) {
       if (win && win !== win.top && !allowNested) return false;
       const root = resolveRoot();
       if (!root) return false;
+      ensureCompiled();
       enabled = true;
       processElementTree(root);
       startObserver(root);
@@ -696,15 +915,19 @@ module.exports = function createHostI18n(options = {}) {
     enabled = false;
     stopObserver();
     restoreAll();
+    compiled = null;
+    translateCache.clear();
     return false;
   }
 
   function setOverrides(nextOverrides) {
     overrideData = nextOverrides || null;
-    ({ exactMap, lowerMap, modelMenuMap, badgeMap, overrideMap, compiledPatterns } = compileDictionary(baseDictionary, overrideData));
+    compiled = null;
+    translateCache.clear();
     if (enabled) {
       stopObserver();
       restoreAll();
+      ensureCompiled();
       const root = resolveRoot();
       if (root) {
         processElementTree(root);

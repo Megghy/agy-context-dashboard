@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,writeFile,readFile,rm,readdir} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,readdir} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
@@ -48,9 +48,13 @@ test('expired or changed-install plans never start a download',async t=>{
 
 test('missing installed manifest becomes a retryable static check error',async t=>{
  const {service,directory}=await setup(t,async()=>{throw Error('must not run');});await rm(join(directory,'plugin.json'));
- const state=await service.check();assert.equal(state.state,'error');assert.equal(state.error,'install');assert.equal(service.checkPending,null);
+ const state=await service.check();assert.equal(state.state,'error');assert.equal(state.error,'install');assert.equal(state.errorDetail,'runtime-missing');assert.equal(JSON.stringify(state).includes(directory),false);assert.equal(service.checkPending,null);
  await writeFile(join(directory,'plugin.json'),JSON.stringify({name:'antigravity-pulse',version:'0.8.6'}));
- service.run=async()=>({host:'app',currentVersion:'0.8.6',latestVersion:'0.8.6',hasUpdate:false});assert.equal((await service.check()).state,'current');
+ service.run=async(_w,args)=>{if(args[0]==='check')return {host:'app',currentVersion:'0.8.6',latestVersion:'0.8.7',hasUpdate:true};throw Object.assign(Error('ENOENT on updates dir'),{code:'ENOENT'});};
+ assert.equal((await service.check()).state,'available');
+ await service.apply('0.8.7');await service.job;
+ assert.equal(service.publicState().error,'install');assert.equal(service.publicState().errorDetail,undefined,'apply ENOENT outside current() must not claim runtime-missing');
+ service.lastCheck=0;service.run=async()=>({host:'app',currentVersion:'0.8.6',latestVersion:'0.8.6',hasUpdate:false});assert.equal((await service.check()).state,'current');
 });
 
 test('reload is scheduled once even if multiple views request it',async t=>{
@@ -243,9 +247,31 @@ test('real worker location failures pass through the Node protocol without netwo
  try{await runUpdateWorker(worker,['check','--target',directory]);}
  catch(error){failure=error;}
  if(failure?.message==='python'){t.skip('Python 3.10+ is unavailable');return;}
- assert.equal(failure?.message,'location');assert.equal(failure?.detail,'install-location');
+ assert.equal(failure?.message,'location');assert.equal(failure?.detail,'non-native-location');
  assert.equal(JSON.stringify(failure).includes(directory),false);
  assert.deepEqual(await readdir(directory),['plugin.json'],'An invalid installation must fail before creating a transaction or downloading');
+
+ let missingFailure;
+ const missingTarget=join(directory,'missing-plugin-dir');
+ try{await runUpdateWorker(worker,['check','--target',missingTarget]);}
+ catch(error){missingFailure=error;}
+ assert.equal(missingFailure?.message,'location');assert.equal(missingFailure?.detail,'install-location');
+ assert.equal(JSON.stringify(missingFailure).includes(directory),false);
+
+ const shadowDir=join(directory,'.gemini','config','plugins','agy-context-dashboard');
+ await mkdir(shadowDir,{recursive:true});
+ await writeFile(join(shadowDir,'plugin.json'),JSON.stringify({name:'antigravity-pulse',version:'0.8.6'}));
+ const prevHome=process.env.HOME,prevProfile=process.env.USERPROFILE;
+ process.env.HOME=directory;process.env.USERPROFILE=directory;
+ let shadowFailure;
+ try{await runUpdateWorker(worker,['check','--target',shadowDir]);}
+ catch(error){shadowFailure=error;}
+ finally{
+  if(prevHome===undefined)delete process.env.HOME;else process.env.HOME=prevHome;
+  if(prevProfile===undefined)delete process.env.USERPROFILE;else process.env.USERPROFILE=prevProfile;
+ }
+ assert.equal(shadowFailure?.message,'location');assert.equal(shadowFailure?.detail,'plugin-conflict');
+ assert.equal(JSON.stringify(shadowFailure).includes(directory),false);
 });
 
 test('an uncertain outcome after committing never reruns installation and a fresh check finds the new version',async t=>{
@@ -410,4 +436,26 @@ test('passive check retries failed boot check on short exponential backoff befor
  assert.equal(calls,3);
  assert.equal(service.passiveDiagnostics().failures,0);
  assert.equal(service.passiveDiagnostics().lastError,null);
+});
+
+test('Windows skips non-native POSIX Python on PATH and fails with python-missing when none is native',async()=>{
+ const calls=[],probes=[];
+ const result=await runUpdateWorker('C:\\plugin\\compat\\update-worker.py',['check'],{platform:'win32',spawnImpl:scriptedSpawn(({command,args,respond})=>{
+  calls.push(command);
+  if(args.includes('-c')){
+   probes.push(args[args.indexOf('-c')+1]);
+   respond({pulseUpdatePython:1,supported:true,native:command!=='python'});
+   return;
+  }
+  assert.equal(command,'py');assert.equal(args[0],'-3');
+  respond({ok:true,result:{hasUpdate:false}});
+ })});
+ assert.deepEqual(result,{hasUpdate:false});
+ assert.deepEqual(calls,['python','py','py']);
+ assert.ok(probes[0].includes('os.name == "nt"')&&probes[0].includes('sys.platform == "win32"'));
+
+ await assert.rejects(()=>runUpdateWorker('C:\\plugin\\compat\\update-worker.py',['check'],{platform:'win32',spawnImpl:scriptedSpawn(({args,respond})=>{
+  assert.ok(args.includes('-c'));
+  respond({pulseUpdatePython:1,supported:true,native:false});
+ })}),error=>error.message==='python'&&error.detail==='python-missing');
 });

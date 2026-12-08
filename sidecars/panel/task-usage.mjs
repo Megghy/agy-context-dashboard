@@ -3,7 +3,7 @@
 import {createHash} from 'node:crypto';
 import {tokenCount,trajectoryMetrics} from './metrics.mjs';
 import {formatModelName,quotaPoolForModel} from './context.mjs';
-import {cleanAgentLabel} from './swarm.mjs';
+import {cleanAgentLabel,SWARM_PHASES} from './swarm.mjs';
 
 const HASH=/^[a-f0-9]{64}$/;
 const fields=['inputTokens','cacheReadTokens','cacheWriteTokens','outputTokens'];
@@ -20,7 +20,32 @@ const object=value=>value&&typeof value==='object'&&!Array.isArray(value);
 const stamp=value=>typeof value==='string'&&/^20\d\d-\d\d-\d\dT/.test(value)&&Number.isFinite(Date.parse(value))?Date.parse(value):null;
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const provider=value=>typeof value==='string'&&/^(?:API_PROVIDER_)?(?:GOOGLE_GEMINI|OPENAI|ANTHROPIC(?:_VERTEX)?)$/.test(value)?value:'';
-const cleanModel=value=>typeof value==='string'?(formatModelName(value)||'').slice(0,120):'';
+const cleanModel=(value,strip=false)=>typeof value==='string'?(formatModelName(value,{stripBuiltInExecutorTag:strip})||'').slice(0,120):'';
+function safeAgentContext(raw){
+  if(!object(raw))return null;
+  if(!count(raw.usedTokens)||!count(raw.maxTokens)||raw.maxTokens<=0)return null;
+  return {usedTokens:raw.usedTokens,maxTokens:raw.maxTokens,usedFraction:raw.usedTokens/raw.maxTokens};
+}
+export function extractAgentContext(raw){
+  const generators=Array.isArray(raw?.trajectory?.generatorMetadata)?raw.trajectory.generatorMetadata:[];
+  for(let i=generators.length-1;i>=0;i--){
+    const chat=generators[i]?.chatModel;if(!chat)continue;
+    const cwm=chat.chatStartMetadata?.contextWindowMetadata;
+    if(!object(cwm))continue;
+    const maxTokens=tokenCount(cwm.maxContextTokens);
+    if(!maxTokens)continue;
+    const u=chat.usage;
+    const inp=u?tokenCount(u.inputTokens):null;
+    const rd=u?(u.cacheReadTokens===undefined&&inp!==null?0:tokenCount(u.cacheReadTokens)):null;
+    const wr=u?(u.cacheWriteTokens===undefined&&inp!==null?0:tokenCount(u.cacheWriteTokens)):null;
+    const out=u?(u.outputTokens===undefined?0:tokenCount(u.outputTokens)):null;
+    const settled=inp!==null&&rd!==null&&wr!==null&&out!==null&&inp+rd+wr>0?tokenCount(inp+rd+wr+out):null;
+    const usedTokens=settled??tokenCount(cwm.estimatedTokensUsed);
+    if(usedTokens===null)continue;
+    return {usedTokens,maxTokens,usedFraction:usedTokens/maxTokens};
+  }
+  return null;
+}
 const add=values=>values.every(count)&&count(values.reduce((n,value)=>n+value,0))?values.reduce((n,value)=>n+value,0):null;
 const addNullable=(a,b)=>a===null||b===null?null:count(a+b)?a+b:null;
 const coverage=row=>fields.reduce((n,key)=>n+(row[key]!==null),0);
@@ -76,7 +101,7 @@ function contributionTotal(rows){
   return total;
 }
 
-export function taskRecords(raw,conversationId){
+export function taskRecords(raw,conversationId,{isSwarmOrSubagent=false}={}){
   const trajectory=raw?.trajectory||{},steps=Array.isArray(trajectory.steps)?trajectory.steps:[],rows=new Map();
   const generators=Array.isArray(trajectory.generatorMetadata)?trajectory.generatorMetadata:[];
   for(const [index,g]of generators.entries()){
@@ -92,7 +117,7 @@ export function taskRecords(raw,conversationId){
     const identity=u.responseId?`response:${u.apiProvider||''}:${u.responseId}`:u.messageId?`message:${u.apiProvider||''}:${u.messageId}`:
       `fallback:${conversationId}:${JSON.stringify(g.stepIndices||[index])}:${at??'undated'}`;
     const row={id:hash(identity),apiProvider:provider(u.apiProvider),
-      model:cleanModel(chat.modelDisplayName||chat.responseModel||String(chat.model||u.model||'')),
+      model:cleanModel(chat.modelDisplayName||chat.responseModel||String(chat.model||u.model||''),isSwarmOrSubagent),
       inputTokens:input,
       cacheReadTokens:u.cacheReadTokens===undefined&&input!==null?0:tokenCount(u.cacheReadTokens),
       cacheWriteTokens:u.cacheWriteTokens===undefined&&input!==null?0:tokenCount(u.cacheWriteTokens),
@@ -132,16 +157,21 @@ function defaultPoolModelLabel(pool){
 
 export function aggregateTaskUsage(rootRecords,childRecordSets=[],options={}){
   const rows=new Map();
+  const isSwarmOpt=options.isSwarm===true;
   const rootRole=ROLES.includes(options.rootRole)?options.rootRole:'coordinator';
   const rootLabel=cleanAgentLabel(options.rootLabel||'',40)||'Coordinator';
-  const rootModelHint=cleanModel(options.rootModelHint||'');
+  const rootModelHint=cleanModel(options.rootModelHint||'',isSwarmOpt);
+  const rootDesiredModel=cleanModel(options.rootDesiredModel||'',true);
+  const rootPhase=typeof options.rootPhase==='string'&&SWARM_PHASES.has(options.rootPhase)?options.rootPhase:undefined;
+  const rootContext=safeAgentContext(options.rootContext);
   const rootWorkspaceMode=WORKSPACE_MODES.includes(options.rootWorkspaceMode)?options.rootWorkspaceMode:options.rootWorkspaceMode===null?null:undefined;
   const rootKilled=typeof options.rootKilled==='boolean'?options.rootKilled:undefined;
   const poolBreakdown=Object.fromEntries(POOLS.map(p=>[p,emptyPoolBucket()]));
   const roleBreakdown=Object.fromEntries(ROLES.map(r=>[r,emptyRoleBucket()]));
   const children=Array.isArray(childRecordSets)?childRecordSets:[];
   const agentDescriptors=new Map();
-  agentDescriptors.set('root',{key:'root',label:rootLabel,role:rootRole,modelHint:rootModelHint,tokens:0,thinkingTokens:0,requests:0,pools:new Map(),
+  agentDescriptors.set('root',{key:'root',label:rootLabel,role:rootRole,modelHint:rootModelHint,desiredModel:rootDesiredModel,tokens:0,thinkingTokens:0,inputTokens:0,cachedTokens:0,requests:0,pools:new Map(),
+    ...(rootPhase?{phase:rootPhase}:{}),...(rootContext?{context:rootContext}:{}),
     ...(rootWorkspaceMode!==undefined?{workspaceMode:rootWorkspaceMode}:{}),...(rootKilled!==undefined?{killed:rootKilled}:{})});
   roleBreakdown[rootRole].agents++;
   const collect=(values,meta)=>{
@@ -158,11 +188,15 @@ export function aggregateTaskUsage(rootRecords,childRecordSets=[],options={}){
     const list=Array.isArray(child)?child:Array.isArray(child?.rows)?child.rows:[];
     const role=ROLES.includes(child?.role)?child.role:'worker';
     const label=cleanAgentLabel(child?.label||'',40)||`Worker #${idx+1}`;
-    const modelHint=cleanModel(child?.modelHint||'');
+    const modelHint=cleanModel(child?.modelHint||'',true);
+    const desiredModel=cleanModel(child?.desiredModel||'',true);
+    const phase=typeof child?.phase==='string'&&SWARM_PHASES.has(child.phase)?child.phase:undefined;
+    const context=safeAgentContext(child?.context);
     const workspaceMode=WORKSPACE_MODES.includes(child?.workspaceMode)?child.workspaceMode:child?.workspaceMode===null?null:undefined;
     const killed=typeof child?.killed==='boolean'?child.killed:undefined;
     const agentKey=`child:${idx}`;
-    agentDescriptors.set(agentKey,{key:agentKey,label,role,modelHint,tokens:0,thinkingTokens:0,requests:0,pools:new Map(),
+    agentDescriptors.set(agentKey,{key:agentKey,label,role,modelHint,desiredModel,tokens:0,thinkingTokens:0,inputTokens:0,cachedTokens:0,requests:0,pools:new Map(),
+      ...(phase?{phase}:{}),...(context?{context}:{}),
       ...(workspaceMode!==undefined?{workspaceMode}:{}),...(killed!==undefined?{killed}:{})});
     roleBreakdown[role].agents++;
     collect(list,{own:false,agentKey,role,label,modelHint});
@@ -195,7 +229,13 @@ export function aggregateTaskUsage(rootRecords,childRecordSets=[],options={}){
       ag.requests++;
       ag.tokens=addNullable(ag.tokens,rowSum);
       ag.thinkingTokens=addNullable(ag.thinkingTokens,thinking);
+      ag.inputTokens=addNullable(ag.inputTokens,inputSum);
+      ag.cachedTokens=addNullable(ag.cachedTokens,cached);
       ag.pools.set(pool,(ag.pools.get(pool)||0)+(rowSum??0));
+      if(r.model){
+        if(!ag.measuredModel)ag.measuredModel=r.model;
+        else if(ag.measuredModel!==r.model)ag.multiModel=true;
+      }
       if(!ag.model&&modelLabel)ag.model=modelLabel;
       else if(ag.model&&modelLabel&&ag.model!==modelLabel&&!ag.model.includes(modelLabel))ag.multiModel=true;
     }
@@ -224,7 +264,16 @@ export function aggregateTaskUsage(rootRecords,childRecordSets=[],options={}){
       let topPool='other',best=-1;
       for(const [p,v]of a.pools)if(v>best){best=v;topPool=p;}
       if(best<0&&a.modelHint)topPool=quotaPoolForModel(a.modelHint,'');
-      return {label:a.label,role:a.role,pool:topPool,model:a.model||a.modelHint||defaultPoolModelLabel(topPool),tokens:a.tokens,thinkingTokens:a.thinkingTokens,requests:a.requests,
+      const model=a.model||a.modelHint||defaultPoolModelLabel(topPool);
+      const hitRate=count(a.inputTokens)&&a.inputTokens>0&&count(a.cachedTokens)?a.cachedTokens/a.inputTokens:null;
+      const desired=a.desiredModel||null;
+      const mismatch=Boolean(desired&&a.measuredModel&&a.measuredModel!==desired);
+      return {label:a.label,role:a.role,pool:topPool,model,tokens:a.tokens,thinkingTokens:a.thinkingTokens,requests:a.requests,
+        ...(hitRate!==null?{cacheHitRate:hitRate}:{}),
+        ...(a.phase?{phase:a.phase}:{}),
+        ...(desired?{desiredModel:desired}:{}),
+        ...(mismatch?{modelMismatch:true}:{}),
+        ...(a.context?{context:a.context}:{}),
         ...(a.workspaceMode!==undefined?{workspaceMode:a.workspaceMode}:{}),...(a.killed!==undefined?{killed:a.killed}:{})};
     });
   const subagents=count(options.subagents)?options.subagents:children.length;
@@ -291,6 +340,29 @@ function safeAgentsList(raw){
     const model=typeof a.model==='string'?(cleanModel(a.model)||cleanAgentLabel(a.model,80)||'Unknown'):'Unknown';
     if(/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(model))return null;
     const item={label,role:a.role,pool:a.pool,model,tokens:a.tokens,thinkingTokens:a.thinkingTokens,requests:a.requests};
+    if(Object.hasOwn(a,'cacheHitRate')){
+      if(typeof a.cacheHitRate!=='number'||!Number.isFinite(a.cacheHitRate)||a.cacheHitRate<0||a.cacheHitRate>1)return null;
+      item.cacheHitRate=a.cacheHitRate;
+    }
+    if(Object.hasOwn(a,'phase')){
+      if(typeof a.phase!=='string'||!SWARM_PHASES.has(a.phase))return null;
+      item.phase=a.phase;
+    }
+    if(Object.hasOwn(a,'desiredModel')){
+      if(typeof a.desiredModel!=='string')return null;
+      const dm=cleanModel(a.desiredModel,true)||cleanAgentLabel(a.desiredModel,80);
+      if(!dm||/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(dm))return null;
+      item.desiredModel=dm;
+    }
+    if(Object.hasOwn(a,'modelMismatch')){
+      if(typeof a.modelMismatch!=='boolean')return null;
+      item.modelMismatch=a.modelMismatch;
+    }
+    if(Object.hasOwn(a,'context')){
+      const ctx=safeAgentContext(a.context);
+      if(!ctx)return null;
+      item.context=ctx;
+    }
     if(Object.hasOwn(a,'workspaceMode')){
       if(a.workspaceMode!==null&&!WORKSPACE_MODES.includes(a.workspaceMode))return null;
       item.workspaceMode=a.workspaceMode;

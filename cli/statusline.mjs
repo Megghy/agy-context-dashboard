@@ -3,7 +3,7 @@ import { normalize } from './metrics.mjs';
 import { render } from './render.mjs';
 import { PreferencesStore } from '../compat/preferences.mjs';
 
-const MAX_INPUT = 256 * 1024;
+const MAX_INPUT = 4 * 1024 * 1024;
 const help = `Antigravity Dashboard for Antigravity CLI (Node.js 20+)
 Reads the official statusLine JSON from stdin. No network or transcript access.
   --preview           Render synthetic data; does not write statistics
@@ -11,6 +11,8 @@ Reads the official statusLine JSON from stdin. No network or transcript access.
   --language en|zh-CN|zh-TW  Override shared desktop language preference
   --width 1..500       Override terminal columns
   --details           Include capacity and current request token counts
+  --hide-claude       Hide Claude (3p) quota row
+  --show-model        Show active model name on top line (skipped with --details)
   --no-color          Disable ANSI (also honors NO_COLOR and TERM=dumb)
   --json              Print only normalized, whitelisted metrics
   --help              Show this help
@@ -20,7 +22,7 @@ function options(args) {
   const result = {};
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (['--preview', '--preview-argon', '--details', '--json', '--help', '--no-color'].includes(arg)) result[arg.slice(2)] = true;
+    if (['--preview', '--preview-argon', '--details', '--json', '--help', '--no-color', '--hide-claude', '--show-model'].includes(arg)) result[arg.slice(2)] = true;
     else if (arg === '--language') {
       const value = args[++i];
       if (!['en', 'zh-CN', 'zh-TW'].includes(value)) throw new Error('Invalid option');
@@ -83,6 +85,8 @@ try {
     const language = opts.language || saved.language || 'en';
     process.stdout.write((opts.json ? JSON.stringify(metrics) : render(metrics, {
       language, width: opts.width || metrics.width, details: opts.details,
+      hideClaude: Boolean(opts['hide-claude']),
+      showModel: Boolean(opts['show-model']),
       // Common light-background palette hints; never probe or alter the terminal.
       lightBackground: /(?:^|;)(?:7|15)$/.test(process.env.COLORFGBG || ''),
       color: !opts['no-color'] && !Object.hasOwn(process.env, 'NO_COLOR') && process.env.TERM !== 'dumb',

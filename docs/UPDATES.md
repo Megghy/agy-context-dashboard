@@ -1,7 +1,9 @@
 # Manual App updates
 
-Open the context card and click **Check for updates**. Checking starts only
-after a click. It checks stable GitHub Releases, not commits on `main`, and does
+Open the context card and click **Check for updates** (the background sidecar
+also performs throttled read-only checks to light the availability badge, while
+downloading and applying an update always require an explicit click). It checks
+stable GitHub Releases, not commits on `main`, and does
 not change the installed version merely because unpublished source has changed.
 
 This adapter updates **Antigravity App only**. It does not install an IDE VSIX,
@@ -32,8 +34,16 @@ update backups are placed in `.antigravity-pulse-update-backups` beside the plug
 directory, so a backup cannot recursively copy itself into its source. The actual
 data directory stays in place. Transaction and backup roots cannot overlap.
 
-Local installation-path errors now have their own localized message instead of
-appearing as an invalid package. A plan older than 15 minutes or superseded by
+Local installation-path errors now have their own localized categories instead of
+appearing as an invalid package: duplicate/shadow plugin folders inside
+`~/.gemini/config/plugins/` (`plugin-conflict`), running from an external
+non-standard path (`non-native-location`), redirected plugin roots
+(`linked-location`), and missing runtime manifests after moving a running folder
+(`runtime-missing`). Never place a git checkout or extracted release archive
+inside `~/.gemini/config/plugins/`; keep it in a standalone directory (for
+example `~/src/agy-context-dashboard`), run `python manage.py install`
+(`python3` on Linux/macOS), and inspect `python manage.py status` for
+`conflictingPluginDirectories` if updates fail. A plan older than 15 minutes or superseded by
 another installation asks for a fresh check. A failed or malformed worker reply
 does not automatically rerun installation or promise that old files were kept;
 check again to establish the installed version before retrying.
@@ -130,11 +140,11 @@ is visible. Log ports remain hints, not proof of ownership. Native discovery
 keeps its fast path; timeout/output budgets, concurrent-request coalescing and
 failure backoff remain in place. No VPN setting changes or data reset are needed.
 
-Install **v0.9.1** through **Context details → Check for updates**, then fully
+Install the latest release through **Context details → Check for updates**, then fully
 quit and reopen the host once. A plugin-only restart cannot revoke old callbacks
 already recreated in the open page. If an older updater already fails installation,
-use `antigrative-dashboard-0.9.1.zip` for a one-time manual repair; standalone IDE
-users should install `antigrative-dashboard-ide-0.9.1.vsix` and reopen the IDE.
+download `antigrative-dashboard-<version>.zip` from the latest stable release for a one-time manual repair; standalone IDE
+users should install `antigrative-dashboard-ide-<version>.vsix` and reopen the IDE.
 Existing release tags remain available. No statistics reset or manual deletion of
 checkpoint/ledger files is required for this upgrade.
 
@@ -233,7 +243,7 @@ cannot be guaranteed recoverable by this mechanism.
 
 ## Host updates and opt-in debugging (Antigravity 2.33.0+)
 
-Starting in Antigravity Desktop **2.33.0**, `resources/app.asar` no longer enables `--remote-debugging-port` by default and deletes `DevToolsActivePort` when launched without that flag. Antigrative Dashboard keeps `resources/app.asar` unmodified and instead:
+Starting in Antigravity Desktop **2.33.0**, `resources/app.asar` no longer enables `--remote-debugging-port` by default and deletes `DevToolsActivePort` when launched without that flag. Antigravity Dashboard keeps `resources/app.asar` unmodified and instead:
 
 - Configures user-owned Windows shortcuts (`.lnk`) and Linux `~/.local/share/applications/antigravity.desktop` with `--remote-debugging-port=0 --remote-debugging-address=127.0.0.1` during `manage.py install`, reverting only dashboard-added flags on `uninstall` or `--panel-only`.
 - Re-checks and repairs overwritten launch entry points from the active sidecar runtime (throttled and zero-subprocess when already configured) after host auto-updates or in-app plugin updates, then notifies the user via `integration-state.json` (`reason: "debug-port-disabled"`) and the side panel when a full host restart is needed.

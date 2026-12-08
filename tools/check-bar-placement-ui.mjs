@@ -273,21 +273,33 @@ try {
   assert.equal(inlineState.parentIsRow, true);
   assert.notEqual(inlineState.density, 'full', 'inline mode with extra-long model must compress at 758px');
 
-  // 2. Switch to footer placement via Settings popover
-  await evalJs(() => {
+  // 2. Switch to footer placement via Settings popover (and preserve modal scrollTop across DOM remount)
+  const scrollBeforePlacement = await evalJs(() => {
     const sr = document.getElementById('ag-pulse-status-bar').shadowRoot;
     sr.querySelector('[data-card="context"]').click();
     sr.getElementById('pulse-settings-toggle').click();
+    const body = sr.getElementById('pulse-settings-body');
+    body.scrollTop = Math.min(220, body.scrollHeight - body.clientHeight);
+    const before = body.scrollTop;
     sr.querySelector('[data-bar-placement-choice="footer"]').click();
+    return before;
   });
   await waitUntil(() => document.getElementById('ag-pulse-status-bar')?.dataset.placement === 'footer' && document.getElementById('ag-pulse-status-bar')?.dataset.density === 'full', 'footer mode expands to full density');
 
-  // Settings popover must remain open after moving the widget node in DOM
-  const settingsStillOpen = await evalJs(() => {
+  // Settings popover must remain open and preserve scrollTop after moving the widget node in DOM
+  const afterPlacementModal = await evalJs(() => {
     const sr = document.getElementById('ag-pulse-status-bar').shadowRoot;
-    return sr.getElementById('pulse-settings-dialog')?.hidden === false;
+    return {
+      open: sr.getElementById('pulse-settings-dialog')?.hidden === false,
+      scrollTop: sr.getElementById('pulse-settings-body')?.scrollTop ?? -1,
+    };
   });
-  assert.equal(settingsStillOpen, true, 'settings dialog stays open after placement switch');
+  assert.equal(afterPlacementModal.open, true, 'settings dialog stays open after placement switch');
+  assert.ok(scrollBeforePlacement > 50, `expected settings modal body to scroll before placement switch (${scrollBeforePlacement})`);
+  assert.ok(
+    afterPlacementModal.scrollTop >= scrollBeforePlacement - 5,
+    `expected settings modal scrollTop (${scrollBeforePlacement}) to be preserved across barPlacement DOM remount, got ${afterPlacementModal.scrollTop}`
+  );
   await evalJs(() => document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('pulse-settings-close').click());
 
   const footerState = await evalJs(() => {
@@ -351,17 +363,26 @@ try {
     return bar && bar.scrollWidth <= bar.clientWidth + 2 && n.dataset.layout === 'ready';
   }, 'narrow footer degrades without overflow');
 
-  // 5. Switch back to inline at 758px
-  await evalJs(`async () => {
+  // 5. Switch back to inline at 758px (also verifying scrollTop preserved on footer -> inline remount)
+  const inlineRemountScroll = await evalJs(`async () => {
     document.querySelector('.composer').style.width = '758px';
     await new Promise(requestAnimationFrame);
     await new Promise(requestAnimationFrame);
     const sr = document.getElementById('ag-pulse-status-bar').shadowRoot;
     sr.querySelector('[data-card="context"]').click();
     sr.getElementById('pulse-settings-toggle').click();
+    const body = sr.getElementById('pulse-settings-body');
+    body.scrollTop = Math.min(220, body.scrollHeight - body.clientHeight);
+    const before = body.scrollTop;
     sr.querySelector('[data-bar-placement-choice="inline"]').click();
+    const after = body.scrollTop;
     sr.getElementById('pulse-settings-close').click();
+    return { before, after };
   }`);
+  assert.ok(
+    inlineRemountScroll.before > 50 && inlineRemountScroll.after >= inlineRemountScroll.before - 5,
+    `expected settings modal scrollTop (${inlineRemountScroll.before}) preserved on footer->inline remount, got ${inlineRemountScroll.after}`
+  );
   await waitUntil(() => document.getElementById('ag-pulse-status-bar')?.dataset.placement === 'inline' && document.getElementById('ag-pulse-status-bar')?.parentElement === document.querySelector('.actions'), 'restores inline placement');
   assert.equal(prefs.barPlacement, 'inline');
 

@@ -493,3 +493,39 @@ test('transient CDP heartbeat timeout tolerates hiccups and preserves live UI on
   assert.ok(connections[1].calls.some(call => call.params.expression?.includes('__agPulseDispose')));
   await ui.stop();
 });
+
+test('accounts binding routes sanitized actions and enforces plugin enabled guard', async () => {
+  const received = [];
+  let enabled = true;
+  const connections = [];
+  const ui = new RuntimeUi({
+    snapshot: async () => ({ connection: 'live', groups: [], speed: null }),
+    accounts: async payload => {
+      received.push(payload);
+      return { ok: true, supported: true, accounts: [], echo: payload.action };
+    },
+    source: 'safe-widget',
+    discover: async () => [target()],
+    enabled: () => enabled,
+    connect: (_, options) => { const c = new FakeConnection(options); connections.push(c); return c; },
+  });
+  await ui.tick();
+  const c = connections[0];
+  await ui.event(c, {
+    method: 'Runtime.bindingCalled',
+    params: { name: ui.binding, executionContextId: 7, payload: JSON.stringify({ id: 41, type: 'accounts', input: { action: 'status' } }) },
+  });
+  assert.deepEqual(received, [{ action: 'status' }]);
+  const okEval = c.calls.findLast(x => x.method === 'Runtime.evaluate' && x.params.expression.includes('resolve(41,'));
+  assert.ok(okEval.params.expression.includes('"echo":"status"'));
+
+  enabled = false;
+  await ui.event(c, {
+    method: 'Runtime.bindingCalled',
+    params: { name: ui.binding, executionContextId: 7, payload: JSON.stringify({ id: 42, type: 'accounts', input: { action: 'switch', accountId: 'deadbeef00000001' } }) },
+  });
+  assert.equal(received.length, 1, 'disabled plugin must not invoke accounts handler');
+  const disEval = c.calls.findLast(x => x.method === 'Runtime.evaluate' && x.params.expression.includes('resolve(42,'));
+  assert.ok(disEval.params.expression.includes('"code":"PLUGIN_DISABLED"'));
+  await ui.stop();
+});

@@ -201,6 +201,7 @@ function makeControllers() {
   const hostUiLocalization = language.connectHostUiLocalization({ write });
   const stripMode = language.connectStripMode({ write });
   const barPlacement = language.connectBarPlacement({ write });
+  const barVisualStyle = language.connectBarVisualStyle({ write });
   const turnFooter = language.connectTurnFooter({ write });
   const sidebarDashboard = language.connectSidebarDashboard({ write });
   const quotaFetch = language.connectQuotaFetch({ write });
@@ -219,6 +220,7 @@ function makeControllers() {
     hostUiLocalization,
     stripMode,
     barPlacement,
+    barVisualStyle,
     turnFooter,
     sidebarDashboard,
     quotaFetch,
@@ -236,6 +238,7 @@ function makeControllers() {
       hostUiLocalization.dispose();
       stripMode.dispose();
       barPlacement.dispose();
+      barVisualStyle.dispose();
       turnFooter.dispose();
       sidebarDashboard.dispose();
       quotaFetch.dispose();
@@ -309,6 +312,11 @@ test('host-settings injects into main sidebar directly after Customizations, swi
   const panelHost = contentPane.querySelector('[data-ag-pulse-settings-panel="true"]');
   assert.ok(panelHost);
   assert.equal(panelHost.hidden, false);
+  const boltBtn = panelHost.querySelector('[data-speed-style-choice="bolt"]');
+  assert.ok(boltBtn, 'host-settings should expose bolt speed style choice');
+  boltBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(ctrls.speedStyle.style, 'bolt');
   assert.equal(nativeBody.parentElement, contentPane, 'native React child must remain mounted');
 
   // Switch back via Customizations link
@@ -438,6 +446,11 @@ test('dashboardLanguage exposes trilingual label for settings panels', () => {
   assert.equal(createDashboardI18n('zh-CN').t('turnFooterCache'), '缓存');
   assert.equal(createDashboardI18n('zh-CN').t('turnFooterSpeed'), '均速');
   assert.equal(createDashboardI18n('en').t('turnFooterSpeed'), 'Avg');
+  assert.equal(createDashboardI18n('zh-CN').t('turnFooterDuration'), '耗时');
+  assert.equal(createDashboardI18n('zh-TW').t('turnFooterDuration'), '耗時');
+  assert.equal(createDashboardI18n('en').t('turnFooterDuration'), 'Took');
+  assert.equal(createDashboardI18n('zh-CN').t('turnPopTitle', { n: 2 }), '第 2 轮');
+  assert.equal(createDashboardI18n('en').t('turnPopTitle', { n: 2 }), 'Turn 2');
 });
 
 test('host-settings toggles barPlacement to footer and resets back to inline', async t => {
@@ -473,6 +486,18 @@ test('host-settings toggles barPlacement to footer and resets back to inline', a
   await new Promise(r => setTimeout(r, 10));
   assert.equal(ctrls.barPlacement.placement, 'footer');
 
+  const topbarBtn = panelHost.querySelector('[data-bar-placement-choice="topbar"]');
+  assert.ok(topbarBtn, 'barPlacement topbar button rendered in System Settings');
+  topbarBtn.click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ctrls.barPlacement.placement, 'topbar');
+
+  const classicBtn = panelHost.querySelector('[data-bar-visual-style-choice="classic"]');
+  assert.ok(classicBtn, 'barVisualStyle classic button rendered in System Settings');
+  classicBtn.click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ctrls.barVisualStyle.style, 'classic');
+
   const turnOffBtn = panelHost.querySelector('[data-turn-footer-choice="false"]');
   assert.ok(turnOffBtn, 'turnFooter off button rendered in System Settings');
   turnOffBtn.click();
@@ -502,6 +527,7 @@ test('host-settings toggles barPlacement to footer and resets back to inline', a
   resetBtn.click();
   await new Promise(r => setTimeout(r, 10));
   assert.equal(ctrls.barPlacement.placement, 'inline');
+  assert.equal(ctrls.barVisualStyle.style, 'pill');
   assert.equal(ctrls.turnFooter.enabled, true);
   assert.equal(ctrls.quotaDisplay.value, 'both');
   assert.equal(ctrls.cacheChipMode.value, 'both');
@@ -590,6 +616,326 @@ test('host-settings opens unified Dashboard + Settings workspace when panelUrl i
   assert.equal(ctrls.sidebarDashboard.enabled, true);
   assert.equal(workspaceBar.hidden, false);
   assert.equal(panelHost.querySelector('[data-workspace-tab="settings"]').getAttribute('aria-selected'), 'true');
+});
+
+test('host-settings mounts on vertical sidebar-navigation-items below nested horizontal Plugins row on 2.38.0 (#192)', async t => {
+  const { doc, win, MO, El } = createMinimalDom();
+  win.top = win;
+  const ctrls = makeControllers();
+  t.after(() => ctrls.dispose());
+
+  const splitRoot = new El('div');
+  splitRoot.setAttribute('data-testid', 'sidebar-split');
+  const sidebar = new El('div');
+  sidebar.setAttribute('role', 'navigation');
+  const navItems = new El('div');
+  navItems.setAttribute('data-testid', 'sidebar-navigation-items');
+  navItems.className = 'flex flex-col gap-1';
+
+  const navAutomations = new El('a');
+  navAutomations.setAttribute('href', '/automations');
+  const pluginsRow = new El('div');
+  pluginsRow.className = 'flex items-center gap-1';
+  pluginsRow.setAttribute('data-testid', 'plugins-row-wrapper');
+  const navPlugins = new El('a');
+  navPlugins.setAttribute('href', '/customizations');
+  navPlugins.textContent = 'Plugins';
+  const pluginsAuxBtn = new El('button');
+  pluginsAuxBtn.textContent = '+';
+  pluginsRow.appendChild(navPlugins);
+  pluginsRow.appendChild(pluginsAuxBtn);
+  const navTail = new El('a');
+  navTail.setAttribute('href', '/settings');
+
+  navItems.appendChild(navAutomations);
+  navItems.appendChild(pluginsRow);
+  navItems.appendChild(navTail);
+  sidebar.appendChild(navItems);
+
+  const mainPane = new El('div');
+  mainPane.appendChild(new El('div'));
+  splitRoot.appendChild(sidebar);
+  splitRoot.appendChild(mainPane);
+  doc.body.appendChild(splitRoot);
+
+  const hs = createHostSettings({ ...ctrls, version: '1.0.15', document: doc, window: win, MutationObserver: MO });
+  t.after(() => hs.dispose());
+
+  const navBtn = navItems.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]');
+  assert.ok(navBtn, 'navBtn must be injected');
+  assert.equal(navBtn.parentElement, navItems, 'navBtn must mount directly in sidebar-navigation-items, not inside horizontal Plugins wrapper');
+  assert.equal(pluginsRow.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]'), null);
+  assert.deepEqual(
+    navItems.children.map(el => el.getAttribute('href') || el.getAttribute('data-testid')),
+    ['/automations', 'plugins-row-wrapper', 'sidebar-nav-item-antigravity-pulse', '/settings'],
+  );
+
+  // Clicking wrapped Plugins link still deactivates our panel cleanly
+  navBtn.click();
+  assert.equal(navBtn.getAttribute('data-active'), 'true');
+  navPlugins.click();
+  assert.equal(navBtn.getAttribute('data-active'), null);
+
+  // React re-render replacing the horizontal wrapper keeps navBtn right below the new row
+  pluginsRow.remove();
+  const pluginsRow2 = new El('div');
+  pluginsRow2.className = 'flex items-center gap-1';
+  pluginsRow2.setAttribute('data-testid', 'plugins-row-wrapper-2');
+  const navPlugins2 = new El('a');
+  navPlugins2.setAttribute('href', '/customizations');
+  pluginsRow2.appendChild(navPlugins2);
+  navItems.insertBefore(pluginsRow2, navTail);
+  assert.equal(navBtn.parentElement, navItems);
+  assert.deepEqual(
+    navItems.children.map(el => el.getAttribute('href') || el.getAttribute('data-testid')),
+    ['/automations', 'plugins-row-wrapper-2', 'sidebar-nav-item-antigravity-pulse', '/settings'],
+  );
+
+  // Fallback without data-testid="sidebar-navigation-items": climb out of horizontal flex row to flex-col list
+  splitRoot.remove();
+  const split2 = new El('div');
+  const sidebar2 = new El('div');
+  sidebar2.setAttribute('role', 'navigation');
+  const verticalList = new El('div');
+  verticalList.className = 'flex flex-col gap-1';
+  const rowWrap = new El('div');
+  rowWrap.className = 'flex items-center';
+  const pluginsFallback = new El('a');
+  pluginsFallback.setAttribute('href', '/customizations');
+  rowWrap.appendChild(pluginsFallback);
+  verticalList.appendChild(rowWrap);
+  sidebar2.appendChild(verticalList);
+  const pane2 = new El('div');
+  pane2.appendChild(new El('div'));
+  split2.appendChild(sidebar2);
+  split2.appendChild(pane2);
+  doc.body.appendChild(split2);
+
+  const navBtn2 = verticalList.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]');
+  assert.ok(navBtn2);
+  assert.equal(navBtn2.parentElement, verticalList, 'fallback must climb out of horizontal flex wrapper into flex-col container');
+  assert.deepEqual(verticalList.children, [rowWrap, navBtn2]);
+});
+
+test('host-settings coexists with agy-powertools management and running-group sidebar mounts without thrashing (#216)', async t => {
+  const { doc, win, MO, El } = createMinimalDom();
+  win.top = win;
+  win.location = { pathname: '/c/chat-1' };
+  const ctrls = makeControllers();
+  t.after(() => ctrls.dispose());
+
+  const splitRoot = new El('div');
+  splitRoot.setAttribute('data-testid', 'sidebar-split');
+  const sidebar = new El('div');
+  sidebar.setAttribute('role', 'navigation');
+  const navItems = new El('div');
+  navItems.setAttribute('data-testid', 'sidebar-navigation-items');
+  navItems.className = 'flex flex-col gap-1';
+
+  const pluginsRow = new El('div');
+  pluginsRow.className = 'group/plugin-row relative flex w-full items-center';
+  pluginsRow.setAttribute('data-testid', 'plugins-row');
+  const navPlugins = new El('a');
+  navPlugins.setAttribute('href', '/customizations');
+  pluginsRow.appendChild(navPlugins);
+  const navTail = new El('a');
+  navTail.setAttribute('href', '/settings');
+  navItems.appendChild(pluginsRow);
+  navItems.appendChild(navTail);
+  sidebar.appendChild(navItems);
+
+  const mainPane = new El('div');
+  mainPane.appendChild(new El('div'));
+  splitRoot.appendChild(sidebar);
+  splitRoot.appendChild(mainPane);
+  doc.body.appendChild(splitRoot);
+
+  // Simulate agy-powertools renderRoot enforcing management at pluginsRow.nextSibling
+  // and optional sidebar-running-group at management.nextSibling.
+  let powertoolsMoves = 0;
+  let runningGroupEnabled = false;
+  const ptMgmt = new El('span');
+  ptMgmt.setAttribute('data-agy-powertools-root', 'management');
+  const ptLink = new El('a');
+  ptLink.setAttribute('href', '/powertools');
+  ptLink.setAttribute('data-testid', 'agy-management-trigger');
+  ptMgmt.appendChild(ptLink);
+  const ptRunning = new El('span');
+  ptRunning.setAttribute('data-agy-powertools-root', 'sidebar-running-group');
+
+  const enforcePowertools = () => {
+    const before = pluginsRow.nextSibling || null;
+    if (ptMgmt.parentElement !== navItems || (before ? (before !== ptMgmt && ptMgmt.nextSibling !== before) : ptMgmt.nextSibling !== null)) {
+      powertoolsMoves++;
+      assert.ok(powertoolsMoves < 10, 'Powertools/Pulse sidebar oscillation detected');
+      navItems.insertBefore(ptMgmt, before);
+    }
+    if (runningGroupEnabled) {
+      const rBefore = ptMgmt.nextSibling || null;
+      if (ptRunning.parentElement !== navItems || (rBefore ? (rBefore !== ptRunning && ptRunning.nextSibling !== rBefore) : ptRunning.nextSibling !== null)) {
+        powertoolsMoves++;
+        assert.ok(powertoolsMoves < 10, 'Powertools running-group/Pulse sidebar oscillation detected');
+        navItems.insertBefore(ptRunning, rBefore);
+      }
+    } else if (ptRunning.parentElement) {
+      ptRunning.remove();
+    }
+  };
+
+  // Order 1: agy-powertools mounts BEFORE antigravity-pulse
+  enforcePowertools();
+  const ptObserver = new MO(() => enforcePowertools());
+  ptObserver.observe(navItems, { childList: true });
+  t.after(() => ptObserver.disconnect());
+
+  let pulseInserts = 0;
+  const origInsertBefore = navItems.insertBefore.bind(navItems);
+  navItems.insertBefore = (node, ref) => {
+    if (node.getAttribute?.('data-testid') === 'sidebar-nav-item-antigravity-pulse') pulseInserts++;
+    return origInsertBefore(node, ref);
+  };
+
+  const hs = createHostSettings({ ...ctrls, version: '1.0.20', document: doc, window: win, MutationObserver: MO });
+  t.after(() => hs.dispose());
+
+  const navBtn = navItems.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]');
+  assert.ok(navBtn);
+  assert.equal(navBtn.getAttribute('translate'), 'no');
+  assert.equal(pulseInserts, 1);
+  assert.equal(powertoolsMoves, 1);
+  assert.deepEqual(
+    navItems.children.map(el => el.getAttribute('data-agy-powertools-root') || el.getAttribute('data-testid') || el.getAttribute('href')),
+    ['plugins-row', 'management', 'sidebar-nav-item-antigravity-pulse', '/settings'],
+  );
+
+  // Dynamically enable agy-powertools sidebar-running-group between management and pulse
+  runningGroupEnabled = true;
+  enforcePowertools();
+  assert.equal(pulseInserts, 1, 'Pulse must not fight sidebar-running-group insertion');
+  assert.equal(powertoolsMoves, 2);
+  assert.deepEqual(
+    navItems.children.map(el => el.getAttribute('data-agy-powertools-root') || el.getAttribute('data-testid') || el.getAttribute('href')),
+    ['plugins-row', 'management', 'sidebar-running-group', 'sidebar-nav-item-antigravity-pulse', '/settings'],
+  );
+
+  // Unknown third-party plugin inserting after Plugins also causes zero fighting
+  const thirdParty = new El('button');
+  thirdParty.setAttribute('data-testid', 'third-party-plugin-nav');
+  origInsertBefore(thirdParty, ptRunning.nextSibling);
+  assert.equal(pulseInserts, 1, 'Pulse must not displace unknown sibling plugin entries after anchor');
+
+  // Programmatic navigation (e.g. Powertools Quick Popover -> /powertools) deactivates Pulse panel
+  navBtn.click();
+  assert.equal(navBtn.getAttribute('data-active'), 'true');
+  const panelHost = mainPane.querySelector('[data-ag-pulse-settings-panel="true"]');
+  assert.equal(panelHost.getAttribute('translate'), 'no');
+  assert.equal(panelHost.hidden, false);
+  win.location.pathname = '/powertools';
+  const ptPage = new El('div');
+  ptPage.setAttribute('data-agy-management-page', 'true');
+  mainPane.appendChild(ptPage);
+  assert.equal(navBtn.getAttribute('data-active'), null, 'Route change must deactivate Pulse overlay');
+  assert.equal(panelHost.hidden, true);
+
+  // Order 2: antigravity-pulse mounts FIRST, then agy-powertools mounts management & running-group
+  hs.dispose();
+  ptObserver.disconnect();
+  navItems.replaceChildren(pluginsRow, navTail);
+  pulseInserts = 0;
+  powertoolsMoves = 0;
+  runningGroupEnabled = false;
+
+  const hs2 = createHostSettings({ ...ctrls, version: '1.0.20', document: doc, window: win, MutationObserver: MO });
+  t.after(() => hs2.dispose());
+  assert.equal(pulseInserts, 1);
+
+  ptObserver.observe(navItems, { childList: true });
+  enforcePowertools();
+  runningGroupEnabled = true;
+  enforcePowertools();
+  assert.equal(pulseInserts, 1, 'Pulse mounted first must yield stably once Powertools inserts ahead of it');
+  assert.equal(powertoolsMoves, 2);
+  assert.deepEqual(
+    navItems.children.map(el => el.getAttribute('data-agy-powertools-root') || el.getAttribute('data-testid') || el.getAttribute('href')),
+    ['plugins-row', 'management', 'sidebar-running-group', 'sidebar-nav-item-antigravity-pulse', '/settings'],
+  );
+});
+
+test('host-settings preserves scrollTop across settings re-renders without carrying over on tab switches', async t => {
+  const { doc, win, MO, El } = createMinimalDom();
+  win.top = win;
+  win.location = { pathname: '/c/chat-scroll' };
+  const ctrls = makeControllers();
+  t.after(() => ctrls.dispose());
+
+  const splitRoot = new El('div');
+  splitRoot.setAttribute('data-testid', 'sidebar-split');
+  const sidebar = new El('div');
+  sidebar.setAttribute('role', 'navigation');
+  const navItems = new El('div');
+  navItems.setAttribute('data-testid', 'sidebar-navigation-items');
+  const custLink = new El('a');
+  custLink.setAttribute('href', '/customizations');
+  navItems.appendChild(custLink);
+  sidebar.appendChild(navItems);
+  const mainPane = new El('div');
+  mainPane.className = 'workspace-content';
+  splitRoot.appendChild(sidebar);
+  splitRoot.appendChild(mainPane);
+  doc.body.appendChild(splitRoot);
+
+  const hs = createHostSettings({
+    ...ctrls,
+    panelUrl: 'http://127.0.0.1:43123',
+    version: '1.0.22',
+    document: doc,
+    window: win,
+    MutationObserver: MO,
+  });
+  t.after(() => hs.dispose());
+
+  const navBtn = navItems.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]');
+  navBtn.click();
+  const panelHost = mainPane.querySelector('[data-ag-pulse-settings-panel="true"]');
+  const settingsTab = panelHost.querySelector('[data-workspace-tab="settings"]');
+  settingsTab.click();
+
+  const settingsScroll = panelHost.children.find(el => el.className === 'hs-settings-scroll');
+  const panelRoot = settingsScroll.children.find(el => el.className === 'hs-root');
+  assert.ok(settingsScroll && panelRoot);
+
+  // Simulate browser resetting scrollTop to 0 when replaceChildren rebuilds the DOM subtree.
+  const origReplace = panelRoot.replaceChildren.bind(panelRoot);
+  panelRoot.replaceChildren = (...nodes) => {
+    settingsScroll.scrollTop = 0;
+    mainPane.scrollTop = 0;
+    return origReplace(...nodes);
+  };
+
+  settingsScroll.scrollTop = 340;
+  mainPane.scrollTop = 90;
+  panelHost.querySelector('[data-theme-mode-choice="dark"]').click();
+  hs.sync();
+  assert.equal(settingsScroll.scrollTop, 340, 'settingsScrollEl.scrollTop must be preserved after changing a setting');
+  assert.equal(mainPane.scrollTop, 90, 'mountedContentPane.scrollTop must be preserved after changing a setting');
+
+  // Switching away to Dashboard and back to Settings must not carry over stale scrollTop.
+  panelHost.querySelector('[data-workspace-tab="dashboard"]').click();
+  settingsScroll.scrollTop = 260;
+  panelHost.querySelector('[data-workspace-tab="settings"]').click();
+  assert.equal(settingsScroll.scrollTop, 0, 'tab switch into Settings should not restore hidden scrollTop');
+
+  // If the host swaps the content pane while Settings is open, recreated settingsScrollEl must preserve scrollTop.
+  settingsScroll.scrollTop = 310;
+  const nextPane = new El('div');
+  nextPane.className = 'workspace-content';
+  splitRoot.removeChild(mainPane);
+  splitRoot.appendChild(nextPane);
+  await new Promise(r => setTimeout(r, 10));
+  const remountedHost = nextPane.querySelector('[data-ag-pulse-settings-panel="true"]');
+  const remountedScroll = remountedHost?.children.find(el => el.className === 'hs-settings-scroll');
+  assert.ok(remountedScroll, 'panel should remount into replaced content pane');
+  assert.equal(remountedScroll.scrollTop, 310, 'remounted settingsScrollEl must preserve scrollTop across pane swap');
 });
 
 test('panel app health-note distinguishes background failure reason from foreground 8MiB limit', async () => {

@@ -11,6 +11,8 @@ Python 3.10+ 仅用于生命周期，无 pip 依赖；后台使用宿主 Node，
 
 2026-10-28 补充：Windows 11 / 桌面 App **2.28.0** 已实机验证修复后的单份控件、历史会话速率／Token／上下文恢复、详情卡、用量窗口、额度和会话往返切换。延迟回调与重复挂载的浏览器回归纳入三系统 CI；这不等同于 Linux/macOS 2.28.0 或新版独立 IDE 的登录后实机验收。安装后需要完整退出并重开宿主一次。
 
+2026-12-04 / **v1.0.16（Desktop 2.38.0 / IDE 2.8+–2.9+ 适配）**（[`#192`](https://github.com/wycocoyu/agy-context-dashboard/issues/192)、[`#182`](https://github.com/wycocoyu/agy-context-dashboard/issues/182)、[`#130`](https://github.com/wycocoyu/agy-context-dashboard/issues/130)、[`#190`](https://github.com/wycocoyu/agy-context-dashboard/issues/190)、[`#183`](https://github.com/wycocoyu/agy-context-dashboard/issues/183)、[`#187`](https://github.com/wycocoyu/agy-context-dashboard/issues/187)、[`#194`](https://github.com/wycocoyu/agy-context-dashboard/issues/194)、[`#196`](https://github.com/wycocoyu/agy-context-dashboard/issues/196)）：适配 Antigravity Desktop `2.38.0` 侧边栏水平子行布局并将入口与设置提示统一为小写 `agy 仪表盘` / `agy dashboard` / `agy 儀表板`、同步 `2.35.0`–`2.38.0` 宿主简体中文词典及官方 Context Window 面板汉化（保持 React 文本节点结构）、补齐 Orchestrator/Swarm 阶段与按模型计费遥测、新增只读多账号配额快照与档位徽标、升级热力图平方根分档与上下文看板（100 格 DotMatrix 网格、极薄分段最小宽度、联动高亮、Top 5 占用项、一键复制脱敏 `/context` 报告、悬浮卡 `% / K / 两者` 切换、共享 12 色分类色板及宽屏 `>=720px` 双列 Bento 布局与 88px 趋势图 200K 参考线）、新增单次请求日志视图（`Requests / 请求日志` 标签页、Worker 侧有界 SQLite 分页、4 位小数估算费用、缓存命中分母说明、短突发速率透明门禁、定制深浅主题下拉菜单、品牌矢量图标与可点击详情抽屉），并在 `ide/discovery.mjs` 中兼容 macOS IDE `2.8+`/`2.9+` 的 `Antigravity IDE.app/Contents/MacOS/Electron` 进程识别与含空格路径解析，同时在内嵌条 Shadow DOM 补充 `[hidden]{display:none!important}` 保护。上述改动已通过 macOS 全套自动化单测、VSIX/ZIP 打包校验与全部 Chromium 浏览器回归；Windows/Linux 发布验证由三系统 Release CI 执行，已登录独立 IDE 实机 GUI 验收仍单独处理。
+
 2026-11-24 / **v1.0.1**（[`#76`](https://github.com/wycocoyu/agy-context-dashboard/issues/76)、[`#69`](https://github.com/wycocoyu/agy-context-dashboard/pull/69)、[`#84`](https://github.com/wycocoyu/agy-context-dashboard/pull/84)、[`#72`](https://github.com/wycocoyu/agy-context-dashboard/issues/72)、[`#81`](https://github.com/wycocoyu/agy-context-dashboard/pull/81)、[`#75`](https://github.com/wycocoyu/agy-context-dashboard/pull/75)、[`#74`](https://github.com/wycocoyu/agy-context-dashboard/pull/74)）：保留原版透明底栏与默认蓝调高命中样式，新增无遮罩悬浮设置面板（浅/深色模式、4 项底栏指标独立调色/还原默认、高命中配色切换）及缓存卡片双向同步开关，合入主输入框模型选择框防截断与极简收起模式、重做 Insights / 用量热力图及 Remote SSH 桥接兼容。桌面 App `2.35.0` macOS 实机已核验底栏透明样式、上下文圆环渐变与双端同步开关，三系统完整流水线由 Release CI 执行校验。
 
 2026-11-23 / **v1.0.0**（[`#60`](https://github.com/wycocoyu/agy-context-dashboard/issues/60)、[`#53`](https://github.com/wycocoyu/agy-context-dashboard/issues/53)、[`#57`](https://github.com/wycocoyu/agy-context-dashboard/issues/57)、[`#61`](https://github.com/wycocoyu/agy-context-dashboard/issues/61)）：上线底栏指标自定义（显隐开关、拖拽与 `↑`/`↓` 排序、Context 圆环三态标签及底部防锁死入口）、上下文轮次与 5 分类步数抽屉、Orchestrator Planner/Executor 拆分与双行 Swarm 名单筛选、用量图表细节与中文展示优化。支持桌面 App `2.34.0+` 与独立 IDE `0.9.x/1.0.x` 保持兼容，不改变宿主权限与凭据机制。
@@ -30,7 +32,7 @@ Python 3.10+ 仅用于生命周期，无 pip 依赖；后台使用宿主 Node，
 
 2026-11-17 / **v0.9.2**（[`#17`](https://github.com/wycocoyu/agy-context-dashboard/issues/17)、[`#18`](https://github.com/wycocoyu/agy-context-dashboard/pull/18)）：针对 **Antigravity 桌面 App 2.33.0+** 默认关闭渲染器远程调试端口并在无参启动时删除 `<profile>/DevToolsActivePort`、且常规 Dock/快捷方式及 `autoUpdater.quitAndInstall()` 自动更新重启会丢弃命令行参数的机制变化，在不修改受 `ElectronAsarIntegrity` 与 Hardened Runtime 保护的 `app.asar` 前提下新增：
 - 可选调试启动器生命周期：`python3 manage.py install --with-launcher`、`install-launcher`、`uninstall-launcher` 与 `launch [--relaunch]`（传入 `--remote-debugging-port=0 --remote-debugging-address=127.0.0.1`），生成 macOS `~/Applications/Antigravity (Debug).app`、Windows `%LOCALAPPDATA%\AntigravityPulse\Launch Antigravity (Debug).cmd`、Linux `~/.local/share/applications/antigravity-pulse-debug.desktop`；
-- `missing-debug-port` 精准诊断（`compat/runtime-ui.mjs`、`manage.py status` 与原生侧边栏面板），侧边栏（**＋ → Extensions → Antigrative Dashboard**）支持一键调试重开（等待旧主进程 PID 全部退出后再拉起）及 `autoRelaunchDebug` 开关（60 秒冷却防重入；`v0.9.2` 默认关闭，`v0.9.3` 起改为默认开启）。
+- `missing-debug-port` 精准诊断（`compat/runtime-ui.mjs`、`manage.py status` 与原生侧边栏面板），侧边栏（**＋ → Extensions → Antigravity Dashboard**）支持一键调试重开（等待旧主进程 PID 全部退出后再拉起）及 `autoRelaunchDebug` 开关（60 秒冷却防重入；`v0.9.2` 默认关闭，`v0.9.3` 起改为默认开启）。
 
 2026-11-16 / **v0.9.1**：合入上游 `v0.9.1` 更新（[`#14`](https://github.com/wycocoyu/agy-context-dashboard/issues/14)）：新增额度消耗速率预测与周期 Token 参考估算、`minimal` / `cat` 双样式速度卡片、用量弹窗「本机全部 / 当前账号」切换与未登录本地记账、多输入框多实例 + React Fiber 会话 ID 回退、宿主字体同步，以及完整 Antigravity IDE `2.6.0`（`agy --hub` + `jetski-frame` 嵌套 Webview）支持；同时完整保留 `v0.8.13`–`v0.8.16` 全部新模型识别、`language_server.native` 与 `agy 1.5.x` CLI 适配。
 
@@ -48,7 +50,7 @@ Python 3.10+ 仅用于生命周期，无 pip 依赖；后台使用宿主 Node，
 
 ## Antigravity 自带 IDE
 
-专用包为 `antigrative-dashboard-ide-1.0.0.vsix`，安装入口与桌面 App 独立。
+专用包为发布页的 `antigrative-dashboard-ide-<version>.vsix`，安装入口与桌面 App 独立。
 Windows 11 / IDE 2.5.5（VS Code base 1.107.0）与 IDE 2.6.0（`agy --hub` 及嵌套 Agent Webview）已支持并具备完整自动化覆盖；Linux/macOS 登录后的 IDE GUI 仍待实机验收。
 Linux/macOS 的 IDE 进程筛选、端口归属、安装打包和 Trusted Types 浏览器 fixture 纳入 CI；登录后的 IDE GUI 仍待实机验收。
 当前仅支持默认用户 profile；私有 Preact/DOM 或 RPC 变化可能需要适配，不能保证未来 IDE 版本无需维护。
@@ -58,8 +60,8 @@ Linux/macOS 的 IDE 进程筛选、端口归属、安装打包和 Trusted Types 
 
 ## 安装与自定义位置
 
-Windows：`python manage.py install` / `./install.ps1`（加 `--with-launcher` 一并创建调试启动器）。
-Linux/macOS：`python3 manage.py install` / `sh install.sh`（加 `--with-launcher` 一并创建调试启动器）。
+Windows：`python manage.py install` / `./install.ps1`（加 `--with-launcher` 一并创建调试启动器；源码或解压目录须位于 `~/.gemini/config/plugins/` 之外的独立目录）。
+Linux/macOS：`python3 manage.py install` / `sh install.sh`（加 `--with-launcher` 一并创建调试启动器；源码或解压目录须位于 `~/.gemini/config/plugins/` 之外的独立目录）。
 启停、状态、卸载与调试启动器管理同样使用 `python3 manage.py <action>`（`install-launcher`、`uninstall-launcher`、`launch [--relaunch]`、`uninstall` 会同时清理本插件创建的调试启动器），或 `sh uninstall.sh`。不要使用 sudo，否则会安装到错误用户目录。
 
 默认查找 Windows 用户安装目录、macOS `/Applications/Antigravity.app` 与 `~/Applications/Antigravity.app`、Linux `/opt/Antigravity`、`/opt/antigravity`、`/usr/share/antigravity`，以及 PATH 中启动器所在目录。
@@ -114,3 +116,11 @@ v0.6.1 子代理展示：在 `[data-testid="agent-input-box"]` 内定位唯一�
 只保存白名单统计、模型/状态，不保存正文、标题、邮箱、凭据、原始上下文或 token breakdown。账号未确认不加载其他账号数据，缺失旧元数据不能凭空重建。完整故障矩阵见 [ROBUSTNESS.md](docs/ROBUSTNESS.md)。
 
 v0.6.3 密度过渡：共享 desktop renderer 使用 Chromium Web Animations API 的 transform/opacity 过渡，只在完整统计与图标模式切换时创建视觉副本。连续调整宽度只更新安全裁剪范围，不重建动画；三图标模式恢复完整统计保留 12px 余量，减少临界抖动。宿主控件仍保留原布局和点击响应。Windows 本地验收已通过；Windows/Linux/macOS 的浏览器 fixture 纳入发布 CI，登录后的 Linux/macOS 实机 GUI 验收仍单独处理。
+
+## Teamwork 兼容验证（v0.8.1）
+
+English: the notes below are the verification record for the Teamwork compatibility behaviour described in [docs/FEATURES.md](docs/FEATURES.md).
+
+中英文六层嵌套浏览器夹具已覆盖用量入口重新挂载和上下文至用量窗口的语言同步。Windows 真实三级委派已检查独立统计、返回主对话与生成中截图；该宿主每层改变 URL、只渲染一个输入框，URL 不变和六层 DOM 场景仍属夹具覆盖。Linux/macOS 登录后界面检查仍待完成。
+
+English: six-level English/Chinese browser fixtures pass, including usage remount and context-to-usage language synchronization. Windows real three-level delegation was checked with independent metrics, return navigation and a generating-state screenshot; this host changed its URL at each level and rendered one composer. Same-URL/six-level DOM cases remain fixture coverage; signed-in Linux/macOS GUI checks are still pending.

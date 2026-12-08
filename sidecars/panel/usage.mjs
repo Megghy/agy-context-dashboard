@@ -4,7 +4,7 @@ import {readFile,writeFile,mkdir,rename,readdir,unlink,open,stat,lstat} from 'no
 import {join,dirname} from 'node:path';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {usageModelKey} from './context.mjs';
-import {tokenCount,requestCacheMetrics} from './metrics.mjs';
+import {tokenCount,requestCacheMetrics,seconds} from './metrics.mjs';
 import {platformPaths} from '../../compat/platform.mjs';
 import {discoverLocalConversations,conversationId} from './local-conversations.mjs';
 import {setImmediate as yieldToLiveRequests} from 'node:timers/promises';
@@ -15,6 +15,15 @@ const SUMMARY_TEMP=/^\.summary-(?:all-)?[a-f0-9-]{36}\.tmp(?:-journal)?$/i,SUMMA
 const hash=value=>createHash('sha256').update(value).digest('hex');
 export const LOCAL_SCOPE=hash('ag-pulse:local-unauthenticated');
 const keys=['uncached','cacheRead','cacheWrite','output'];
+const VALID_ROLES=new Set(['main','coordinator','worker','monitor','sidecar']);
+const OPT_KEYS=['responseOutput','thinkingOutput','duration','ttft','stepIndex','role'];
+const roundSec=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=86400?Math.round(value*10000)/10000:null;
+const validOptRow=r=>(r.responseOutput===undefined||r.responseOutput===null||Number.isSafeInteger(r.responseOutput)&&r.responseOutput>=0)
+  &&(r.thinkingOutput===undefined||r.thinkingOutput===null||Number.isSafeInteger(r.thinkingOutput)&&r.thinkingOutput>=0)
+  &&(r.stepIndex===undefined||r.stepIndex===null||Number.isSafeInteger(r.stepIndex)&&r.stepIndex>=0)
+  &&(r.duration===undefined||r.duration===null||typeof r.duration==='number'&&Number.isFinite(r.duration)&&r.duration>=0&&r.duration<=86400)
+  &&(r.ttft===undefined||r.ttft===null||typeof r.ttft==='number'&&Number.isFinite(r.ttft)&&r.ttft>=0&&r.ttft<=86400)
+  &&(r.role===undefined||r.role===null||typeof r.role==='string'&&VALID_ROLES.has(r.role));
 export function quotaModelFamily(value){
   const raw=String(value||'');
   const resolved=raw?usageModelKey(raw):'';
@@ -74,7 +83,7 @@ export function createUsageModelNormalizer(){
 }
 const stamp=value=>typeof value==='string'&&/^20\d\d-\d\d-\d\dT/.test(value)&&Number.isFinite(Date.parse(value))?Date.parse(value):null;
 const sum=r=>keys.reduce((n,k)=>n+(r[k]??0),0);
-function mergeUsageRow(row,old){const record={...row,at:row.at??old?.at??null,timeBasis:row.at===null&&old?.at!==null&&old?.at!==undefined?old.timeBasis:row.timeBasis};for(const key of keys)record[key]=row[key]??old?.[key]??null;return record;}
+function mergeUsageRow(row,old){const record={...old,...row,at:row.at??old?.at??null,timeBasis:row.at===null&&old?.at!==null&&old?.at!==undefined?old.timeBasis:row.timeBasis};for(const key of keys)record[key]=row[key]??old?.[key]??null;for(const key of OPT_KEYS){const val=row[key]??old?.[key];if(val!==undefined&&val!==null)record[key]=val;else delete record[key];}return record;}
 // Counts include an allowance for JS object and Map overhead, not just the
 // serialized projection. The original response and message text are never
 // retained by the live write queue.
@@ -111,12 +120,23 @@ async function readBounded(file,budget){
     return Buffer.concat(chunks,bytes).toString('utf8');
   }finally{await handle.close();}
 }
+const DATE_FORMATTERS=new Map();
+function dateFormatterFor(zone){
+  let fmt=DATE_FORMATTERS.get(zone);
+  if(fmt){DATE_FORMATTERS.delete(zone);DATE_FORMATTERS.set(zone,fmt);return fmt;}
+  fmt=new Intl.DateTimeFormat('en-CA',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit'});
+  DATE_FORMATTERS.set(zone,fmt);
+  while(DATE_FORMATTERS.size>32)DATE_FORMATTERS.delete(DATE_FORMATTERS.keys().next().value);
+  return fmt;
+}
 export function dateKey(time,zone='Asia/Shanghai'){
-  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(time);
+  const parts=dateFormatterFor(zone).formatToParts(time);
   const get=key=>parts.find(p=>p.type===key).value;return `${get('year')}-${get('month')}-${get('day')}`;
 }
-export function usageRecords(raw,conversationId,{maxRows=Infinity,maxBytes=Infinity}={}){
+export function usageRecords(raw,conversationId,{maxRows=Infinity,maxBytes=Infinity,role=null}={}){
   const trajectory=raw?.trajectory||{},rows=new Map(),steps=trajectory.steps||[];let bytes=0;
+  const meta=raw?.trajectoryMetadata||trajectory?.trajectoryMetadata||null;
+  const effectiveRole=typeof role==='string'&&VALID_ROLES.has(role)?role:(meta?.sourceMetadata?.sidecar?'sidecar':(meta?.parentConversationId||meta?.subagentSpec||Number(meta?.nestingDepth)>0)?'worker':null);
   for(const [index,g] of (trajectory.generatorMetadata||[]).entries()){
     const chat=g.chatModel,u=chat?.usage;if(!u)continue;
     const output=tokenCount(u.outputTokens),cache=requestCacheMetrics(u);
@@ -130,9 +150,21 @@ export function usageRecords(raw,conversationId,{maxRows=Infinity,maxBytes=Infin
     const at=stamp(chat.chatStartMetadata?.createdAt)??(times.length?Math.min(...times):null);
     const identity=u.responseId?`response:${u.apiProvider||''}:${u.responseId}`:u.messageId?`message:${u.apiProvider||''}:${u.messageId}`:
       `fallback:${conversationId}:${JSON.stringify(g.stepIndices||[index])}:${at??'undated'}`;
+    const responseOutput=tokenCount(u.responseOutputTokens);
+    const thinkingOutput=tokenCount(u.thinkingOutputTokens);
+    const duration=roundSec(seconds(chat.streamingDuration));
+    const ttft=roundSec(seconds(chat.timeToFirstToken));
+    const stepIndex=Array.isArray(g.stepIndices)?(g.stepIndices.find(i=>Number.isSafeInteger(i)&&i>=0)??null):null;
     const row={id:hash(identity),at,model:cleanModel(chat.modelDisplayName||chat.responseModel||u.model||chat.model),
       uncached,cacheRead:read,cacheWrite:write,output,partial:uncached===null||read===null||write===null||output===null,
-      timeBasis:stamp(chat.chatStartMetadata?.createdAt)!==null?'request-start':at!==null?'planner-created':'unknown'};
+      timeBasis:stamp(chat.chatStartMetadata?.createdAt)!==null?'request-start':at!==null?'planner-created':'unknown',
+      ...(responseOutput!==null?{responseOutput}:{}),
+      ...(thinkingOutput!==null?{thinkingOutput}:{}),
+      ...(duration!==null?{duration}:{}),
+      ...(ttft!==null?{ttft}:{}),
+      ...(stepIndex!==null?{stepIndex}:{}),
+      ...(effectiveRole?{role:effectiveRole}:{}),
+    };
     const old=rows.get(row.id);
     if(!old||sum(row)>sum(old)){
       if(maxRows!==Infinity||maxBytes!==Infinity){
@@ -146,14 +178,29 @@ export function usageRecords(raw,conversationId,{maxRows=Infinity,maxBytes=Infin
   return [...rows.values()];
 }
 const validRow=r=>r&&HASH.test(r.id)&&typeof r.model==='string'&&r.model.length<=120&&
-  (r.at===null||Number.isSafeInteger(r.at)&&r.at>=0)&&keys.every(k=>r[k]===null||Number.isSafeInteger(r[k])&&r[k]>=0);
+  (r.at===null||Number.isSafeInteger(r.at)&&r.at>=0)&&keys.every(k=>r[k]===null||Number.isSafeInteger(r[k])&&r[k]>=0)&&validOptRow(r);
+const MAX_SUMMARY_CACHES=8,MAX_SUMMARY_RETRIES=16;
 export class UsageLedger{
   constructor(directory=join(platformPaths().data,'usage-v1'),{timeZone='Asia/Shanghai',source='desktop-local'}={}){this.directory=directory;this.timeZone=timeZone;this.source=source;}
   _gate=Promise.resolve();_barrier=Promise.resolve();_writes=new Set();_files=new Map();usageWrites=new Map();revision=0;_cache=null;caches=new Map();diskSummaryPending=null;_diskSummaryRetry=null;diskSummaryRetries=new Map();jsonSummaryPending=new Map();_sweptSummaryDirs=new Set();
   get cache(){return this._cache;}
-  set cache(value){this._cache=value;if(!value)this.caches.clear();else if(value.key)this.caches.set(value.key,value);}
+  set cache(value){this._cache=value;if(!value)this.caches.clear();else if(value.key)this.putCache(value.key,value);}
   get diskSummaryRetry(){return this._diskSummaryRetry;}
-  set diskSummaryRetry(value){this._diskSummaryRetry=value;if(!value)this.diskSummaryRetries.clear();else if(value.key)this.diskSummaryRetries.set(value.key,value);}
+  set diskSummaryRetry(value){this._diskSummaryRetry=value;if(!value)this.diskSummaryRetries.clear();else if(value.key)this.putDiskRetry(value.key,value);}
+  putCache(cacheKey,entry){
+    const sep=cacheKey.indexOf(':'),prefix=sep>=0?cacheKey.slice(0,sep+1):null;
+    for(const existing of [...this.caches.keys()])if(existing===cacheKey||(prefix!==null&&existing.startsWith(prefix)))this.caches.delete(existing);
+    this.caches.set(cacheKey,entry);
+    while(this.caches.size>MAX_SUMMARY_CACHES)this.caches.delete(this.caches.keys().next().value);
+    this._cache=entry;
+  }
+  putDiskRetry(cacheKey,retryEntry){
+    const sep=cacheKey.indexOf(':'),prefix=sep>=0?cacheKey.slice(0,sep+1):null;
+    for(const existing of [...this.diskSummaryRetries.keys()])if(existing===cacheKey||(prefix!==null&&existing.startsWith(prefix)))this.diskSummaryRetries.delete(existing);
+    this.diskSummaryRetries.set(cacheKey,retryEntry);
+    while(this.diskSummaryRetries.size>MAX_SUMMARY_RETRIES)this.diskSummaryRetries.delete(this.diskSummaryRetries.keys().next().value);
+    this._diskSummaryRetry=retryEntry;
+  }
   beginUsageWrite(scope){this.usageWrites.set(scope,(this.usageWrites.get(scope)||0)+1);}
   endUsageWrite(scope){const n=(this.usageWrites.get(scope)||0)-1;if(n>0)this.usageWrites.set(scope,n);else this.usageWrites.delete(scope);}
   // Public queue remains a snapshot barrier for all outstanding writes. Its
@@ -211,9 +258,9 @@ export class UsageLedger{
     // Otherwise a later disk import could overtake this older observation.
     return this.ingestMemory(scope,id,raw,options);
   }
-  ingestMemory(scope,id,raw,{isCurrent=()=>true}={}){
+  ingestMemory(scope,id,raw,{isCurrent=()=>true,role=null}={}){
     if(!scope)return Promise.resolve();
-    return this.ingestRows(scope,id,usageRecords(raw,id),{isCurrent});
+    return this.ingestRows(scope,id,usageRecords(raw,id,{role}),{isCurrent});
   }
   ingestRows(scope,id,rows,{isCurrent=()=>true}={}){
     if(!scope)return Promise.resolve();
@@ -312,14 +359,14 @@ export class UsageLedger{
       const {quotaWindowCounts,...value}=raw;
       if(quotaWindowCounts)Object.defineProperty(value,'_quotaWindowCounts',{value:quotaWindowCounts,enumerable:false,configurable:true});
       const entry={key:cacheKey,revision:scanRevision,at:now,value};
-      if(this.revision===scanRevision){this._cache=entry;this.caches.set(cacheKey,entry);this._diskSummaryRetry=null;this.diskSummaryRetries.delete(cacheKey);}
+      if(this.revision===scanRevision){this.putCache(cacheKey,entry);this._diskSummaryRetry=null;this.diskSummaryRetries.delete(cacheKey);}
       else {
         const existing=this.caches.get(cacheKey);
-        if(!existing||existing.revision<=scanRevision){this._cache=entry;this.caches.set(cacheKey,entry);}
+        if(!existing||existing.revision<=scanRevision){this.putCache(cacheKey,entry);}
         const retryEntry={key:cacheKey,at:Date.now()+30000};
-        this._diskSummaryRetry=retryEntry;this.diskSummaryRetries.set(cacheKey,retryEntry);
+        this.putDiskRetry(cacheKey,retryEntry);
       }
-    }).catch(()=>{if(isCurrent()===true){this.diskSummaryError=true;const retryEntry={key:cacheKey,at:Date.now()+30000};this._diskSummaryRetry=retryEntry;this.diskSummaryRetries.set(cacheKey,retryEntry);}}).finally(async()=>{for(const suffix of ['', '-journal'])await unlink(staging+suffix).catch(()=>{});this.diskSummaryPending=null;});
+    }).catch(()=>{if(isCurrent()===true){this.diskSummaryError=true;const retryEntry={key:cacheKey,at:Date.now()+30000};this.putDiskRetry(cacheKey,retryEntry);}}).finally(async()=>{for(const suffix of ['', '-journal'])await unlink(staging+suffix).catch(()=>{});this.diskSummaryPending=null;});
   }
   async listAccountBuckets(){
     let names=[];try{names=await readdir(this.directory);}catch(e){if(e.code==='ENOENT')return [];throw e;}
@@ -431,8 +478,71 @@ export class UsageLedger{
     const value=await scan;
     if(!isCurrent())return null;
     const stillWriting=allBuckets?this.usageWrites.size>0:Boolean(this.usageWrites.get(scope));
-    if(this.revision===scanRevision&&!stillWriting){const entry={key:cacheKey,revision:scanRevision,at:now,value};this._cache=entry;this.caches.set(cacheKey,entry);return finalize(value);}
+    if(this.revision===scanRevision&&!stillWriting){const entry={key:cacheKey,revision:scanRevision,at:now,value};this.putCache(cacheKey,entry);return finalize(value);}
     return {...finalize(value),summaryStale:true};
+  }
+  async queryRequests(scope,{conversationId=null,model='',role='all',page=1,pageSize=50,convRoles=null,isCurrent=()=>true}={}){
+    const allBuckets=scope==='all';
+    if(!scope||(!allBuckets&&!HASH.test(scope)))return {total:0,page:1,pageSize:50,totalPages:1,models:[],rows:[],unreadableFiles:0};
+    const safePageSize=Math.max(10,Math.min(100,Number.isInteger(pageSize)?pageSize:50));
+    const safePage=Math.max(1,Number.isInteger(page)?page:1);
+    const convHash=typeof conversationId==='string'&&GUID.test(conversationId)?hash(conversationId.toLowerCase()):null;
+    const normModel=typeof model==='string'&&model.trim()?cleanModel(model.trim()):'';
+    const normRole=['all','main','worker'].includes(role)?role:'all';
+    const roleMap=convRoles&&typeof convRoles==='object'?convRoles:null;
+    const roleSig=normRole!=='all'&&roleMap?hash(JSON.stringify(roleMap)):'';
+    this.requestCaches??=new Map();
+    const cacheKey=JSON.stringify([scope,this.revision,convHash,normModel,normRole,roleSig,safePage,safePageSize]);
+    const hit=this.requestCaches.get(cacheKey);
+    if(hit){this.requestCaches.delete(cacheKey);this.requestCaches.set(cacheKey,hit);return hit;}
+    const bucketNames=allBuckets?await this.listAccountBuckets():[scope];
+    if(!isCurrent())return null;
+    if(!bucketNames.length)return {total:0,page:1,pageSize:safePageSize,totalPages:1,models:[],rows:[],unreadableFiles:0};
+    // Single-conversation JSON-only fast path avoids spawning a worker.
+    if(convHash){
+      let hasSqlite=false;const jsonPaths=[];
+      for(const b of bucketNames){
+        const sq=join(this.directory,b,convHash+'.sqlite'),js=join(this.directory,b,convHash+'.json');
+        try{if((await stat(sq)).isFile()){hasSqlite=true;break;}}catch{}
+        try{if((await stat(js)).isFile())jsonPaths.push({dir:b,file:js});}catch{}
+      }
+      if(!hasSqlite){
+        const seen=new Map();let unreadable=0;
+        for(const item of jsonPaths){
+          try{
+            const rec=JSON.parse(await this.readSummaryRecord(item.file));
+            if(rec.schema!==1||rec.account!==item.dir||!Array.isArray(rec.records)||!rec.records.every(validRow))throw Error('Invalid ledger');
+            for(const r of rec.records){const prev=seen.get(r.id);seen.set(r.id,{...(prev?mergeUsageRow(r,prev):r),convHash});}
+          }catch{unreadable++;}
+        }
+        const normalize=createUsageModelNormalizer(),modelsSet=new Set(),matched=[];
+        for(const r of seen.values()){
+          const m=normalize(r.model);modelsSet.add(m);
+          if(normModel&&m!==normModel)continue;
+          const effRole=r.role||(roleMap&&typeof roleMap[convHash]==='string'?roleMap[convHash]:null);
+          if(normRole==='main'&&effRole!=='main'&&effRole!=='coordinator')continue;
+          if(normRole==='worker'&&effRole!=='worker'&&effRole!=='monitor'&&effRole!=='sidecar')continue;
+          matched.push({...r,model:m});
+        }
+        matched.sort((a,b)=>{
+          const an=a.at===null?1:0,bn=b.at===null?1:0;if(an!==bn)return an-bn;
+          if((b.at??0)!==(a.at??0))return (b.at??0)-(a.at??0);
+          return b.id.localeCompare(a.id);
+        });
+        const total=matched.length,totalPages=Math.max(1,Math.ceil(total/safePageSize)),clampedPage=Math.min(safePage,totalPages);
+        const start=(clampedPage-1)*safePageSize;
+        const result={total,page:clampedPage,pageSize:safePageSize,totalPages,models:[...modelsSet].sort().slice(0,256),rows:matched.slice(start,start+safePageSize),unreadableFiles:unreadable};
+        this.requestCaches.set(cacheKey,result);while(this.requestCaches.size>8)this.requestCaches.delete(this.requestCaches.keys().next().value);
+        return result;
+      }
+    }
+    const staging=allBuckets?join(this.directory,'.reqs-all-'+randomUUID()+'.tmp'):join(this.directory,scope,'.reqs-'+randomUUID()+'.tmp');
+    try{
+      const result=await this.diskJob({action:'requests',scope,directory:allBuckets?this.directory:join(this.directory,scope),buckets:allBuckets?bucketNames:null,conversationHash:convHash,model:normModel,role:normRole,convRoles:normRole!=='all'?roleMap:null,page:safePage,pageSize:safePageSize,staging},{isCurrent});
+      if(!result||!isCurrent())return null;
+      this.requestCaches.set(cacheKey,result);while(this.requestCaches.size>8)this.requestCaches.delete(this.requestCaches.keys().next().value);
+      return result;
+    }finally{for(const suffix of ['','-journal'])await unlink(staging+suffix).catch(()=>{});}
   }
 }
 export function weekStart(date){const d=new Date(date+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-((d.getUTCDay()+6)%7));return d.toISOString().slice(0,10);}
@@ -495,7 +605,7 @@ export class DesktopUsage{
     if(this.disposed||!this.owns()||scope!==this.writeScope()||!guardActive(guard))return {deferred:true};
     try{
       this.ledger.file(scope,id);id=id.toLowerCase();this.rememberDelegates(scope,id,raw);
-      const rows=usageRecords(raw,id,{maxRows:this.liveMaxRows,maxBytes:this.liveMaxBytes});if(!rows.length&&!rows.overflow)return {deferred:true};
+      const rows=usageRecords(raw,id,{maxRows:this.liveMaxRows,maxBytes:this.liveMaxBytes,role:options.role||null});if(!rows.length&&!rows.overflow)return {deferred:true};
       const key=scope+':'+id;let state=this.liveStates.get(key);
       if(!state){
         if(this.liveStates.size+this.liveOrphans.size>=this.liveMaxConversations){this.queueLiveRecovery(scope,id,epoch,guardKey,guard);return {deferred:true};}

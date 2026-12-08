@@ -1,5 +1,5 @@
 {
-  "name": "antigravity-pulse-panel",
+  "name": "agy-context-dashboard-panel",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,5 +9,5 @@
   "engines": {
     "node": ">=20"
   },
-  "version": "1.0.12"
+  "version": "1.0.24"
 }

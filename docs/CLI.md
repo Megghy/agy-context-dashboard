@@ -30,9 +30,12 @@ An independent language choice can be saved in the command:
 python manage.py install-cli --language zh-CN
 python manage.py install-cli --language zh-TW
 python manage.py install-cli --language en
+python manage.py install-cli --show-model --hide-claude
 ```
 
-Without `--language`, every invocation reads the desktop plugin's persisted `AntigravityPulse/preferences.json`, falling back to English. `--node /absolute/path/to/node` overrides Node on PATH. Reinstall upgrades the code while retaining the original status line for restoration. Unrelated CLI settings are preserved. Shell invocation is tested with spaces, Chinese characters and ampersands. Windows uses a quote-free PowerShell encoded invocation to survive agy's Go/CMD command transport, sets UTF-8 for redirected input/output, and quotes paths as literal strings. This adds a short PowerShell startup per refresh; it avoids CMD percent/delayed expansion. Encoding is for transport, not encryption, and contains only executable/script paths and the language option.
+`--show-model` and `--hide-claude` can also be passed with `python manage.py install --with-cli`.
+
+Without `--language`, every invocation reads the desktop plugin's persisted `AntigravityPulse/preferences.json`, falling back to English. `--node /absolute/path/to/node` overrides Node on PATH. Reinstall upgrades the code while retaining the original status line for restoration. Unrelated CLI settings are preserved. Shell invocation is tested with spaces, Chinese characters and ampersands. Windows uses a quote-free PowerShell encoded invocation to survive agy's Go/CMD command transport, sets UTF-8 for redirected input/output, and quotes paths as literal strings. This adds a short PowerShell startup per refresh; it avoids CMD percent/delayed expansion. Encoding is for transport, not encryption, and contains only executable/script paths and the configured options.
 
 ### Display and semantics
 
@@ -46,7 +49,7 @@ Without `--language`, every invocation reads the desktop plugin's persisted `Ant
 
 Missing is `--`; zero stays zero. Context compaction can lower the percentage. The first row prioritizes context occupancy and cache percentage with bold cyan/purple values, then agent state if it fits. Known `Gemini`, `Argon` (`gemini-argon-wtu-weekly` / `gemini-argon-*`), and `Claude` (`3p-5h` / `3p-weekly`) quota groups each occupy a separate row, placing 5h and weekly windows together. The active model family appears first (with `Orchestrator (Argon)` / `Gemini 4 Argon` falling back to `Gemini` when an account has no separate Argon bucket); unknown bucket IDs keep their supplied identity. Remaining quota numbers and bars are green at 70% or above, yellow from 30% up to (but not including) 70%, red below 30%. Red quotas also have a textual `!` so alerts survive monochrome display. Context turns amber at 60%, red at 90%, with `!` at 90%.
 
-Normal output displays up to three known quota rows (`Gemini`, `Argon`, `Claude`), plus wider progress bars with muted empty tracks where room permits. Countdown text is secondary (`↻` means reset). The layout drops countdowns, bars and secondary read counts before truncating narrow rows. Additional quota buckets beyond the visible cap are indicated with an ellipsis/count (`… +N`). The native CLI header already shows the model; the custom status line avoids repeating it, while `--details` adds a line for normalized model/effort, capacity, current input/output/cache creation counts, and an optional `Subagents` summary when `subagents[]` is supplied. `--json` also exposes sanitized `subagents[]` (`name`, `role`, `model`, `status`). `--width 55` previews a narrow terminal.
+Normal output displays up to three known quota rows (`Gemini`, `Argon`, `Claude`), plus wider progress bars with muted empty tracks where room permits. Countdown text is secondary (`↻` means reset). The layout drops countdowns, bars and secondary read counts before truncating narrow rows. Additional quota buckets beyond the visible cap are indicated with an ellipsis/count (`… +N`). The native CLI header already shows the model; the custom status line avoids repeating it by default. On narrow mobile terminals (40–55 columns) where custom `statusLine` replaces `agy`'s built-in model footer, pass `--show-model` to display the active model on the top line (skipped automatically when `--details` is active to avoid duplication; when the main row cannot fit the agent state, the state moves to `<model> · <state>` on the model line). Pass `--hide-claude` to omit the known `Claude` (`3p-5h` / `3p-weekly`) quota row while keeping `Gemini`, `Argon` and any unknown buckets. `--details` adds a line for normalized model/effort, capacity, current input/output/cache creation counts, and an optional `Subagents` summary when `subagents[]` is supplied. `--json` also exposes sanitized `subagents[]` (`name`, `role`, `model`, `status`). `--width 55` previews a narrow terminal, and stdin JSON payloads are accepted up to `4 MB` so long sessions with many `subagents` do not fail input size checks.
 
 Only foreground ANSI colors and text weights are set, allowing light/dark terminal backgrounds. `--no-color`, `NO_COLOR` and `TERM=dumb` disable colors. Automation shells commonly set the last two; a real terminal must not inherit those flags if color is wanted. No system environment variables are changed by installation. Chinese/emoji/grapheme cell widths are handled when truncating labels.
 
@@ -97,12 +100,14 @@ python manage.py install-cli
 # 或单独固定中文
 python manage.py install-cli --language zh-CN
 python manage.py install-cli --language zh-TW
+# 也可在安装或同步时固定 --show-model / --hide-claude（同样适用于 install --with-cli）
+python manage.py install-cli --show-model --hide-claude
 python manage.py status-cli
 ```
 
 重新打开 `agy` 后，第一行突出上下文占用和缓存率（青色/紫色加粗），读取量作为辅助，状态显示在末尾。`Gemini`、`Argon`（`gemini-argon-wtu-weekly` / `gemini-argon-*`）与 `Claude`（`3p-5h` / `3p-weekly`）额度各占一行，同行排列 5h 与周额度；当前模型所属组优先展示（当账号没有独立 Argon 额度桶时，`Orchestrator (Argon)` 与 `Gemini 4 Argon` 自动回退置顶 `Gemini`）。额度数字与进度条统一按剩余量变色：≥70% 绿色、30%≤剩余<70% 黄色、<30% 红色；红色额度附 `!`。上下文不低于 60% 变黄、不低于 90% 变红并附 `!`。进度条辅助扫读，`↻` 表示重置倒计时，作为次要文字显示。
 
-窄窗口先隐藏倒计时与进度条，再截断；默认最多展示 3 个已识别额度组，超出部分以 `… +N` 提示。模型名称由宿主顶部提供，插件不重复占一行。`--details` 附加显示规范化后的模型/推理档位、容量、当前输入/输出/缓存写入量，并在输入包含 `subagents[]` 时追加脱敏后的子代理状态摘要；`--json` 同样输出脱敏后的 `subagents[]`。`--width 55` 预览窄窗口。只设置前景色和字重，兼容深浅终端背景；`--no-color`、`NO_COLOR` 或 `TERM=dumb` 可关闭颜色。自动化运行环境可能自带这些标志；想看到彩色时，启动 CLI 的真实终端应避免继承这些标志。安装不会修改系统环境变量。
+窄窗口先隐藏倒计时与进度条，再截断；默认最多展示 3 个已识别额度组，超出部分以 `… +N` 提示。模型名称默认由宿主顶部提供，插件不重复占一行；在手机 SSH 等 40 至 55 列窄终端上，可传 `--show-model` 在顶行显示当前模型（已启用 `--details` 时自动跳过以避免重复；主指标行放不下状态时，状态会自动移至模型行右侧显示为 `<模型> · <状态>`）。传入 `--hide-claude` 可隐藏已知 `Claude`（`3p-5h` / `3p-weekly`）额度行，同时保留 `Gemini`、`Argon` 及未来未知桶。stdin JSON 上限为 `4 MB`，避免包含大量子代理的长会话超限报错。`--details` 附加显示规范化后的模型/推理档位、容量、当前输入/输出/缓存写入量，并在输入包含 `subagents[]` 时追加脱敏后的子代理状态摘要；`--json` 同样输出脱敏后的 `subagents[]`。`--width 55` 预览窄窗口。只设置前景色和字重，兼容深浅终端背景；`--no-color`、`NO_COLOR` 或 `TERM=dumb` 可关闭颜色。自动化运行环境可能自带这些标志；想看到彩色时，启动 CLI 的真实终端应避免继承这些标志。安装不会修改系统环境变量。
 
 `3p` 共享额度统一使用 **`Claude`** 赤陶红标签（**#DA7756**），`Gemini` 使用青色（`36`），`Argon` 使用蓝色（`34`）；精确 RGB 颜色需要真彩色终端支持。额度数字和条形继续按剩余量绿、黄、红分档。
 

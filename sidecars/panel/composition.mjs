@@ -14,19 +14,28 @@ const HOST_GROUP_IDS = new Map([
   ['mcp tools', 'mcpTools'],
   ['TOKEN_TYPE_SUBAGENTS', 'subagents'],
   ['subagents', 'subagents'],
+  ['TOKEN_TYPE_SUBAGENT_NOTIFICATIONS', 'subagentNotifications'],
+  ['subagent notifications', 'subagentNotifications'],
   ['TOKEN_TYPE_SKILLS', 'skills'],
   ['skills', 'skills'],
   ['TOKEN_TYPE_PLUGINS', 'plugins'],
   ['plugins', 'plugins'],
   ['TOKEN_TYPE_RULES', 'rules'],
   ['rules', 'rules'],
+  ['TOKEN_TYPE_SYSTEM_TOOLS', 'systemTools'],
+  ['system tools', 'systemTools'],
   ['TOKEN_TYPE_TOOLS', 'tools'],
   ['tools', 'tools'],
   ['TOKEN_TYPE_CHAT_MESSAGES', 'chatMessages'],
   ['chat messages', 'chatMessages'],
+  ['TOKEN_TYPE_COMPACTION_SUMMARY', 'compactionSummary'],
+  ['compaction summary', 'compactionSummary'],
 ]);
 
-const HOST_GROUP_ORDER = ['systemPrompt', 'mcpTools', 'subagents', 'skills', 'plugins', 'rules', 'tools', 'chatMessages'];
+const HOST_GROUP_ORDER = [
+  'systemPrompt', 'mcpTools', 'subagents', 'subagentNotifications',
+  'skills', 'plugins', 'rules', 'systemTools', 'tools', 'chatMessages', 'compactionSummary',
+];
 
 function sanitizeDrilldownChildren(items, depth = 0) {
   if (!Array.isArray(items) || depth > 2) return [];

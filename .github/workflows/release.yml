@@ -2,6 +2,7 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -47,6 +48,7 @@ jobs:
       - run: python manage.py package
       - run: python ide/package.py
   release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [verify, host-resources]
     runs-on: windows-latest
     steps:

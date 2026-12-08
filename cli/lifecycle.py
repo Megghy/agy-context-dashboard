@@ -92,12 +92,19 @@ def locked(base):
         lock.unlink()
 
 
-def command(node, script, language=None, platform=None):
+def command(node, script, language=None, platform=None, hide_claude=False, show_model=False):
     platform = platform or os.sys.platform
     values = [str(node), str(script)]
+    if language and language not in ('en', 'zh-CN', 'zh-TW'):
+        raise RuntimeError('Language must be en, zh-CN or zh-TW.')
+    flags = []
+    if language:
+        flags.extend(['--language', language])
+    if hide_claude:
+        flags.append('--hide-claude')
+    if show_model:
+        flags.append('--show-model')
     if platform == 'win32':
-        if language and language not in ('en', 'zh-CN', 'zh-TW'):
-            raise RuntimeError('Language must be en, zh-CN or zh-TW.')
         if any(any(char in value for char in '\r\n\x00') for value in values):
             raise RuntimeError('Node/home path contains unsupported control characters.')
         # agy's Go cmd.exe runner escapes quotes in a multi-argument command.
@@ -105,19 +112,16 @@ def command(node, script, language=None, platform=None):
         # percent/delayed expansion. Paths remain literal PowerShell strings.
         literal = lambda value: "'" + value.replace("'", "''") + "'"
         invocation = ' & ' + ' '.join(literal(value) for value in values)
-        if language:
-            invocation += ' --language ' + language
+        if flags:
+            invocation += ' ' + ' '.join(flags)
         script = ('[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); '
                   '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);'
                   + invocation + '; exit $LASTEXITCODE')
         encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
         return 'powershell.exe -NoProfile -NonInteractive -EncodedCommand ' + encoded
-    else:
-        result = ' '.join(shlex.quote(value) for value in values)
-    if language:
-        if language not in ('en', 'zh-CN', 'zh-TW'):
-            raise RuntimeError('Language must be en, zh-CN or zh-TW.')
-        result += ' --language ' + language
+    result = ' '.join(shlex.quote(value) for value in values)
+    if flags:
+        result += ' ' + ' '.join(flags)
     return result
 
 
@@ -141,10 +145,10 @@ def owns(current, state):
             and current['command'] in state.get('commands', [state.get('command')]))
 
 
-def install(source, home, node=None, language=None):
+def install(source, home, node=None, language=None, hide_claude=False, show_model=False):
     node = node_path(node)
     base, settings, root, backup = paths(home)
-    installed_command = command(node, root / 'cli' / 'statusline.mjs', language)
+    installed_command = command(node, root / 'cli' / 'statusline.mjs', language, hide_claude=hide_claude, show_model=show_model)
     with locked(base):
         regular(settings)
         regular(backup)

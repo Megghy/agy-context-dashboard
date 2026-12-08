@@ -1,4 +1,4 @@
-import { percent, rate, count, smallCount, elapsed, countdown, resetDate } from './format.mjs';
+import { percent, rate, count, smallCount, elapsed, countdown, resetDate, apportionContextCells, adjustCompositionWidths, extractTopContextItems, buildContextReport, compositionDrilldownItems, buildHandoffSkillPrompt } from './format.mjs';
 import { createI18n } from './i18n.js';
 import { createTheme } from './theme.js';
 import { createContextLimit } from './context-limit.js';
@@ -23,31 +23,48 @@ const compact=n=>{if(typeof n!=='number'||!Number.isFinite(n))return '—';for(c
 const tokUnit=n=>n===1?'tok':'toks';
 const compactDetail=n=>{if(typeof n!=='number'||!Number.isFinite(n))return '—';for(const [base,suffix,nextBase,nextSuffix]of [[1e12,'T',0,''],[1e9,'B',1e12,'T'],[1e6,'M',1e9,'B'],[1e3,'K',1e6,'M']])if(n>=base){const scaled=n/base,rounded=Number(scaled.toFixed(scaled<10?2:1));return nextBase&&rounded*base>=nextBase?`1${nextSuffix}`:`${rounded}${suffix}`;}return String(n);};
 const formatUsd=n=>{if(typeof n!=='number'||!Number.isFinite(n)||n<0)return '—';if(n>0&&n<0.01)return '<$0.01';if(n>=100)return `$${n.toFixed(0)}`;return `$${n.toFixed(2)}`;};
+const formatReqUsd=n=>{if(typeof n!=='number'||!Number.isFinite(n)||n<0)return '—';if(n===0)return '$0.0000';if(n>=10)return `$${n.toFixed(2)}`;if(n>=1)return `$${n.toFixed(3)}`;return `$${n.toFixed(4)}`;};
 const chips = [...document.querySelectorAll('[data-card]')];
 const viewTabs = [...document.querySelectorAll('[data-panel-view]')];
 let snapshot = null, selectedGroup = null, group = null, autoGroupId = null, lastModelSig = null;
-let pending = false, timer = null, serverOffset = 0, lastExpiredRefresh = 0;
+let pending = false, timer = null, countdownTimer = null, pageHidden = false, serverOffset = 0, lastExpiredRefresh = 0;
 let panelView='session',selectedCard='speed',cardMotion=null;
-let inspectedConversationId=null,lastContextDetailAt=0;
+const _initialInspectParam = (() => {
+  try {
+    const raw = new URLSearchParams(window.location.search).get('inspect');
+    return raw && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw) ? raw.toLowerCase() : null;
+  } catch { return null; }
+})();
+let inspectedConversationId=_initialInspectParam,lastContextDetailAt=0;
 let refreshEpoch=0,inFlightRefreshEpoch=-1,inFlightNeedDetail=false,inFlightUsageSync=false,queuedRefresh=false,queuedRefreshForce=false,queuedRefreshUsageSync=false;
 let insightsEpoch=0,queuedInsights=false,queuedInsightsForce=false;
 let auditEpoch=0,scopeRequestEpoch=0,didInitialUsageSync=false,didSyncUsageScope=false,usageGuideDismissed=false;
-let compositionView='bar',trendMode='total',tokenBaseExpanded=false,stepsDrawerOpen=false,swarmRosterFilter='active';
+const PANEL_COMPOSITION_VIEWS=['pie','bar','list','map'];
+const storedPanelCompositionView=localGet('ag-pulse-panel-composition-view');
+let compositionView=PANEL_COMPOSITION_VIEWS.includes(storedPanelCompositionView)?storedPanelCompositionView:'pie',trendMode='total',tokenBaseExpanded=false,stepsDrawerOpen=false,swarmRosterFilter='active',quotaBarMode=localGet('ag-pulse-quota-bar-mode')==='used'?'used':'remaining';
+let panelPieReadoutState={summary:null,byId:new Map(),memberToBucket:new Map(),bucketMembers:new Map()};
 const expandedDrilldownGroups=new Set(['Rules']);
 const expandedDrilldownMore=new Set();
 const expandedMcpServers=new Set();
 let auditOpen=false,auditTab='files',auditStepFilter='all',auditData=null,auditConvId=null,auditLoading=false,auditError=null,highlightedStepIndex=null;
-let insightsData=null,insightsLoading=false,insightsError=null,heatmapMetric='sessions',selectedHeatmapDate=null,insightsLoadedDate=null,insightsSearchTimer=null;
+let requestsEpoch=0,requestsData=null,requestsLoading=false,requestsError=null,requestsScope='session',requestsModel='',requestsRole='all',requestsPage=1,selectedRequestId=null;
+const INSIGHTS_SESSIONS_STEP=12;
+let insightsData=null,insightsLoading=false,insightsError=null,insightsSearchTimer=null,insightsSessionsLimit=INSIGHTS_SESSIONS_STEP;
 let refreshRequest=null,manualRequest=null;
 let relaunchBusy=false,relaunchStatusKey='',autoRelaunchState={busy:false,error:false,revision:-1,value:true};
 const host = window.sidecar;
 if (!host) document.body.classList.add('standalone');
 const transportFetch=(url,init)=>(host?.fetch?host.fetch.bind(host):fetch)(url,init);
 let usageDashboard=null;
+let handoffPref=null,handoffSkillPref=null;
 const syncUsageGuide=value=>{
   if(value?.usageGuideDismissed===true){
     usageGuideDismissed=true;
     usageDashboard?.syncGuideDismissed();
+  }
+  if(value&&typeof value==='object'){
+    handoffPref?.sync(value);
+    handoffSkillPref?.sync(value);
   }
 };
 const preferenceRequest=async(input)=>{
@@ -58,7 +75,7 @@ const preferenceRequest=async(input)=>{
   return saved;
 };
 const connectPreferences=()=>language.connectPreferences({read:()=>preferenceRequest(),write:preferenceRequest,
-  cache:value=>localSet('ag-pulse-language',value),changed:()=>{localize();render();renderInsightsView();renderAuditSection();updateCountdowns();usageDashboard?.renderIfVisible?.();}});
+  cache:value=>localSet('ag-pulse-language',value),changed:()=>{localize();render();renderRequestsView();renderInsightsView();renderAuditSection();updateCountdowns();usageDashboard?.renderIfVisible?.();}});
 let languagePicker=null;
 let preferences=connectPreferences();
 const speedStyle=language.connectSpeedStyle({initial:localGet('ag-pulse-speed-style'),cache:value=>localSet('ag-pulse-speed-style',value),write:preferenceRequest,
@@ -79,10 +96,22 @@ const barColorsPref=language.connectBarColors({initial:readBarColorsCache(),cach
   changed:()=>{themeController?.setBarColors?.(barColorsPref.colors);}});
 const themeModePref=language.connectThemeMode({initial:localGet('ag-pulse-theme-mode'),cache:value=>localSet('ag-pulse-theme-mode',value),write:preferenceRequest,
   changed:()=>{themeController?.setThemeMode?.(themeModePref.value);}});
+const panelThemePref=language.connectPanelTheme({initial:localGet('ag-pulse-panel-theme'),cache:value=>localSet('ag-pulse-panel-theme',value),write:preferenceRequest,
+  changed:()=>{themeController?.setPanelTheme?.(panelThemePref.value);renderAppearancePopover();}});
+const readPanelWallpaperCache=()=>{try{const raw=localGet('ag-pulse-panel-wallpaper');return raw?JSON.parse(raw):null;}catch{return null;}};
+const panelWallpaperPref=language.connectPanelWallpaper({initial:readPanelWallpaperCache(),cache:value=>localSet('ag-pulse-panel-wallpaper',JSON.stringify(value)),write:preferenceRequest,
+  changed:()=>{applyPanelWallpaper();renderAppearancePopover();}});
 themeController?.setThemeMode?.(themeModePref.value);
+themeController?.setPanelTheme?.(panelThemePref.value);
 themeController?.setBarColors?.(barColorsPref.colors);
 const usageScope=language.connectUsageScope({initial:localGet('ag-pulse-usage-scope'),cache:value=>localSet('ag-pulse-usage-scope',value),write:preferenceRequest,
   changed:()=>{usageDashboard?.renderIfVisible?.();}});
+const storedHandoffPref=localGet('ag-pulse-handoff');
+handoffPref=language.connectHandoff({initial:storedHandoffPref==='false'?false:storedHandoffPref==='true'?true:null,cache:value=>localSet('ag-pulse-handoff',value?'true':'false'),write:preferenceRequest,
+  changed:()=>{syncHandoffVisibility();}});
+const storedHandoffSkillPref=localGet('ag-pulse-handoff-skill');
+handoffSkillPref=language.connectHandoffSkill({initial:storedHandoffSkillPref==='false'?false:storedHandoffSkillPref==='true'?true:null,cache:value=>localSet('ag-pulse-handoff-skill',value?'true':'false'),write:preferenceRequest,
+  changed:()=>{syncHandoffVisibility();}});
 const usageFactory=typeof createUsageDashboard==='function'?createUsageDashboard:window.__agPulseUsageFactory;
 const usagePanelRoot=$('usage-panel-view');
 if(usageFactory&&usagePanelRoot){
@@ -91,7 +120,7 @@ if(usageFactory&&usagePanelRoot){
     language,
     hostLabel:'Antigravity',
     embedded:true,
-    showHeaderTabs:false,
+    showHeaderTabs:true,
     themeHost:document.documentElement,
     guideDismissed:usageGuideDismissed,
     onDismissGuide:async()=>{
@@ -100,7 +129,10 @@ if(usageFactory&&usagePanelRoot){
     },
     onLanguage:next=>preferences.choose(next),
     onRefresh:()=>refreshManually(true),
-    onTabChange:next=>showPanelView(next==='details'?'models':'activity',{fromUsageUi:true}),
+    onTabChange:()=>{
+      if(document.scrollingElement)document.scrollingElement.scrollTop=0;
+      else window.scrollTo?.(0,0);
+    },
     onScope:async next=>{
       didSyncUsageScope=true;
       const ticket=++scopeRequestEpoch,save=usageScope.choose(next);
@@ -123,7 +155,8 @@ if(usageFactory&&usagePanelRoot){
 }
 function applySpeedStyle(){
   document.documentElement.dataset.speedStyle=speedStyle.style;
-  $('speed-hero-icon')?.setAttribute('href',speedStyle.style==='cat'?'#gauge':'#pulse');
+  $('speed-hero-icon')?.setAttribute('href',speedStyle.style==='bolt'?'#bolt':'#pulse');
+  $('speed-tab-icon')?.setAttribute('href',speedStyle.style==='bolt'?'#bolt':'#gauge');
 }
 function activeConversationId(){
   return inspectedConversationId||host?.conversationId||null;
@@ -139,28 +172,46 @@ function setInspectedConversation(id){
 }
 
 function showPanelView(nextView,{fromUsageUi=false}={}){
-  if(!['session','activity','models','insights'].includes(nextView))return;
+  const requestedUsageTab=nextView==='activity'?'overview':nextView==='models'?'details':null;
+  const resolvedView=nextView==='activity'?'models':nextView;
+  if(!['session','sessions','requests','models','insights'].includes(resolvedView))return;
   const prevView=panelView;
-  panelView=nextView;
+  panelView=resolvedView;
   for(const tab of viewTabs){
-    const active=tab.dataset.panelView===nextView;
+    const active=tab.dataset.panelView===resolvedView;
     tab.setAttribute('aria-selected',String(active));
     tab.tabIndex=active?0:-1;
   }
-  const isSession=nextView==='session';
-  const isUsage=nextView==='activity'||nextView==='models';
-  const isInsights=nextView==='insights';
-  if(!isInsights)hideHeatmapTip();
+  const isSession=resolvedView==='session';
+  const isSessions=resolvedView==='sessions';
+  const isRequests=resolvedView==='requests';
+  const isUsage=resolvedView==='models';
+  const isInsights=resolvedView==='insights';
+  if(!isRequests)closeReqDropdowns(false);
+  if(!isUsage)usageDashboard?.closeMenus?.();
+  if(prevView!==resolvedView){
+    if(document.scrollingElement)document.scrollingElement.scrollTop=0;
+    else window.scrollTo?.(0,0);
+  }
+  hidden('session-usage-overview',!(isSession&&Boolean(snapshot?.usage)));
   hidden('session-status-strip',!isSession);
   hidden('session-card-stage',!isSession);
-  const wasUsage=prevView==='activity'||prevView==='models';
-  const targetUsageTab=nextView==='models'?'details':'overview';
+  hidden('sessions-view',!isSessions);
+  hidden('requests-view',!isRequests);
+  const wasUsage=prevView==='models';
+  const targetUsageTab=requestedUsageTab||'details';
   if(isUsage&&!wasUsage&&!fromUsageUi)usageDashboard?.setTab(targetUsageTab);
   hidden('usage-panel-view',!isUsage);
   hidden('insights-view',!isInsights);
-  if(isInsights){if(!insightsData&&!insightsLoading)void loadInsights(false);else renderInsightsView();return;}
+  if(isRequests){void loadRequestLogs(false);return;}
+  if(isInsights||isSessions){
+    if(isSessions){renderPanelLiveSessions();void refresh(false);}
+    if(!insightsData&&!insightsLoading)void loadInsights(false);
+    else renderInsightsView();
+    return;
+  }
   if(isUsage){
-    $('usage-panel-view')?.setAttribute('aria-labelledby',nextView==='models'?'view-models-tab':'view-activity-tab');
+    $('usage-panel-view')?.setAttribute('aria-labelledby','view-models-tab');
     if(wasUsage){if(!fromUsageUi)usageDashboard?.setTab(targetUsageTab);}
     else usageDashboard?.open(snapshot?.usage||null);
     const needSync=!didInitialUsageSync||!snapshot?.usage;
@@ -179,18 +230,36 @@ for(const tab of viewTabs){
   });
 }
 
-function showCard(name,animate=false) {
+function showCard(name,animate=false,{preserveScroll=false}={}) {
   const cards=['speed','cache','quota','context'];
   if(!cards.includes(name))return;
   const changed=selectedCard!==name;selectedCard=name;
   cardMotion?.cancel();cardMotion=null;
   for (const chip of chips){const selected=chip.dataset.card===name;chip.setAttribute('aria-selected',String(selected));chip.tabIndex=selected?0:-1;}
   for (const nameKey of cards) $(`${nameKey}-card`).hidden = name !== nameKey;
+  if(changed&&!preserveScroll){
+    const targetCard=$(`${name}-card`);
+    if(name==='speed'){
+      if(document.scrollingElement)document.scrollingElement.scrollTop=0;
+      else window.scrollTo?.(0,0);
+    }else if(targetCard?.scrollIntoView){
+      const stickyBottom=document.querySelector('.panel-sticky-head')?.getBoundingClientRect().bottom||0;
+      const rect=targetCard.getBoundingClientRect();
+      if(!(rect.top>=stickyBottom&&rect.bottom<=window.innerHeight)){
+        targetCard.scrollIntoView({behavior:animate&&!matchMedia('(prefers-reduced-motion: reduce)').matches?'smooth':'auto',block:'start'});
+      }
+    }
+  }
   if(changed&&animate&&!matchMedia('(prefers-reduced-motion: reduce)').matches)cardMotion=$(`${name}-card`).animate([{opacity:.6,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}],{duration:160,easing:'cubic-bezier(.23,1,.32,1)'});
   if(name==='context'&&changed){
     lastContextDetailAt=0;
     void refresh(false);
   }
+}
+for (const cardName of ['speed','cache','quota','context']) {
+  $(`${cardName}-card`)?.addEventListener('pointerdown', () => {
+    if (selectedCard !== cardName) showCard(cardName, false, { preserveScroll: true });
+  });
 }
 for (const chip of chips) {
   chip.addEventListener('click', event => showCard(chip.dataset.card,event.detail>0));
@@ -208,7 +277,7 @@ function localize(){
   for(const e of document.querySelectorAll('[data-i18n-placeholder]')){const value=t(e.dataset.i18nPlaceholder);if(e.getAttribute('placeholder')!==value)e.setAttribute('placeholder',value);}
   languagePicker?.update();$('language-toggle').dataset.saveFailed=String(preferences.error);if(preferences.error)$('language-toggle').title+=' · '+t('languageSaveFailed');
   for(const button of document.querySelectorAll('[data-speed-style-choice]')){
-    const value=button.dataset.speedStyleChoice,name=t(value==='cat'?'styleCat':'styleMinimal'),failed=speedStyle.error&&speedStyle.style===value;
+    const value=button.dataset.speedStyleChoice,name=t(value==='bolt'?'styleBolt':'styleMinimal'),failed=speedStyle.error&&speedStyle.style===value;
     button.setAttribute('aria-label',name);button.title=failed?`${name} · ${t('styleSaveFailed')}`:name;
     button.setAttribute('aria-pressed',String(speedStyle.style===value));button.dataset.saveFailed=String(failed);
   }
@@ -223,6 +292,258 @@ function localize(){
     hostI18nToggle.dataset.saveFailed=String(hostUiLocalization.error);
   }
   usageDashboard?.renderIfVisible?.();
+  syncHandoffVisibility();
+  renderAppearancePopover();
+}
+
+const PANEL_PRESET_META=[
+  {id:'host',key:'panelThemeHost',bg:'#2a2c2f',accent:'#85a8ff'},
+  {id:'tokyo-night',key:'panelThemeTokyoNight',bg:'#161822',accent:'#7aa2f7'},
+  {id:'catppuccin',key:'panelThemeCatppuccin',bg:'#1b1b2b',accent:'#cba6f7'},
+  {id:'nord',key:'panelThemeNord',bg:'#222731',accent:'#88c0d0'},
+  {id:'warm-paper',key:'panelThemeWarmPaper',bg:'#f5f0e6',accent:'#b45309'},
+  {id:'matcha',key:'panelThemeMatcha',bg:'#edf4ee',accent:'#2b7a4b'},
+];
+const PAPER_GRAIN_SVG='data:image/svg+xml;charset=utf-8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96"><g fill="#8892a4" fill-opacity="0.16"><circle cx="12" cy="14" r="1"/><circle cx="44" cy="26" r="1"/><circle cx="76" cy="18" r="1"/><circle cx="28" cy="54" r="1"/><circle cx="62" cy="64" r="1"/><circle cx="84" cy="82" r="1"/><circle cx="16" cy="84" r="1"/><circle cx="48" cy="90" r="1"/></g><path d="M0 48h96M48 0v96" stroke="#8892a4" stroke-opacity="0.06" stroke-width="1"/></svg>');
+const WALLPAPER_PRESET_CSS={
+  aurora:'radial-gradient(circle at 18% 14%, rgba(56,189,248,.58), transparent 48%), radial-gradient(circle at 86% 24%, rgba(167,139,250,.55), transparent 52%), radial-gradient(circle at 46% 86%, rgba(45,212,191,.45), transparent 55%), linear-gradient(160deg, #0f172a 0%, #1e1b4b 52%, #0f2933 100%)',
+  dawn:'radial-gradient(circle at 20% 18%, rgba(251,191,36,.52), transparent 52%), radial-gradient(circle at 84% 30%, rgba(244,114,182,.44), transparent 52%), radial-gradient(circle at 48% 90%, rgba(96,165,250,.42), transparent 54%), linear-gradient(155deg, #2b1d28 0%, #3d2438 48%, #1e293b 100%)',
+  nebula:'radial-gradient(circle at 78% 16%, rgba(129,140,248,.55), transparent 46%), radial-gradient(circle at 15% 74%, rgba(59,130,246,.48), transparent 52%), linear-gradient(170deg, #090d1a 0%, #131b35 55%, #0c1224 100%)',
+  'paper-grain':`url("${PAPER_GRAIN_SVG}")`,
+};
+const WALLPAPER_MOODS={vivid:{scrim:48,blur:2,cardOpacity:74},balanced:{scrim:68,blur:4,cardOpacity:82},readable:{scrim:82,blur:8,cardOpacity:90}};
+let appearancePopoverOpen=false,wallpaperUploading=false,wallpaperUploadError='';
+
+function applyPanelWallpaperVars(wp){
+  const root=document.documentElement;
+  const active=Boolean(wp&&wp.type!=='none');
+  root.dataset.pulseWallpaper=active?'on':'off';
+  const img=$('panel-wp-image');
+  const toggle=$('panel-appearance-toggle');
+  if(toggle)toggle.dataset.active=String(active||panelThemePref.value!=='host');
+  if(!active){
+    if(img){img.style.backgroundImage='';delete img.dataset.wpTile;}
+    return;
+  }
+  root.style.setProperty('--pulse-wp-scrim',`${wp.scrim}%`);
+  root.style.setProperty('--pulse-wp-blur',`${wp.blur}px`);
+  root.style.setProperty('--pulse-wp-scale',wp.blur>0?'1.06':'1');
+  root.style.setProperty('--pulse-wp-card-alpha',`${wp.cardOpacity}%`);
+  root.style.setProperty('--pulse-wp-head-alpha',`${Math.min(96,wp.cardOpacity+6)}%`);
+  if(!img)return;
+  if(wp.type==='preset'&&WALLPAPER_PRESET_CSS[wp.id]){
+    img.style.backgroundImage=WALLPAPER_PRESET_CSS[wp.id];
+    if(wp.id==='paper-grain')img.dataset.wpTile='true';
+    else delete img.dataset.wpTile;
+  }else if(wp.type==='custom'){
+    delete img.dataset.wpTile;
+    const rev=wp.rev||0;
+    img.style.backgroundImage=`url("/api/wallpaper?v=${encodeURIComponent(String(rev))}")`;
+  }else{
+    root.dataset.pulseWallpaper='off';
+    img.style.backgroundImage='';
+    delete img.dataset.wpTile;
+  }
+}
+function applyPanelWallpaper(){applyPanelWallpaperVars(panelWallpaperPref.value);}
+
+function fileToDataUrl(file){
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(String(reader.result||''));
+    reader.onerror=()=>reject(new Error('read failed'));
+    reader.readAsDataURL(file);
+  });
+}
+async function prepareWallpaperUploadData(file){
+  if(!file)throw new Error('No file');
+  const allowed=['image/png','image/jpeg','image/webp','image/gif'];
+  if(!allowed.includes(file.type))throw new Error('Unsupported type');
+  if(file.type==='image/gif'){
+    if(file.size>4*1024*1024)throw new Error('GIF too large');
+    return await fileToDataUrl(file);
+  }
+  if(typeof createImageBitmap==='function'){
+    try{
+      const bitmap=await createImageBitmap(file);
+      const maxSide=1600;
+      const scale=Math.min(1,maxSide/Math.max(bitmap.width||1,bitmap.height||1));
+      const w=Math.max(1,Math.round(bitmap.width*scale));
+      const h=Math.max(1,Math.round(bitmap.height*scale));
+      const canvas=document.createElement('canvas');
+      canvas.width=w;canvas.height=h;
+      const ctx=canvas.getContext('2d');
+      ctx.drawImage(bitmap,0,0,w,h);
+      bitmap.close?.();
+      const webp=canvas.toDataURL('image/webp',0.86);
+      if(webp.startsWith('data:image/webp;base64,'))return webp;
+      return canvas.toDataURL('image/png');
+    }catch{}
+  }
+  if(file.size>4*1024*1024)throw new Error('File too large');
+  return await fileToDataUrl(file);
+}
+async function uploadCustomWallpaper(file){
+  if(!file||wallpaperUploading)return;
+  wallpaperUploading=true;wallpaperUploadError='';
+  renderAppearancePopover();
+  try{
+    const dataBase64=await prepareWallpaperUploadData(file);
+    const res=await transportFetch('/api/wallpaper',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'upload',dataBase64})});
+    const data=await res.json().catch(()=>null);
+    if(!res.ok||!data?.ok)throw new Error(data?.error||'Upload failed');
+    if(data.preferences)panelWallpaperPref.sync(data.preferences);
+    applyPanelWallpaper();
+  }catch{
+    wallpaperUploadError=t('wallpaperUploadFailed');
+  }finally{
+    wallpaperUploading=false;
+    renderAppearancePopover();
+  }
+}
+async function deleteCustomWallpaper(){
+  if(wallpaperUploading)return;
+  wallpaperUploading=true;wallpaperUploadError='';
+  renderAppearancePopover();
+  try{
+    const res=await transportFetch('/api/wallpaper',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delete'})});
+    const data=await res.json().catch(()=>null);
+    if(res.ok&&data?.preferences)panelWallpaperPref.sync(data.preferences);
+    else await panelWallpaperPref.set({type:'none',rev:0});
+    applyPanelWallpaper();
+  }catch{
+    await panelWallpaperPref.set({type:'none',rev:0});
+  }finally{
+    wallpaperUploading=false;
+    renderAppearancePopover();
+  }
+}
+
+function setAppearancePopoverOpen(next){
+  appearancePopoverOpen=Boolean(next);
+  const pop=$('panel-appearance-popover');
+  const btn=$('panel-appearance-toggle');
+  if(pop)pop.hidden=!appearancePopoverOpen;
+  if(btn)setAttr(btn,'aria-expanded',String(appearancePopoverOpen));
+  if(appearancePopoverOpen)renderAppearancePopover();
+}
+
+function renderAppearancePopover(){
+  const pop=$('panel-appearance-popover');
+  const btn=$('panel-appearance-toggle');
+  if(btn)btn.dataset.active=String(panelWallpaperPref.value.type!=='none'||panelThemePref.value!=='host');
+  if(!pop||!appearancePopoverOpen)return;
+  const wp=panelWallpaperPref.value;
+  const activeWp=wp.type!=='none';
+  const curTheme=panelThemePref.value;
+  const nodes=[];
+
+  const head=document.createElement('div');head.className='ap-head';
+  const title=document.createElement('span');title.textContent=t('panelAppearance');
+  const closeBtn=document.createElement('button');closeBtn.type='button';closeBtn.className='ap-btn';closeBtn.id='panel-appearance-close';closeBtn.textContent=t('settingsClose');
+  closeBtn.addEventListener('click',()=>setAppearancePopoverOpen(false));
+  head.append(title,closeBtn);
+  nodes.push(head);
+
+  const secTheme=document.createElement('div');secTheme.className='ap-sec';
+  const lblTheme=document.createElement('span');lblTheme.className='ap-label';lblTheme.textContent=t('panelThemeLabel');
+  const presetGrid=document.createElement('div');presetGrid.className='ap-presets';
+  for(const item of PANEL_PRESET_META){
+    const b=document.createElement('button');b.type='button';b.className='ap-chip';
+    b.dataset.panelThemeChoice=item.id;
+    setAttr(b,'aria-pressed',String(curTheme===item.id));
+    const dot=document.createElement('i');dot.className='ap-dot';
+    dot.style.background=`linear-gradient(135deg, ${item.bg} 50%, ${item.accent} 50%)`;
+    const sp=document.createElement('span');sp.textContent=t(item.key);
+    b.append(dot,sp);
+    b.addEventListener('click',()=>void panelThemePref.choose(item.id));
+    presetGrid.appendChild(b);
+  }
+  secTheme.append(lblTheme,presetGrid);
+  nodes.push(secTheme);
+
+  const secWp=document.createElement('div');secWp.className='ap-sec';
+  const lblWp=document.createElement('span');lblWp.className='ap-label';lblWp.textContent=t('panelWallpaperLabel');
+  const wpRow=document.createElement('div');wpRow.className='ap-row';
+  const wpOptions=[
+    {key:'wallpaperNone',active:wp.type==='none',id:'none',onClick:()=>void panelWallpaperPref.set({type:'none',rev:0})},
+    {key:'wallpaperAurora',active:wp.type==='preset'&&wp.id==='aurora',id:'aurora',onClick:()=>void panelWallpaperPref.set({type:'preset',id:'aurora',rev:0})},
+    {key:'wallpaperDawn',active:wp.type==='preset'&&wp.id==='dawn',id:'dawn',onClick:()=>void panelWallpaperPref.set({type:'preset',id:'dawn',rev:0})},
+    {key:'wallpaperNebula',active:wp.type==='preset'&&wp.id==='nebula',id:'nebula',onClick:()=>void panelWallpaperPref.set({type:'preset',id:'nebula',rev:0})},
+    {key:'wallpaperPaperGrain',active:wp.type==='preset'&&wp.id==='paper-grain',id:'paper-grain',onClick:()=>void panelWallpaperPref.set({type:'preset',id:'paper-grain',rev:0})},
+  ];
+  for(const opt of wpOptions){
+    const b=document.createElement('button');b.type='button';b.className='ap-btn';
+    b.dataset.panelWallpaperChoice=opt.id;
+    setAttr(b,'aria-pressed',String(opt.active));
+    b.textContent=t(opt.key);
+    b.addEventListener('click',opt.onClick);
+    wpRow.appendChild(b);
+  }
+  if(wp.type==='custom'){
+    const b=document.createElement('button');b.type='button';b.className='ap-btn';b.dataset.panelWallpaperChoice='custom';setAttr(b,'aria-pressed','true');b.textContent=t('wallpaperCustom');
+    wpRow.appendChild(b);
+  }
+  const actRow=document.createElement('div');actRow.className='ap-row';
+  const upBtn=document.createElement('button');upBtn.type='button';upBtn.className='ap-btn';upBtn.id='panel-wp-upload-btn';upBtn.disabled=wallpaperUploading;upBtn.textContent=t('wallpaperUpload');
+  upBtn.addEventListener('click',()=>$('panel-wp-file')?.click());
+  actRow.appendChild(upBtn);
+  if(wp.type==='custom'){
+    const rmBtn=document.createElement('button');rmBtn.type='button';rmBtn.className='ap-btn is-danger';rmBtn.id='panel-wp-remove-btn';rmBtn.disabled=wallpaperUploading;rmBtn.textContent=t('wallpaperRemove');
+    rmBtn.addEventListener('click',()=>void deleteCustomWallpaper());
+    actRow.appendChild(rmBtn);
+  }
+  const resetBtn=document.createElement('button');resetBtn.type='button';resetBtn.className='ap-btn';resetBtn.id='panel-wp-reset-btn';resetBtn.textContent=t('wallpaperReset');
+  resetBtn.addEventListener('click',()=>{wallpaperUploadError='';void panelThemePref.choose('host');void panelWallpaperPref.reset();});
+  actRow.appendChild(resetBtn);
+  secWp.append(lblWp,wpRow,actRow);
+  nodes.push(secWp);
+
+  if(activeWp){
+    const sliders=document.createElement('div');sliders.className='ap-sliders';
+    const moodRow=document.createElement('div');moodRow.className='ap-row';
+    for(const [moodId,key] of [['vivid','wallpaperMoodVivid'],['balanced','wallpaperMoodBalanced'],['readable','wallpaperMoodReadable']]){
+      const m=WALLPAPER_MOODS[moodId];
+      const mb=document.createElement('button');mb.type='button';mb.className='ap-btn';mb.dataset.panelWallpaperMood=moodId;
+      setAttr(mb,'aria-pressed',String(wp.scrim===m.scrim&&wp.blur===m.blur&&wp.cardOpacity===m.cardOpacity));
+      mb.textContent=t(key);
+      mb.addEventListener('click',()=>void panelWallpaperPref.set(m));
+      moodRow.appendChild(mb);
+    }
+    sliders.appendChild(moodRow);
+    const makeSlider=(field,labelKey,min,max,unit)=>{
+      const wrap=document.createElement('label');wrap.className='ap-slider';
+      const sh=document.createElement('span');sh.className='ap-slider-head';
+      const lt=document.createElement('span');lt.textContent=t(labelKey);
+      const valEl=document.createElement('strong');valEl.textContent=`${wp[field]}${unit}`;
+      sh.append(lt,valEl);
+      const inp=document.createElement('input');inp.type='range';inp.min=String(min);inp.max=String(max);inp.value=String(wp[field]);
+      inp.dataset.panelWpSlider=field;
+      inp.addEventListener('input',()=>{
+        const n=Number(inp.value);
+        valEl.textContent=`${n}${unit}`;
+        applyPanelWallpaperVars({...panelWallpaperPref.value,[field]:n});
+      });
+      inp.addEventListener('change',()=>{
+        void panelWallpaperPref.set({[field]:Number(inp.value)});
+      });
+      wrap.append(sh,inp);
+      return wrap;
+    };
+    sliders.append(
+      makeSlider('scrim','wallpaperScrim',20,92,'%'),
+      makeSlider('blur','wallpaperBlur',0,18,'px'),
+      makeSlider('cardOpacity','wallpaperCardOpacity',60,95,'%'),
+    );
+    nodes.push(sliders);
+  }
+
+  const errText=wallpaperUploadError||(panelThemePref.error?t('panelThemeSaveFailed'):panelWallpaperPref.error?t('panelWallpaperSaveFailed'):'');
+  if(errText){
+    const p=document.createElement('p');p.className='ap-err';p.textContent=errText;
+    nodes.push(p);
+  }
+  pop.replaceChildren(...nodes);
 }
 
 function chooseGroup(groups, speed, composerModel) {
@@ -246,18 +567,20 @@ function renderQuotaStrip(now = Date.now() + serverOffset) {
   const hasFive = visible.includes('5h'), hasWeek = visible.includes('weekly');
   const win5h = hasFive ? group?.windows?.['5h'] : null, winWk = hasWeek ? group?.windows?.['weekly'] : null;
   const rem5h = language.quotaRemaining(win5h), remWk = language.quotaRemaining(winWk);
+  const disp5h = typeof rem5h === 'number' ? (quotaBarMode === 'used' ? Math.max(0, Math.min(1, 1 - rem5h)) : rem5h) : null;
+  const dispWk = typeof remWk === 'number' ? (quotaBarMode === 'used' ? Math.max(0, Math.min(1, 1 - remWk)) : remWk) : null;
   const cd5h = win5h && !win5h.disabled ? compactResetCountdown(win5h.resetAt, now) : '';
   const cdWk = winWk && !winWk.disabled ? compactResetCountdown(winWk.resetAt, now) : '';
   if (hasFive) {
     text('strip-quota-unit', '5h');
     hidden('strip-quota-unit', false);
-    text('strip-quota', win5h?.disabled ? '—' : percent(rem5h));
-    const wkPart = hasWeek && typeof remWk === 'number' && !winWk?.disabled ? `${t('weekShort')} ${Math.round(remWk * 100)}%` : '';
+    text('strip-quota', win5h?.disabled ? '—' : percent(disp5h));
+    const wkPart = hasWeek && typeof dispWk === 'number' && !winWk?.disabled ? `${t('weekShort')} ${Math.round(dispWk * 100)}%` : '';
     text('strip-quota-sub', [wkPart, cd5h].filter(Boolean).join(' · ') || '—');
   } else if (hasWeek) {
     text('strip-quota-unit', t('weekShort'));
     hidden('strip-quota-unit', false);
-    text('strip-quota', winWk?.disabled ? '—' : percent(remWk));
+    text('strip-quota', winWk?.disabled ? '—' : percent(dispWk));
     text('strip-quota-sub', cdWk || (group ? groupLabel(group) : '—'));
   } else {
     const disabled = snapshot?.preferences?.quotaFetch === false;
@@ -274,20 +597,27 @@ function renderQuotaStrip(now = Date.now() + serverOffset) {
 function renderQuota(window, prefix, now = Date.now() + serverOffset) {
   const bucket = group?.windows?.[window];
   const remaining = language.quotaRemaining(bucket);
-  $(`${prefix}-balance`).textContent = bucket?.disabled?t('unavailableQuota'):percent(remaining);
-  const forecast = language.quotaForecast(bucket, window, now, { dailyWorkHours: snapshot?.usage?.dailyWorkHours });
+  const ratio = typeof remaining === 'number' ? (quotaBarMode === 'used' ? Math.max(0, Math.min(1, 1 - remaining)) : remaining) : null;
+  $(`${prefix}-balance`).textContent = bucket?.disabled?t('unavailableQuota'):percent(ratio);
+  const forecastEnabled = snapshot?.preferences?.quotaForecast === true;
+  const forecast = forecastEnabled ? language.quotaForecast(bucket, window, now, { dailyWorkHours: snapshot?.usage?.dailyWorkHours }) : null;
   const barBg = remaining !== null && remaining < .05 ? 'var(--pulse-danger)' : '';
   const fill = $(`${prefix}-fill`), track = $(`${prefix}-track`);
-  fill.style.width = typeof remaining === 'number' ? `${remaining * 100}%` : '0%';
+  fill.style.width = typeof ratio === 'number' ? `${ratio * 100}%` : '0%';
   fill.style.background = barBg;
   const forecastRow = $(`${prefix}-forecast`), forecastMain = $(`${prefix}-forecast-text`), usageHint = $(`${prefix}-usage`);
-  const showForecast = Boolean(forecast && typeof forecast.timeRemaining === 'number');
+  const showForecast = Boolean(forecastEnabled && forecast && typeof forecast.timeRemaining === 'number');
+  const resetTs = bucket?.available && !bucket?.disabled ? (bucket?.resetAt || bucket?.resetTime || null) : null;
+  const resetAt = resetTs ? language.resetDate(resetTs) : '';
+  const resetIn = resetTs ? language.countdown(resetTs, now) : '';
+  const resetLine = !forecastEnabled && resetIn && resetIn !== '—' ? (resetIn === t('waiting') ? resetIn : (resetAt && resetAt !== '—' ? t('quotaResetSummary', { in: resetIn, at: resetAt }) : resetIn)) : '';
+  const showLine = showForecast || Boolean(resetLine);
   const winUsage = group?.id && !bucket?.disabled && bucket?.available ? snapshot?.usage?.quotaWindows?.[`${group.id}:${window}`] : null;
   const showUsage = Boolean(winUsage && typeof winUsage.observedTokens === 'number' && winUsage.observedTokens > 0);
   if (forecastRow) {
-    hidden(`${prefix}-forecast`, !showForecast && !showUsage);
+    hidden(`${prefix}-forecast`, !showLine && !showUsage);
     if (forecastMain) {
-      forecastMain.hidden = !showForecast;
+      forecastMain.hidden = !showLine;
       if (showForecast) {
         if (forecast.willExhaust) {
           forecastMain.textContent = t('forecastDepletes', { eta: language.shortEta(forecast.exhaustInMs), early: language.shortEta(forecast.earlyByMs) });
@@ -296,12 +626,16 @@ function renderQuota(window, prefix, now = Date.now() + serverOffset) {
           forecastMain.removeAttribute('data-alert');
           forecastMain.textContent = forecast.warmingUp ? t('forecastWarming', { pct: percent(forecast.used) }) : t('forecastLeft', { pct: percent(forecast.projectedRemaining) });
         }
+      } else if (resetLine) {
+        forecastMain.removeAttribute('data-alert');
+        forecastMain.textContent = resetLine;
       } else {
         forecastMain.removeAttribute('data-alert');
         forecastMain.textContent = '';
       }
     }
     if (showForecast) forecastRow.title = forecast.dailyWorkHours < 24 ? t('forecastBasisWork', { remaining: percent(forecast.remaining), time: percent(forecast.timeRemaining), hours: forecast.dailyWorkHours }) : t('forecastBasis', { remaining: percent(forecast.remaining), time: percent(forecast.timeRemaining) });
+    else if (resetAt && resetAt !== '—') forecastRow.title = `${t('resetTime')}: ${resetAt}`;
     else forecastRow.removeAttribute('title');
   }
   if (typeof remaining === 'number') { track.setAttribute('aria-valuenow', String(remaining * 100)); track.setAttribute('aria-valuemin','0'); track.setAttribute('aria-valuemax','100'); }
@@ -331,29 +665,35 @@ function renderPanelTrail(samples) {
   if (svg.dataset.renderKey === key) return;
   svg.dataset.renderKey = key;
   const NS = 'http://www.w3.org/2000/svg', W = 120, H = 44, TOP = 14, snap = v => Math.round(v / 2) * 2;
-  if (speedStyle.style !== 'cat') {
-    const node = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); return n; };
-    const shape = language.minimalTrail(samples, { width: W, height: H, top: 5, bottom: 2, right: 4 });
+  if (speedStyle.style === 'bolt') {
+    const node = (tag, attrs, children = []) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); for (const c of children) if (c) n.append(c); return n; };
+    const shape = language.minimalTrail(samples, { width: W, height: H, top: 7, bottom: 2, right: 8 });
+    const defs = node('defs', {}, [
+      node('linearGradient', { id: 'panel-bolt-line-grad', x1: 0, x2: 1, y1: 0, y2: 0 }, [
+        node('stop', { offset: '0', class: 'panel-bolt-stop-start' }),
+        node('stop', { offset: '0.62', class: 'panel-bolt-stop-mid' }),
+        node('stop', { offset: '1', class: 'panel-bolt-stop-end' }),
+      ]),
+      node('linearGradient', { id: 'panel-bolt-area-grad', x1: 0, x2: 0, y1: 0, y2: 1 }, [
+        node('stop', { offset: '0', class: 'panel-bolt-area-top' }),
+        node('stop', { offset: '1', class: 'panel-bolt-area-bottom' }),
+      ]),
+    ]);
+    const tip = shape ? node('g', { transform: `translate(${shape.end[0]} ${shape.end[1]})` }, [
+      node('path', { class: 'panel-bolt-tip', d: 'M1.2 -4.6 -2.7 0.2h2.4L-1.2 4.6 2.7 -0.2H0.3Z' }),
+    ]) : null;
     svg.replaceChildren(
+      defs,
       node('line', { class: 'panel-min-base', x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5 }),
-      ...(shape ? [node('path', { class: 'panel-min-area', d: shape.area }), node('path', { class: 'panel-min-line', d: shape.line }), node('circle', { class: 'panel-min-dot', cx: shape.end[0], cy: shape.end[1], r: 2.4 })] : []),
+      ...(shape ? [node('path', { class: 'panel-bolt-area', d: shape.area }), node('path', { class: 'panel-bolt-line', d: shape.line }), tip] : []),
     );
     return;
   }
-  const el = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); return n; };
-  let line = '', start = 0;
-  if (samples.length) {
-    const rawMax = Math.max(...samples), rawMin = Math.min(...samples), flat = rawMax === rawMin;
-    const max = rawMax * 1.04, min = rawMin * 0.82, slots = Math.max(samples.length, 10), last = samples.length - 1;
-    const x = idx => snap(W - ((last - idx) * (W - 4)) / (slots - 1)), y = val => flat ? snap(Math.round(H * 0.55)) : snap(TOP + (H - TOP - 4) * (1 - (val - min) / (max - min || 1)));
-    start = Math.max(0, snap(x(0) - (W - 4) / (slots - 1)));
-    line = `M${start} ${y(samples[0])}`;
-    samples.forEach((v, idx) => { if (idx) line += `H${x(idx)}V${y(v)}`; });
-    line += `H${W - 2}`;
-  }
+  const node = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); return n; };
+  const shape = language.minimalTrail(samples, { width: W, height: H, top: 5, bottom: 2, right: 4 });
   svg.replaceChildren(
-    el('line', { class: 'panel-speed-base', x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5 }),
-    ...(line ? [el('path', { class: 'panel-speed-area', d: `${line}V${H}H${start}Z` }), el('path', { class: 'panel-speed-line', d: line })] : []),
+    node('line', { class: 'panel-min-base', x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5 }),
+    ...(shape ? [node('path', { class: 'panel-min-area', d: shape.area }), node('path', { class: 'panel-min-line', d: shape.line }), node('circle', { class: 'panel-min-dot', cx: shape.end[0], cy: shape.end[1], r: 2.4 })] : []),
   );
 }
 
@@ -362,8 +702,9 @@ const COMP_LABELS = {
   reply:'compositionReply',assistant:'compositionAssistant',tool:'compositionTool',
   system:'compositionSystem',other:'compositionOther',remaining:'compositionRemaining',
   systemPrompt:'compositionSystemPrompt',mcpTools:'compositionMcpTools',subagents:'compositionSubagents',
-  skills:'compositionSkills',plugins:'compositionPlugins',rules:'compositionRules',
-  tools:'compositionTools',chatMessages:'compositionChatMessages',
+  subagentNotifications:'compositionSubagentNotifications',skills:'compositionSkills',plugins:'compositionPlugins',
+  rules:'compositionRules',systemTools:'compositionSystemTools',tools:'compositionTools',
+  chatMessages:'compositionChatMessages',compactionSummary:'compositionCompactionSummary',
 };
 const COMP_SOURCES = {
   hybrid:'compositionSourceHybrid',transcript:'compositionSourceTranscript',
@@ -374,6 +715,118 @@ const DRILLDOWN_GROUP_KEYS = {
   subagents:'compositionGroupSubagents',mcpTools:'compositionGroupMcpTools',
 };
 const sanitizeDisplayPath = raw => String(raw || '').replace(/^\/(?:Users|home)\/[^/]+(?=\/)/, '~');
+
+function formatRelativeAge(iso, now = Date.now()) {
+  const ms = typeof iso === 'string' ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(ms)) return '—';
+  const diffMin = Math.max(0, Math.floor((now - ms) / 60000));
+  if (diffMin < 1) return '<1m';
+  if (diffMin < 60) return `${diffMin}m`;
+  const hrs = Math.floor(diffMin / 60);
+  if (hrs < 48) return `${hrs}h`;
+  return `${Math.floor(hrs / 24)}d`;
+}
+
+function renderAccountQuotas(account, accountQuotas, now) {
+  const badge = $('panel-account-badge');
+  if (badge) {
+    const parts = [account?.label, account?.planTag].filter(Boolean);
+    const labelText = parts.join(' · ');
+    hidden('panel-account-badge', !labelText);
+    if (labelText) {
+      if (badge.textContent !== labelText) badge.textContent = labelText;
+      const tip = [account?.label, account?.tierName || account?.planName].filter(Boolean).join(' · ');
+      setTip(badge, tip || labelText);
+    }
+  }
+  const wrap = $('panel-other-accounts');
+  if (!wrap) return;
+  const others = (Array.isArray(accountQuotas) ? accountQuotas : []).filter(a => a && !a.active && Array.isArray(a.groups) && a.groups.length > 0);
+  hidden('panel-other-accounts', !others.length);
+  if (!others.length) {
+    if (wrap.dataset.signature) { delete wrap.dataset.signature; $('other-accounts-body')?.replaceChildren(); }
+    return;
+  }
+  const minuteBucket = Math.floor(now / 60000);
+  const sig = JSON.stringify([language.language, minuteBucket, others]);
+  if (wrap.dataset.signature === sig) return;
+  wrap.dataset.signature = sig;
+  text('other-accounts-label', t('otherAccountsTitle'));
+  text('other-accounts-meta', t('otherAccountsCount', { n: smallCount(others.length) }));
+  const nodes = [];
+  const hint = document.createElement('div');
+  hint.className = 'breakdown-head';
+  hint.textContent = t('accountCachedHint');
+  nodes.push(hint);
+  for (const acct of others) {
+    const card = document.createElement('div');
+    card.className = 'other-acct-card';
+    const head = document.createElement('div');
+    head.className = 'other-acct-head';
+    const idWrap = document.createElement('span');
+    idWrap.className = 'other-acct-id';
+    const lbl = document.createElement('span');
+    lbl.className = 'other-acct-label';
+    lbl.textContent = acct.label || acct.id || '—';
+    idWrap.append(lbl);
+    if (acct.planTag) {
+      const tier = document.createElement('span');
+      tier.className = 'other-acct-tier';
+      tier.textContent = acct.planTag;
+      idWrap.append(tier);
+    }
+    const age = document.createElement('span');
+    age.className = 'other-acct-age';
+    age.textContent = t('accountUpdatedAgo', { age: formatRelativeAge(acct.quotaUpdatedAt, now) });
+    head.append(idWrap, age);
+    card.append(head);
+    for (const g of acct.groups) {
+      const row = document.createElement('div');
+      row.className = 'other-acct-row';
+      const gName = document.createElement('span');
+      gName.className = 'other-acct-gname';
+      gName.textContent = groupLabel(g);
+      const vals = document.createElement('span');
+      vals.className = 'other-acct-vals';
+      const wins = language.quotaWindows(g);
+      let anyExpired = false;
+      for (const w of wins) {
+        const b = g.windows?.[w];
+        const rem = language.quotaRemaining(b);
+        const resetMs = typeof b?.resetAt === 'string' ? Date.parse(b.resetAt) : NaN;
+        const expired = Number.isFinite(resetMs) && resetMs <= now;
+        if (expired) anyExpired = true;
+        const tag = w === '5h' ? '5h' : (language.quotaGroupKind(g) === 'gemini-argon' ? 'Argon' : t('weekShort'));
+        const span = document.createElement('span');
+        span.textContent = `${tag} ${b?.disabled ? t('unavailableQuota') : percent(rem)}`;
+        vals.append(span);
+      }
+      if (anyExpired) {
+        const exp = document.createElement('span');
+        exp.className = 'other-acct-expired';
+        exp.textContent = t('accountResetPassed');
+        vals.append(exp);
+      }
+      row.append(gName, vals);
+      card.append(row);
+    }
+    if (acct.accountCredits?.hasCredits) {
+      const pVal = acct.accountCredits.availablePromptCredits;
+      const fVal = acct.accountCredits.availableFlowCredits;
+      if (pVal !== null || fVal !== null) {
+        const cr = document.createElement('div');
+        cr.className = 'other-acct-row';
+        const k = document.createElement('span'); k.className = 'other-acct-gname'; k.textContent = t('creditsLabel');
+        const v = document.createElement('span'); v.className = 'other-acct-vals';
+        v.textContent = t('creditsBadge', { prompt: pVal !== null ? compact(pVal) : '—', flow: fVal !== null ? compact(fVal) : '—' });
+        cr.append(k, v);
+        card.append(cr);
+      }
+    }
+    nodes.push(card);
+  }
+  $('other-accounts-body')?.replaceChildren(...nodes);
+}
 
 function renderAccountCredits(credits) {
   const badge = $('account-credits-badge');
@@ -645,6 +1098,137 @@ function renderTokenBaseDrilldown(customization) {
   }
 }
 
+let compCopyTimer = null;
+let compPopoverHideTimer = null;
+let compPopoverBound = false;
+function hideCompositionPopover() {
+  clearTimeout(compPopoverHideTimer);
+  compPopoverHideTimer = null;
+  const pop = $('panel-composition-popover');
+  if (pop) {
+    pop.hidden = true;
+    delete pop.dataset.activeId;
+  }
+}
+function scheduleHideCompositionPopover() {
+  clearTimeout(compPopoverHideTimer);
+  compPopoverHideTimer = setTimeout(hideCompositionPopover, 140);
+}
+function ensureCompositionPopoverEvents() {
+  if (compPopoverBound) return;
+  const pop = $('panel-composition-popover');
+  if (!pop) return;
+  compPopoverBound = true;
+  pop.addEventListener('pointerenter', () => { clearTimeout(compPopoverHideTimer); });
+  pop.addEventListener('pointerleave', () => scheduleHideCompositionPopover());
+  window.addEventListener('keydown', e => { if (e.key === 'Escape' && !pop.hidden) hideCompositionPopover(); });
+  window.addEventListener('scroll', () => { if (!pop.hidden) hideCompositionPopover(); }, true);
+}
+function showCompositionPopover(anchorEl, composition, segId) {
+  const pop = $('panel-composition-popover');
+  if (!pop || !anchorEl) return;
+  const data = compositionDrilldownItems(composition, segId);
+  if (!data || !data.items.length) { hideCompositionPopover(); return; }
+  ensureCompositionPopoverEvents();
+  clearTimeout(compPopoverHideTimer);
+  const head = document.createElement('div');
+  head.className = 'comp-pop-head';
+  const titleWrap = document.createElement('span');
+  titleWrap.className = 'comp-pop-title';
+  const dot = document.createElement('i');
+  dot.className = `composition-legend-dot composition-seg-${segId}`;
+  dot.setAttribute('aria-hidden', 'true');
+  titleWrap.append(dot, Object.assign(document.createElement('span'), { textContent: t(COMP_LABELS[segId] || 'compositionTitle') }));
+  const meta = Object.assign(document.createElement('span'), {
+    className: 'comp-pop-meta',
+    textContent: `${t('compositionDrilldownCount', { n: smallCount(data.items.length) })} · ${compact(data.totalTokens)}`,
+  });
+  head.append(titleWrap, meta);
+  const list = document.createElement('div');
+  list.className = 'comp-pop-list';
+  for (const entry of data.items) {
+    const row = document.createElement('div');
+    row.className = 'comp-pop-row';
+    const fill = document.createElement('i');
+    fill.className = 'comp-pop-fill';
+    fill.style.width = `${Math.min(100, Math.max(0, Math.round((entry.share || 0) * 100)))}%`;
+    const labelText = data.kind === 'breakdown'
+      ? t(COMP_LABELS[entry.id] || 'compositionTitle')
+      : (entry.childCount ? `${entry.displayName} (${smallCount(entry.childCount)})` : entry.displayName);
+    const nameEl = Object.assign(document.createElement('span'), { className: 'comp-pop-name', textContent: labelText });
+    if (entry.name) setAttr(row, 'title', `${entry.name}: ${count(entry.tokens)} ${tokUnit(entry.tokens)}`);
+    const pctVal = Math.round((entry.share || 0) * 100);
+    const valEl = Object.assign(document.createElement('span'), {
+      className: 'comp-pop-val',
+      textContent: `${compact(entry.tokens)} · ${pctVal === 0 ? '<1' : pctVal}%`,
+    });
+    row.append(fill, nameEl, valEl);
+    list.append(row);
+  }
+  pop.replaceChildren(head, list);
+  pop.dataset.activeId = segId;
+  pop.hidden = false;
+  const rect = anchorEl.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  const vw = window.innerWidth || 360, vh = window.innerHeight || 600;
+  const left = Math.max(8, Math.min(rect.left, vw - popRect.width - 8));
+  const preferBelow = rect.bottom + 6 + popRect.height <= vh - 8 || rect.top < popRect.height + 14;
+  const top = preferBelow
+    ? Math.min(vh - popRect.height - 8, rect.bottom + 6)
+    : Math.max(8, rect.top - popRect.height - 6);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+function renderPanelPieReadout(segId = null) {
+  const box = $('panel-composition-pie-readout');
+  if (!box) return;
+  const entry = segId ? panelPieReadoutState.byId.get(segId) : null;
+  if (entry) {
+    const pctEl = Object.assign(document.createElement('div'), { className: 'pie-readout-pct', textContent: entry.pctText });
+    const title = document.createElement('div');
+    title.className = 'pie-readout-title';
+    const dot = document.createElement('i');
+    dot.className = `pie-readout-dot composition-seg-${entry.id}`;
+    dot.setAttribute('aria-hidden', 'true');
+    const name = Object.assign(document.createElement('span'), { className: 'pie-readout-name', textContent: entry.label });
+    title.append(dot, name);
+    const meta = Object.assign(document.createElement('div'), {
+      className: 'pie-readout-meta',
+      textContent: `${compact(entry.tokens)} ${tokUnit(entry.tokens)}`,
+    });
+    box.replaceChildren(pctEl, title, meta);
+    return;
+  }
+  const s = panelPieReadoutState.summary;
+  if (!s) { box.replaceChildren(); return; }
+  const nodes = [
+    Object.assign(document.createElement('div'), { className: 'pie-readout-pct', textContent: s.usedPctText }),
+  ];
+  const subText = s.remainingText || s.ratioText;
+  if (subText) {
+    const sub = document.createElement('div');
+    sub.className = 'pie-readout-title';
+    sub.append(Object.assign(document.createElement('span'), { className: 'pie-readout-name', textContent: subText }));
+    nodes.push(sub);
+  }
+  box.replaceChildren(...nodes);
+}
+function setCompositionHover(segId) {
+  const section = $('panel-context-composition');
+  if (!section) return;
+  const active = typeof segId === 'string' && segId.length > 0;
+  section.classList.toggle('has-hover', active);
+  const bucketId = active ? (panelPieReadoutState.memberToBucket.get(segId) || segId) : null;
+  const groupMembers = active && panelPieReadoutState.bucketMembers.has(segId) ? new Set(panelPieReadoutState.bucketMembers.get(segId)) : null;
+  for (const el of section.querySelectorAll('[data-seg-id]')) {
+    const elId = el.dataset.segId;
+    const isPieSlice = el.classList.contains('composition-pie-slice');
+    const match = active && (isPieSlice ? elId === bucketId : (elId === segId || Boolean(groupMembers && groupMembers.has(elId))));
+    el.classList.toggle('is-seg-active', match);
+  }
+  if (compositionView === 'pie') renderPanelPieReadout(active ? segId : null);
+}
+
 function renderContextComposition(composition) {
   const section = $('panel-context-composition'), trendSection = $('panel-context-trend');
   const usable = Boolean(composition && Number.isSafeInteger(composition.usedTokens) && Number.isSafeInteger(composition.maxTokens) && composition.maxTokens > 0 && Array.isArray(composition.segments) && composition.segments.some(s => s.id !== 'remaining'));
@@ -658,29 +1242,135 @@ function renderContextComposition(composition) {
     setAttr(section, 'title', t('compositionBasis', { source: sourceTag || '—' }));
 
     setAttr($('comp-view-bar'), 'aria-pressed', String(compositionView === 'bar'));
+    setAttr($('comp-view-pie'), 'aria-pressed', String(compositionView === 'pie'));
     setAttr($('comp-view-list'), 'aria-pressed', String(compositionView === 'list'));
+    setAttr($('comp-view-map'), 'aria-pressed', String(compositionView === 'map'));
 
-    const meter = $('panel-composition-meter'), legend = $('panel-composition-legend');
-    const sig = JSON.stringify([composition.segments, composition.source, composition.chatBreakdown || null, composition.customization?.budget ?? null, compositionView, language.language]);
+    const meter = $('panel-composition-meter'), pieStage = $('panel-composition-pie'), pieSvg = $('panel-composition-pie-svg'), matrix = $('panel-composition-matrix'), legend = $('panel-composition-legend');
+    hidden('panel-composition-meter', compositionView === 'map' || compositionView === 'pie');
+    hidden('panel-composition-pie', compositionView !== 'pie');
+    hidden('panel-composition-matrix', compositionView !== 'map');
+    const sig = JSON.stringify([composition.segments, composition.usedTokens, composition.maxTokens, composition.source, composition.chatBreakdown || null, composition.customization?.budget ?? null, composition.customization?.drilldown ?? null, compositionView, language.language]);
     if (meter && meter.dataset.signature !== sig) {
       meter.dataset.signature = sig;
-      const visible = composition.segments.filter(s => s.fraction > 0 && s.tokens > 0);
-      const exactSet = new Set(['customization', 'systemPrompt', 'mcpTools', 'subagents', 'skills', 'plugins', 'rules', 'tools', 'chatMessages']);
-      const tipFor = seg => {
-        const tag = exactSet.has(seg.id) ? t('compositionExactTag') : t('compositionEstimateTag');
-        const pctVal = Math.round(seg.fraction * 100);
-        return `${t(COMP_LABELS[seg.id] || 'compositionTitle')}: ${count(seg.tokens)} ${tokUnit(seg.tokens)} (${pctVal === 0 ? '<1' : pctVal}% · ${tag})`;
+      setCompositionHover(null);
+      hideCompositionPopover();
+      const visibleRaw = composition.segments.filter(s => s.fraction > 0 && s.tokens > 0);
+      const nonRemSorted = visibleRaw.filter(s => s.id !== 'remaining').sort((a, b) => b.fraction - a.fraction);
+      const remSeg = visibleRaw.find(s => s.id === 'remaining');
+      const visible = remSeg ? [...nonRemSorted, remSeg] : nonRemSorted;
+      const widths = adjustCompositionWidths(visible, 1.6);
+      const exactSet = new Set(['customization', 'systemPrompt', 'mcpTools', 'subagents', 'subagentNotifications', 'skills', 'plugins', 'rules', 'systemTools', 'tools', 'chatMessages', 'compactionSummary']);
+      const formatSlicePct = fraction => {
+        const raw = fraction * 100;
+        if (raw > 0 && raw < 1) return '<1%';
+        return `${Number(raw.toFixed(1))}%`;
       };
-      meter.replaceChildren(...visible.map(seg => {
+      const tipFor = seg => {
+        const label = t(COMP_LABELS[seg.id] || 'compositionTitle');
+        const pctVal = Math.round(seg.fraction * 100);
+        if (seg.id === 'remaining') return `${label}: ${count(seg.tokens)} ${tokUnit(seg.tokens)} (${pctVal === 0 ? '<1' : pctVal}%)`;
+        const tag = exactSet.has(seg.id) ? t('compositionExactTag') : t('compositionEstimateTag');
+        return `${label}: ${count(seg.tokens)} ${tokUnit(seg.tokens)} (${pctVal === 0 ? '<1' : pctVal}% · ${tag})`;
+      };
+      const bindHover = (el, id) => {
+        el.dataset.segId = id;
+        el.addEventListener('pointerenter', () => setCompositionHover(id));
+        el.addEventListener('pointerleave', () => setCompositionHover(null));
+      };
+      meter.replaceChildren(...visible.map((seg, i) => {
         const bar = document.createElement('i');
         bar.className = `composition-seg-${seg.id}`;
-        bar.style.width = `${Math.min(100, seg.fraction * 100)}%`;
+        bar.style.width = `${widths[i].toFixed(3)}%`;
         setAttr(bar, 'title', tipFor(seg));
+        bindHover(bar, seg.id);
         return bar;
       }));
+      if (pieSvg) {
+        if (compositionView === 'pie') {
+          const NS = 'http://www.w3.org/2000/svg';
+          const slices = language.compositionPieSlices(visible);
+          const byId = new Map();
+          const memberToBucket = new Map();
+          const bucketMembers = new Map();
+          for (const seg of visible) {
+            const label = t(COMP_LABELS[seg.id] || 'compositionTitle');
+            byId.set(seg.id, { id: seg.id, label, tokens: seg.tokens, pctText: formatSlicePct(seg.fraction) });
+          }
+          for (const slice of slices) {
+            if (slice.grouped) {
+              const grpLabel = t('compositionConfigGroup', { n: slice.count });
+              byId.set(slice.id, { id: slice.id, label: grpLabel, tokens: slice.tokens, pctText: formatSlicePct(slice.fraction) });
+              bucketMembers.set(slice.id, slice.memberIds);
+            }
+            for (const memberId of slice.memberIds) memberToBucket.set(memberId, slice.id);
+          }
+          const usedPctRaw = (composition.usedTokens / composition.maxTokens) * 100;
+          const usedPctText = `${Number(usedPctRaw.toFixed(1))}%`;
+          const remainingTokens = Math.max(0, composition.maxTokens - composition.usedTokens);
+          panelPieReadoutState = {
+            byId,
+            memberToBucket,
+            bucketMembers,
+            summary: {
+              usedPctText,
+              ratioText: `${compact(composition.usedTokens)} / ${compact(composition.maxTokens)}`,
+              remainingText: remainingTokens > 0 ? t('contextRemainingShort', { remaining: compact(remainingTokens) }) : '',
+            },
+          };
+          const trackCircle = document.createElementNS(NS, 'circle');
+          trackCircle.setAttribute('class', 'composition-pie-track');
+          trackCircle.setAttribute('cx', '70');
+          trackCircle.setAttribute('cy', '70');
+          trackCircle.setAttribute('r', '51');
+          trackCircle.setAttribute('stroke-width', '18');
+          const sliceNodes = slices.map(slice => {
+            const path = document.createElementNS(NS, 'path');
+            path.setAttribute('class', `composition-pie-slice composition-seg-${slice.id}${slice.isFullCircle ? ' is-full' : ''}`);
+            path.setAttribute('d', slice.path);
+            if (slice.isFullCircle) path.setAttribute('fill-rule', 'evenodd');
+            path.setAttribute('tabindex', '0');
+            const tip = slice.grouped
+              ? `${t('compositionConfigGroup', { n: slice.count })}: ${count(slice.tokens)} ${tokUnit(slice.tokens)} (${formatSlicePct(slice.fraction)})`
+              : tipFor(slice.item);
+            path.setAttribute('aria-label', tip);
+            const titleNode = document.createElementNS(NS, 'title');
+            titleNode.textContent = tip;
+            path.append(titleNode);
+            bindHover(path, slice.id);
+            path.addEventListener('focus', () => setCompositionHover(slice.id));
+            path.addEventListener('blur', () => setCompositionHover(null));
+            return path;
+          });
+          pieSvg.replaceChildren(trackCircle, ...sliceNodes);
+          renderPanelPieReadout(null);
+        } else {
+          panelPieReadoutState = { summary: null, byId: new Map(), memberToBucket: new Map(), bucketMembers: new Map() };
+          pieSvg.replaceChildren();
+        }
+      }
+      if (matrix) {
+        if (compositionView === 'map') {
+          const cells = apportionContextCells(visible, 100);
+          const dots = [];
+          for (const entry of cells) {
+            const tip = tipFor(entry);
+            for (let k = 0; k < entry.cells; k++) {
+              const dot = document.createElement('span');
+              dot.className = `composition-matrix-cell composition-seg-${entry.id}`;
+              setAttr(dot, 'title', tip);
+              bindHover(dot, entry.id);
+              dots.push(dot);
+            }
+          }
+          matrix.replaceChildren(...dots);
+        } else {
+          matrix.replaceChildren();
+        }
+      }
       if (legend) {
         legend.classList.toggle('is-list', compositionView === 'list');
-        legend.replaceChildren(...visible.filter(s => s.id !== 'remaining').map(seg => {
+        legend.replaceChildren(...nonRemSorted.map(seg => {
           const item = document.createElement('span');
           item.className = 'composition-legend-item';
           const left = document.createElement('span');
@@ -689,26 +1379,65 @@ function renderContextComposition(composition) {
           dot.className = `composition-legend-dot composition-seg-${seg.id}`;
           dot.setAttribute('aria-hidden', 'true');
           const pctVal = Math.round(seg.fraction * 100), pctText = pctVal === 0 ? '<1%' : `${pctVal}%`;
+          const drilldownData = compositionDrilldownItems(composition, seg.id);
           const nameSpan = document.createElement('span');
+          nameSpan.className = drilldownData ? 'composition-legend-name has-drilldown' : 'composition-legend-name';
+          nameSpan.textContent = t(COMP_LABELS[seg.id] || 'compositionTitle');
+          left.append(dot, nameSpan);
+          const right = document.createElement('span');
+          right.className = 'composition-legend-val';
           if (compositionView === 'list') {
-            nameSpan.textContent = t(COMP_LABELS[seg.id] || 'compositionTitle');
-            left.append(dot, nameSpan);
-            const right = document.createElement('span');
             const tag = exactSet.has(seg.id) ? t('compositionExactTag') : t('compositionEstimateTag');
             right.textContent = `${compact(seg.tokens)} (${pctText} · ${tag})`;
-            item.append(left, right);
           } else {
-            nameSpan.textContent = `${t(COMP_LABELS[seg.id] || 'compositionTitle')} ${pctText}`;
-            left.append(dot, nameSpan);
-            item.append(left);
+            right.textContent = `${compact(seg.tokens)} · ${pctText}`;
           }
+          item.append(left, right);
           setAttr(item, 'title', tipFor(seg));
+          bindHover(item, seg.id);
+          if (drilldownData) {
+            item.dataset.drilldownId = seg.id;
+            item.tabIndex = 0;
+            item.addEventListener('pointerenter', () => showCompositionPopover(item, composition, seg.id));
+            item.addEventListener('pointerleave', () => scheduleHideCompositionPopover());
+            item.addEventListener('focusin', () => showCompositionPopover(item, composition, seg.id));
+            item.addEventListener('focusout', () => scheduleHideCompositionPopover());
+          }
           return item;
+        }));
+      }
+    }
+    const topItems = extractTopContextItems(composition, 5);
+    const topWrap = $('panel-composition-top'), topList = $('panel-composition-top-list');
+    hidden('panel-composition-top', !topItems.length);
+    if (topWrap && topList && topItems.length) {
+      text('panel-composition-top-meta', `${compact(topItems.reduce((s, it) => s + it.tokens, 0))} ${tokUnit(2)}`);
+      const topSig = JSON.stringify([topItems.map(it => [it.name, it.tokens, it.groupId]), language.language]);
+      if (topList.dataset.signature !== topSig) {
+        topList.dataset.signature = topSig;
+        topList.replaceChildren(...topItems.map(item => {
+          const row = document.createElement('div');
+          row.className = 'composition-top-row';
+          setAttr(row, 'title', `${item.path}: ${count(item.tokens)} ${tokUnit(item.tokens)}`);
+          const left = document.createElement('span');
+          left.className = 'composition-top-left';
+          const dot = document.createElement('i');
+          dot.className = `composition-legend-dot composition-seg-${item.groupId}`;
+          dot.setAttribute('aria-hidden', 'true');
+          left.append(dot, Object.assign(document.createElement('span'), { className: 'composition-top-name', textContent: item.name }));
+          const pctVal = Math.round(item.share * 100);
+          const val = Object.assign(document.createElement('span'), {
+            className: 'composition-top-val',
+            textContent: `${compact(item.tokens)} (${pctVal === 0 ? '<1' : pctVal}%)`,
+          });
+          row.append(left, val);
+          return row;
         }));
       }
     }
     renderTokenBaseDrilldown(composition.customization);
   } else {
+    hidden('panel-composition-top', true);
     hidden('panel-token-base-drilldown', true);
   }
 
@@ -748,6 +1477,7 @@ function renderContextComposition(composition) {
     });
 
     if (trendMode === 'delta') {
+      hidden('panel-trend-ref-200k', true);
       const deltas = points.map((p, i) => i === 0 ? p.inputTokens : p.inputTokens - points[i - 1].inputTokens);
       const absMax = Math.max(1, ...deltas.map(d => Math.abs(d)));
       const midY = H / 2;
@@ -771,6 +1501,17 @@ function renderContextComposition(composition) {
     } else {
       const max = Math.max(1, ...points.map(p => p.inputTokens || 0));
       const y = val => H - P - (H - 2 * P) * ((val || 0) / max);
+      const showRef200k = max > 200_000;
+      hidden('panel-trend-ref-200k', !showRef200k);
+      if (showRef200k) {
+        text('panel-trend-ref-200k', t('trendRef200k'));
+        setAttr($('panel-trend-ref-200k'), 'title', t('trendRef200kTitle'));
+      }
+      const refEls = showRef200k ? [
+        svgEl('line', { class: 'trend-ref-200k', x1: P, x2: W - P, y1: y(200_000).toFixed(1), y2: y(200_000).toFixed(1) }, [
+          svgEl('title', {}, [document.createTextNode(t('trendRef200kTitle'))]),
+        ]),
+      ] : [];
       const path = svgEl('path', {
         class: 'trend-line',
         d: `M${x(0)} ${y(points[0].inputTokens)}` + points.slice(1).map((p, i) => `L${x(i + 1)} ${y(p.inputTokens)}`).join(''),
@@ -788,7 +1529,7 @@ function renderContextComposition(composition) {
         circle.addEventListener('click', () => { void jumpToAuditStep(anchor); });
         return circle;
       }).filter(Boolean);
-      svg.replaceChildren(...markerEls, path, ...pointHits);
+      svg.replaceChildren(...refEls, ...markerEls, path, ...pointHits);
     }
   }
 
@@ -819,6 +1560,448 @@ function renderContextComposition(composition) {
       }));
     }
   }
+}
+
+async function loadRequestLogs(force = false) {
+  const epoch = ++requestsEpoch;
+  requestsLoading = true;
+  requestsError = null;
+  renderRequestsView();
+  try {
+    const params = new URLSearchParams({
+      scope: requestsScope,
+      role: requestsRole,
+      page: String(requestsPage),
+      pageSize: '50',
+    });
+    const cid = activeConversationId() || snapshot?.speed?.conversationId || null;
+    if (requestsScope === 'session' && cid) params.set('conversationId', cid);
+    if (requestsModel) params.set('model', requestsModel);
+    if (force) params.set('force', '1');
+    const res = await transportFetch(`/api/request-logs?${params}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(t('requestsUnavailable'));
+    const data = await res.json();
+    if (epoch !== requestsEpoch) return;
+    requestsData = data;
+    requestsPage = data?.page || 1;
+  } catch (err) {
+    if (epoch !== requestsEpoch) return;
+    requestsError = err?.message || t('requestsUnavailable');
+  } finally {
+    if (epoch === requestsEpoch) {
+      requestsLoading = false;
+      renderRequestsView();
+    }
+  }
+}
+
+function formatReqTime(ms) {
+  if (!Number.isSafeInteger(ms)) return '—';
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, '0');
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return sameDay
+    ? `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+    : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatReqFullTime(ms) {
+  if (!Number.isSafeInteger(ms)) return '—';
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function reqRoleLabel(role) {
+  if (role === 'main' || role === 'coordinator') return t('reqRoleBadgeMain');
+  if (role === 'worker') return t('reqRoleBadgeWorker');
+  if (role === 'monitor') return t('reqRoleBadgeMonitor');
+  if (role === 'sidecar') return t('reqRoleBadgeSidecar');
+  return '';
+}
+
+function reqRateBasisText(item) {
+  if (item.rateStatus === 'ok') return t('reqRateOk');
+  if (item.rateStatus === 'short') return t('reqRateShort');
+  if (item.rateStatus === 'buffered') return t('reqRateBuffered');
+  return t('reqRateUnavailable');
+}
+
+function reqTimeBasisText(basis) {
+  if (basis === 'request-start') return t('reqTimeRequestStart');
+  if (basis === 'planner-created') return t('reqTimePlannerCreated');
+  return t('reqTimeUnknown');
+}
+
+function renderRequestDetailDrawer() {
+  const drawer = $('requests-detail-drawer'), body = $('requests-detail-body'), inspectBtn = $('requests-inspect-session');
+  if (!drawer || !body) return;
+  const items = Array.isArray(requestsData?.items) ? requestsData.items : [];
+  const item = selectedRequestId ? items.find(r => r.id === selectedRequestId) || null : null;
+  hidden('requests-detail-drawer', !item);
+  if (!item) { body.replaceChildren(); return; }
+
+  hidden('requests-inspect-session', !item.conversationId);
+  if (inspectBtn) inspectBtn.dataset.conversationId = item.conversationId || '';
+
+  const mkRow = (k, v) => {
+    const row = document.createElement('div');
+    row.className = 'req-detail-row';
+    row.append(
+      Object.assign(document.createElement('span'), { className: 'req-detail-k', textContent: k }),
+      Object.assign(document.createElement('span'), { className: 'req-detail-v', textContent: v, title: v }),
+    );
+    return row;
+  };
+  const mkCard = (title, rows, note = '') => {
+    const card = document.createElement('div');
+    card.className = 'req-detail-card';
+    card.append(Object.assign(document.createElement('div'), { className: 'req-detail-sec', textContent: title }), ...rows);
+    if (note) card.append(Object.assign(document.createElement('div'), { className: 'req-detail-note', textContent: note }));
+    return card;
+  };
+
+  const tokRows = [
+    mkRow(t('reqColInput'), item.uncached !== null ? count(item.uncached) : '—'),
+    mkRow(t('cacheRead'), item.cacheRead !== null ? count(item.cacheRead) : '—'),
+    mkRow(t('cacheWrite'), item.cacheWrite !== null ? count(item.cacheWrite) : '—'),
+    mkRow(t('reqColOutput'), item.output !== null ? count(item.output) : '—'),
+    mkRow(t('reqDetailVisibleThinking'), (item.responseOutput !== null || item.thinkingOutput !== null)
+      ? `${item.responseOutput !== null ? count(item.responseOutput) : '—'} / ${item.thinkingOutput !== null ? count(item.thinkingOutput) : '—'}`
+      : '—'),
+    mkRow(t('reqColCache'), item.cacheHitRate !== null ? percent(item.cacheHitRate) : '—'),
+  ];
+
+  const speedVal = item.tps !== null
+    ? `${rate(item.tps)} tok/s`
+    : (item.rawDecodeTps !== null ? `— (${rate(item.rawDecodeTps)} raw)` : '—');
+  const timingRows = [
+    mkRow(t('reqColSpeed'), speedVal),
+    mkRow(t('e2eSpeed'), item.e2eTps !== null ? `${rate(item.e2eTps)} tok/s` : '—'),
+    mkRow(t('reqColTtft'), item.ttft !== null ? `${item.ttft.toFixed(2)}s` : '—'),
+    mkRow(t('reqDetailDuration'), item.duration !== null ? `${item.duration.toFixed(2)}s` : '—'),
+    mkRow(t('reqDetailRateBasis'), reqRateBasisText(item)),
+  ];
+
+  const costRows = item.priced && item.costBreakdown ? [
+    mkRow(t('reqColCost'), formatReqUsd(item.estimatedCostUsd)),
+    mkRow(t('reqColInput'), formatReqUsd(item.costBreakdown.inputUsd)),
+    mkRow(t('cacheRead'), formatReqUsd(item.costBreakdown.cacheReadUsd)),
+    ...(item.costBreakdown.cacheWriteUsd > 0 ? [mkRow(t('cacheWrite'), formatReqUsd(item.costBreakdown.cacheWriteUsd))] : []),
+    mkRow(t('reqColOutput'), formatReqUsd(item.costBreakdown.outputUsd)),
+  ] : [mkRow(t('reqColCost'), t('reqDetailUnpriced'))];
+
+  const metaRows = [
+    mkRow(t('reqColModel'), item.model || '—'),
+    mkRow(t('reqColTime'), formatReqFullTime(item.at)),
+    mkRow(t('reqDetailTimeBasis'), reqTimeBasisText(item.timeBasis)),
+    mkRow(t('sessionRoleLabel'), reqRoleLabel(item.role) || '—'),
+    mkRow(t('reqDetailSession'), item.sessionTitle || (item.conversationId ? item.conversationId.slice(0, 8) : '—')),
+    ...(item.stepIndex !== null ? [mkRow(t('auditTabSteps'), t('auditStepRef', { n: item.stepIndex }))] : []),
+  ];
+
+  body.replaceChildren(
+    mkCard(t('reqDetailTokens'), tokRows, t('reqDetailCacheFormula')),
+    mkCard(t('reqDetailTiming'), timingRows),
+    mkCard(t('reqDetailCost'), costRows, t('reqDetailCostNote')),
+    mkCard(t('reqDetailSession'), metaRows),
+  );
+}
+
+const REQ_DD_CONFIG = {
+  scope: { triggerId: 'requests-scope', labelId: 'requests-scope-label', menuId: 'requests-scope-menu' },
+  model: { triggerId: 'requests-model', labelId: 'requests-model-label', menuId: 'requests-model-menu' },
+  role: { triggerId: 'requests-role', labelId: 'requests-role-label', menuId: 'requests-role-menu' },
+};
+let openReqDropdown = null;
+
+function reqModelBrand(model) {
+  const s = String(model || '').toLowerCase();
+  if (!s) return 'generic';
+  if (/gemini|hydrogen|carbon|neon|argon|google|gemma|palm|imagen/.test(s)) return 'gemini';
+  if (/claude|anthropic|opus|sonnet|haiku/.test(s)) return 'claude';
+  if (/gpt|openai|codex|\bo1\b|\bo3\b|\bo4\b/.test(s)) return 'openai';
+  return 'generic';
+}
+
+function createReqBrandIcon(model, sm = false) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const brand = reqModelBrand(model);
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', `req-brand-icon is-${brand}${sm ? ' is-sm' : ''}`);
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS(ns, 'use');
+  use.setAttribute('href', `#brand-${brand}`);
+  svg.append(use);
+  return svg;
+}
+
+function createReqCheckSvg() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'req-dd-check');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(ns, 'path');
+  p.setAttribute('d', 'm3.5 8.5 3 3 6-6.5');
+  svg.append(p);
+  return svg;
+}
+
+function getReqDropdownOptions(kind) {
+  if (kind === 'scope') {
+    return [
+      { value: 'session', label: t('requestsScopeSession') },
+      { value: 'local', label: t('requestsScopeLocal') },
+      { value: 'account', label: t('requestsScopeAccount') },
+    ];
+  }
+  if (kind === 'role') {
+    return [
+      { value: 'all', label: t('requestsAllRoles') },
+      { value: 'main', label: t('requestsRoleMain') },
+      { value: 'worker', label: t('requestsRoleWorker') },
+    ];
+  }
+  const models = Array.isArray(requestsData?.models) ? requestsData.models : [];
+  return [
+    { value: '', label: t('requestsAllModels') },
+    ...models.map(m => ({ value: m, label: m })),
+  ];
+}
+
+function getReqDropdownValue(kind) {
+  if (kind === 'scope') return requestsScope;
+  if (kind === 'role') return requestsRole;
+  return requestsModel;
+}
+
+function selectReqDropdownValue(kind, val) {
+  closeReqDropdowns(true);
+  if (kind === 'scope') {
+    if (requestsScope === val) return;
+    requestsScope = val || 'session';
+  } else if (kind === 'role') {
+    if (requestsRole === val) return;
+    requestsRole = val || 'all';
+  } else {
+    if (requestsModel === val) return;
+    requestsModel = val || '';
+  }
+  requestsPage = 1;
+  selectedRequestId = null;
+  syncReqDropdownTriggers();
+  void loadRequestLogs(false);
+}
+
+function syncReqDropdownTriggers() {
+  for (const kind of ['scope', 'model', 'role']) {
+    const cfg = REQ_DD_CONFIG[kind];
+    const trigger = $(cfg.triggerId);
+    const val = getReqDropdownValue(kind);
+    const opts = getReqDropdownOptions(kind);
+    const match = opts.find(o => o.value === val) || opts[0];
+    text(cfg.labelId, match ? match.label : '');
+    if (trigger) {
+      setAttr(trigger, 'title', match ? match.label : '');
+      const isFiltered = (kind === 'scope' && val !== 'session') || (kind === 'model' && Boolean(val)) || (kind === 'role' && val !== 'all');
+      if (isFiltered) trigger.dataset.active = 'true';
+      else delete trigger.dataset.active;
+    }
+  }
+}
+
+function positionReqDropdown(kind) {
+  const cfg = REQ_DD_CONFIG[kind];
+  const trigger = $(cfg.triggerId), menu = $(cfg.menuId);
+  if (!trigger || !menu || menu.hidden) return;
+  const r = trigger.getBoundingClientRect();
+  const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+  menu.style.left = '0px';
+  menu.style.top = '0px';
+  const mw = menu.offsetWidth || 150, mh = menu.offsetHeight || 120;
+  const left = Math.max(8, Math.min(vw - mw - 8, r.right - mw));
+  const below = r.bottom + 5;
+  const above = r.top - mh - 5;
+  const top = (below + mh <= vh - 8 || above < 8) ? Math.min(vh - mh - 8, below) : above;
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(Math.max(8, top))}px`;
+}
+
+function closeReqDropdowns(restoreFocus = false) {
+  if (!openReqDropdown) return;
+  const kind = openReqDropdown;
+  openReqDropdown = null;
+  const cfg = REQ_DD_CONFIG[kind];
+  const trigger = $(cfg.triggerId), menu = $(cfg.menuId);
+  if (menu) menu.hidden = true;
+  if (trigger) {
+    trigger.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) trigger.focus({ preventScroll: true });
+  }
+}
+
+function openReqDropdownMenu(kind) {
+  if (openReqDropdown === kind) { closeReqDropdowns(true); return; }
+  closeReqDropdowns(false);
+  const cfg = REQ_DD_CONFIG[kind];
+  const trigger = $(cfg.triggerId), menu = $(cfg.menuId);
+  if (!trigger || !menu) return;
+  const curVal = getReqDropdownValue(kind);
+  const opts = getReqDropdownOptions(kind);
+  menu.replaceChildren(...opts.map(opt => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'req-dd-opt';
+    btn.dataset.value = opt.value;
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', String(opt.value === curVal));
+    btn.tabIndex = -1;
+    const lead = document.createElement('span');
+    lead.className = 'req-dd-opt-lead';
+    if (kind === 'model' && opt.value) lead.append(createReqBrandIcon(opt.value, true));
+    lead.append(Object.assign(document.createElement('span'), { className: 'req-dd-opt-text', textContent: opt.label, title: opt.label }));
+    btn.append(lead, createReqCheckSvg());
+    btn.addEventListener('click', () => selectReqDropdownValue(kind, opt.value));
+    return btn;
+  }));
+  menu.hidden = false;
+  trigger.setAttribute('aria-expanded', 'true');
+  openReqDropdown = kind;
+  positionReqDropdown(kind);
+  (menu.querySelector('[aria-selected=true]') || menu.firstElementChild)?.focus({ preventScroll: true });
+}
+
+function renderRequestsView() {
+  if (panelView !== 'requests') return;
+  const tbody = $('requests-tbody');
+  syncReqDropdownTriggers();
+
+  if (requestsLoading && !requestsData) {
+    text('requests-status', t('requestsLoading'));
+    hidden('requests-status', false);
+    hidden('requests-table-wrap', true);
+    hidden('requests-pagination', true);
+    hidden('requests-detail-drawer', true);
+    return;
+  }
+  if (requestsError) {
+    text('requests-status', requestsError);
+    hidden('requests-status', false);
+    hidden('requests-table-wrap', true);
+    hidden('requests-pagination', true);
+    hidden('requests-detail-drawer', true);
+    return;
+  }
+  const data = requestsData;
+  if (!data) return;
+
+  const models = Array.isArray(data.models) ? data.models : [];
+  if (requestsModel && !models.includes(requestsModel)) requestsModel = '';
+  syncReqDropdownTriggers();
+
+  const total = data.total || 0;
+  text('requests-total-badge', count(total));
+  setAttr($('requests-total-badge'), 'title', t('requestsCount', { n: count(total) }));
+  text('requests-models-badge', count((Array.isArray(data.models) ? data.models : []).length));
+  const items = Array.isArray(data.items) ? data.items : [];
+  if (requestsScope === 'account' && data.accountAvailable === false) {
+    text('requests-status', t('requestsAccountUnavailable'));
+    hidden('requests-status', false);
+    hidden('requests-table-wrap', true);
+    hidden('requests-pagination', true);
+    hidden('requests-detail-drawer', true);
+    return;
+  }
+  if (!items.length) {
+    text('requests-status', t('requestsEmpty'));
+    hidden('requests-status', false);
+    hidden('requests-table-wrap', true);
+    hidden('requests-pagination', true);
+    hidden('requests-detail-drawer', true);
+    return;
+  }
+
+  hidden('requests-status', true);
+  hidden('requests-table-wrap', false);
+  if (tbody) {
+    const rows = items.map(item => {
+      const tr = document.createElement('tr');
+      tr.tabIndex = 0;
+      tr.dataset.requestId = item.id;
+      tr.setAttribute('aria-selected', String(selectedRequestId === item.id));
+      const selectRow = () => {
+        selectedRequestId = selectedRequestId === item.id ? null : item.id;
+        for (const rowEl of tbody.querySelectorAll('tr')) {
+          rowEl.setAttribute('aria-selected', String(rowEl.dataset.requestId === selectedRequestId));
+        }
+        renderRequestDetailDrawer();
+      };
+      tr.addEventListener('click', selectRow);
+      tr.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); selectRow(); } });
+
+      const td = (cls, val, tip = '') => {
+        const cell = Object.assign(document.createElement('td'), { className: cls, textContent: val });
+        if (tip) setAttr(cell, 'title', tip);
+        return cell;
+      };
+      const modelTd = document.createElement('td');
+      modelTd.className = 'col-model';
+      const wrap = document.createElement('span');
+      wrap.className = 'req-model-cell';
+      wrap.append(
+        createReqBrandIcon(item.model),
+        Object.assign(document.createElement('span'), { className: 'req-model-name', textContent: item.model || '—', title: item.model || '' }),
+      );
+      const roleTag = reqRoleLabel(item.role);
+      if (roleTag) {
+        const badge = Object.assign(document.createElement('span'), { className: 'req-role-pill', textContent: roleTag });
+        badge.dataset.role = item.role;
+        wrap.append(badge);
+      }
+      modelTd.append(wrap);
+
+      const speedTip = item.tps !== null ? `${rate(item.tps)} tok/s (${t('reqRateOk')})` : reqRateBasisText(item);
+      const speedTd = document.createElement('td');
+      speedTd.className = `col-num col-speed${item.tps === null ? ' req-dim' : ''}`;
+      setAttr(speedTd, 'title', speedTip);
+      if (item.tps !== null) {
+        speedTd.append(
+          document.createTextNode(String(Math.round(item.tps))),
+          Object.assign(document.createElement('span'), { className: 'req-unit', textContent: ' tok/s' }),
+        );
+      } else {
+        speedTd.textContent = '—';
+      }
+      const ttftText = item.ttft !== null ? `${item.ttft.toFixed(1)}s` : '—';
+      const costText = item.priced ? formatReqUsd(item.estimatedCostUsd) : '—';
+      const cacheText = item.cacheRead !== null ? compact(item.cacheRead) : '—';
+      const cacheTip = item.cacheHitRate !== null ? `${count(item.cacheRead)} (${percent(item.cacheHitRate)})` : '';
+
+      tr.append(
+        td('col-time', formatReqTime(item.at), formatReqFullTime(item.at)),
+        modelTd,
+        td(`col-num col-cost${item.priced ? '' : ' req-dim'}`, costText, item.priced ? t('reqDetailCostNote') : t('reqDetailUnpriced')),
+        td('col-num col-input', item.uncached !== null ? count(item.uncached) : '—'),
+        td('col-num col-output', item.output !== null ? count(item.output) : '—'),
+        td('col-num col-cache', cacheText, cacheTip),
+        speedTd,
+        td(`col-num col-ttft${item.ttft === null ? ' req-dim' : ''}`, ttftText),
+      );
+      return tr;
+    });
+    tbody.replaceChildren(...rows);
+  }
+
+  const page = data.page || 1, totalPages = data.totalPages || 1, pageSize = data.pageSize || 50;
+  const from = (page - 1) * pageSize + 1, to = Math.min(total, from + items.length - 1);
+  hidden('requests-pagination', false);
+  text('requests-page-info', t('reqPageInfo', { page: smallCount(page), totalPages: smallCount(totalPages), from: count(from), to: count(to), total: count(total) }));
+  const prevBtn = $('requests-prev-btn'), nextBtn = $('requests-next-btn');
+  if (prevBtn) prevBtn.disabled = page <= 1 || requestsLoading;
+  if (nextBtn) nextBtn.disabled = page >= totalPages || requestsLoading;
+  renderRequestDetailDrawer();
 }
 
 async function loadAudit(force = false) {
@@ -1037,20 +2220,18 @@ async function loadInsights(force = false) {
   insightsLoading = true; insightsError = null;
   renderInsightsView();
   try {
-    const requestedDate = selectedHeatmapDate || '';
     const params = new URLSearchParams();
     if (force) params.set('force', '1');
     const statusEl = $('insights-status-filter'), sortEl = $('insights-sort'), searchEl = $('insights-search');
     if (statusEl?.value) params.set('status', statusEl.value);
     if (sortEl?.value) params.set('sort', sortEl.value);
     if (searchEl?.value?.trim()) params.set('query', searchEl.value.trim());
-    if (requestedDate) params.set('date', requestedDate);
     const res = await transportFetch(`/api/insights?${params}`, { cache: 'no-store' });
     if (!res.ok) throw new Error(t('panelUnavailable'));
     const value = await res.json();
     if (epoch === insightsEpoch) {
       insightsData = value;
-      insightsLoadedDate = requestedDate || null;
+      insightsSessionsLimit = INSIGHTS_SESSIONS_STEP;
     }
   } catch (err) {
     if (epoch === insightsEpoch) insightsError = err?.message || t('panelUnavailable');
@@ -1065,7 +2246,7 @@ async function loadInsights(force = false) {
   }
 }
 
-function renderDistList(id, items, { tone, metric, formatVal }) {
+function renderDistList(id, items, { tone, metric, formatVal, mono = false }) {
   const el = $(id);
   if (!el) return;
   const list = Array.isArray(items) ? items : [];
@@ -1077,239 +2258,62 @@ function renderDistList(id, items, { tone, metric, formatVal }) {
   const maxMetric = Math.max(1, ...top.map(item => Number(metric(item)) || 0));
   el.replaceChildren(...top.map(item => {
     const wrap = document.createElement('div'); wrap.className = 'dist-item';
-    const row = document.createElement('div'); row.className = 'dist-row';
-    const nameWrap = document.createElement('span'); nameWrap.className = 'dist-name-wrap';
-    const dot = document.createElement('i'); dot.className = `dist-dot dist-tone-${tone}`; dot.setAttribute('aria-hidden', 'true');
-    const name = Object.assign(document.createElement('span'), { className: 'dist-name', textContent: item.name });
-    setAttr(name, 'title', item.name);
-    nameWrap.append(dot, name);
-    const valText = formatVal(item);
-    const val = Object.assign(document.createElement('span'), { className: 'dist-val', textContent: valText });
-    setAttr(val, 'title', valText);
-    row.append(nameWrap, val);
     const bar = document.createElement('div'); bar.className = 'dist-bar'; bar.setAttribute('aria-hidden', 'true');
     const rawVal = Math.max(0, Number(metric(item)) || 0);
-    const pct = rawVal > 0 ? Math.max(2, Math.min(100, (rawVal / maxMetric) * 100)) : 0;
+    const pct = rawVal > 0 ? Math.max(4, Math.min(100, (rawVal / maxMetric) * 100)) : 0;
     const fill = document.createElement('i'); fill.className = `dist-tone-${tone}`; fill.style.width = `${pct.toFixed(1)}%`;
     bar.append(fill);
-    wrap.append(row, bar);
+    const row = document.createElement('div'); row.className = 'dist-row';
+    const nameWrap = document.createElement('span'); nameWrap.className = 'dist-name-wrap';
+    const name = Object.assign(document.createElement('span'), { className: mono ? 'dist-name is-mono' : 'dist-name', textContent: item.name });
+    setAttr(name, 'title', item.name);
+    nameWrap.append(name);
+    const formatted = formatVal(item);
+    const val = document.createElement('span'); val.className = 'dist-val';
+    if (typeof formatted === 'string') {
+      val.append(Object.assign(document.createElement('span'), { className: 'dist-val-strong', textContent: formatted }));
+      setAttr(val, 'title', formatted);
+    } else {
+      const parts = [];
+      if (formatted.prefix) parts.push(Object.assign(document.createElement('span'), { textContent: formatted.prefix }));
+      if (formatted.strong) parts.push(Object.assign(document.createElement('span'), { className: 'dist-val-strong', textContent: formatted.strong }));
+      if (formatted.suffix) parts.push(Object.assign(document.createElement('span'), { textContent: formatted.suffix }));
+      val.append(...parts);
+      setAttr(val, 'title', [formatted.prefix, formatted.strong, formatted.suffix].filter(Boolean).join(''));
+    }
+    row.append(nameWrap, val);
+    wrap.append(bar, row);
     return wrap;
   }));
 }
 
-const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-function parseIsoDay(dateStr) {
-  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
-  const d = new Date(`${dateStr}T00:00:00Z`);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
-let heatmapTipScrollTop = 0, activeHeatmapTipCell = null;
-
-function hideHeatmapTip() {
-  activeHeatmapTipCell = null;
-  const tip = $('insights-heatmap-tip');
-  if (tip) tip.hidden = true;
-}
-
-function positionHeatmapTip(cell) {
-  const tip = $('insights-heatmap-tip');
-  if (!tip || tip.hidden || !cell?.isConnected || panelView !== 'insights') {
-    hideHeatmapTip();
-    return;
-  }
-  const rect = cell.getBoundingClientRect();
-  const rTip = tip.getBoundingClientRect();
-  const frame = $('insights-heatmap-section')?.closest('.widget')?.getBoundingClientRect();
-  const minLeft = Math.max(8, (frame ? frame.left : 0) + 8);
-  const maxRight = Math.min(window.innerWidth - 8, (frame ? frame.right : window.innerWidth) - 8);
-  const maxLeft = Math.max(minLeft, maxRight - rTip.width);
-  const left = Math.max(minLeft, Math.min(maxLeft, rect.left + rect.width / 2 - rTip.width / 2));
-  const above = rect.top - rTip.height - 6;
-  const top = above >= 8 ? above : Math.min(window.innerHeight - rTip.height - 8, rect.bottom + 6);
-  tip.style.left = `${left}px`;
-  tip.style.top = `${top}px`;
-}
-
-function showHeatmapTip(cell, item) {
-  const tip = $('insights-heatmap-tip');
-  if (!tip || !cell || !item) return;
-  activeHeatmapTipCell = cell;
-  heatmapTipScrollTop = $('insights-view')?.scrollTop ?? 0;
-  tip.textContent = t('insightsHeatmapTip', {
-    date: item.date,
-    sessions: smallCount(item.sessions || 0),
-    tokens: compact(item.tokens || 0),
-  });
-  tip.hidden = false;
-  positionHeatmapTip(cell);
-}
-
-function toggleHeatmapDate(nextDate) {
-  selectedHeatmapDate = selectedHeatmapDate === nextDate ? null : nextDate;
-  const total = insightsData?.totalMatchingSessions ?? 0;
-  const loaded = Array.isArray(insightsData?.sessions) ? insightsData.sessions.length : 0;
-  if (insightsLoadedDate || total > loaded) {
-    void loadInsights(false);
-  } else {
-    renderInsightsView();
-  }
-}
-
-function isMonotonicHeatmap(heat) {
-  if (!Array.isArray(heat) || heat.length < 2) return false;
-  let prev = null;
-  for (const item of heat) {
-    const parsed = parseIsoDay(item?.date);
-    if (!parsed) return false;
-    if (prev !== null && parsed.getTime() <= prev) return false;
-    prev = parsed.getTime();
-  }
-  return true;
-}
-
-function renderInsightsHeatmap(heat) {
-  setAttr($('heatmap-metric-sessions'), 'aria-pressed', String(heatmapMetric === 'sessions'));
-  setAttr($('heatmap-metric-tokens'), 'aria-pressed', String(heatmapMetric === 'tokens'));
-  const heatGrid = $('insights-heatmap-grid'), monthsEl = $('insights-heatmap-months'), wdEl = $('insights-heatmap-weekdays');
-  hideHeatmapTip();
-  if (!heatGrid || !heat.length) return;
-
-  const focusDate = document.activeElement?.closest?.('#insights-heatmap-grid')
-    ? document.activeElement.dataset.date || null
-    : null;
-  const vals = heat.map(d => (heatmapMetric === 'tokens' ? d.tokens : d.sessions) || 0);
-  const maxVal = Math.max(1, ...vals);
-
-  let activeDays = 0, streak = 0, peakVal = -1;
-  for (let i = 0; i < heat.length; i++) {
-    if ((heat[i]?.sessions || 0) > 0) activeDays++;
-    if (vals[i] > peakVal) peakVal = vals[i];
-  }
-  for (let i = heat.length - 1; i >= 0; i--) {
-    if ((heat[i]?.sessions || 0) > 0) streak++;
-    else if (i === heat.length - 1) continue;
-    else break;
-  }
-  const peakText = peakVal > 0
-    ? (heatmapMetric === 'tokens' ? `${compact(peakVal)} tok` : t('insightsHeatmapPeakSessions', { n: smallCount(peakVal) }))
-    : '—';
-  text('insights-heatmap-meta', t('insightsHeatmapSummary', {
-    days: smallCount(activeDays),
-    streak: smallCount(streak),
-    peak: peakText,
-  }));
-  text('insights-heatmap-range', heat[0]?.date && heat.at(-1)?.date ? `${heat[0].date.slice(5)} – ${heat.at(-1).date.slice(5)}` : '');
-
-  if (wdEl) {
-    wdEl.replaceChildren(...t('insightsWeekdays').split(',').slice(0, 7).map(lbl => {
-      const sp = document.createElement('span');
-      sp.textContent = lbl;
-      return sp;
-    }));
-  }
-
-  const aligned = isMonotonicHeatmap(heat);
-  const firstDow = aligned ? (parseIsoDay(heat[0].date).getUTCDay() + 6) % 7 : 0;
-  const colsCount = Math.ceil((firstDow + heat.length) / 7);
-  heatGrid.style.setProperty('--hm-cols', String(colsCount));
-
-  if (monthsEl) {
-    monthsEl.style.gridTemplateColumns = `repeat(${colsCount}, minmax(0, 1fr))`;
-    const labels = [];
-    if (aligned) {
-      const zhLang = language.language === 'zh-CN' || language.language === 'zh-TW';
-      let lastMonth = -1, lastCol = -3;
-      for (let c = 0; c < colsCount; c++) {
-        let colMonth = -1;
-        for (let r = 0; r < 7; r++) {
-          const item = heat[c * 7 + r - firstDow];
-          const parsed = parseIsoDay(item?.date);
-          if (!parsed) continue;
-          const m = parsed.getUTCMonth() + 1;
-          if (parsed.getUTCDate() === 1) { colMonth = m; break; }
-          if (colMonth === -1) colMonth = m;
-        }
-        if (colMonth !== -1 && colMonth !== lastMonth) {
-          lastMonth = colMonth;
-          if (c - lastCol >= 2 && (colsCount < 4 || c <= colsCount - 2)) {
-            const sp = document.createElement('span');
-            sp.textContent = zhLang ? `${colMonth}月` : MONTHS_EN[colMonth - 1];
-            sp.style.gridColumn = String(c + 1);
-            sp.style.gridRow = '1';
-            labels.push(sp);
-            lastCol = c;
-          }
-        }
-      }
-    }
-    monthsEl.replaceChildren(...labels);
-  }
-
-  const cols = [];
-  for (let c = 0; c < colsCount; c++) {
-    const col = document.createElement('div');
-    col.className = 'heatmap-col';
-    for (let r = 0; r < 7; r++) {
-      const idx = c * 7 + r - firstDow;
-      const d = idx >= 0 && idx < heat.length ? heat[idx] : null;
-      if (!d) {
-        const pad = document.createElement('span');
-        pad.className = 'heatmap-cell is-pad';
-        pad.setAttribute('aria-hidden', 'true');
-        col.append(pad);
-        continue;
-      }
-      const val = (heatmapMetric === 'tokens' ? d.tokens : d.sessions) || 0;
-      const lvl = val <= 0 ? 0 : Math.min(4, Math.ceil((val / maxVal) * 4));
-      const cell = document.createElement('button');
-      cell.type = 'button';
-      cell.className = 'heatmap-cell';
-      cell.dataset.date = d.date;
-      cell.dataset.level = String(lvl);
-      const label = t('insightsHeatmapTip', {
-        date: d.date,
-        sessions: smallCount(d.sessions || 0),
-        tokens: compact(d.tokens || 0),
-      });
-      setAttr(cell, 'aria-label', label);
-      setAttr(cell, 'aria-pressed', String(selectedHeatmapDate === d.date));
-      cell.addEventListener('pointerenter', () => showHeatmapTip(cell, d));
-      cell.addEventListener('pointerleave', hideHeatmapTip);
-      cell.addEventListener('focus', () => showHeatmapTip(cell, d));
-      cell.addEventListener('blur', hideHeatmapTip);
-      cell.addEventListener('click', () => toggleHeatmapDate(d.date));
-      col.append(cell);
-    }
-    cols.push(col);
-  }
-  heatGrid.replaceChildren(...cols);
-  if (focusDate) {
-    for (const btn of heatGrid.querySelectorAll('button[data-date]')) {
-      if (btn.dataset.date === focusDate) {
-        btn.focus({ preventScroll: true });
-        break;
-      }
-    }
-  }
-}
-
 function renderInsightsView() {
-  if (panelView !== 'insights') return;
-  const statusEl = $('insights-status');
+  if (panelView !== 'insights' && panelView !== 'sessions') return;
+  const statusId = panelView === 'sessions' ? 'sessions-status' : 'insights-status';
   if (insightsLoading && !insightsData) {
-    text('insights-status', t('insightsScanning'));
-    hidden('insights-status', false);
+    text(statusId, t('insightsScanning'));
+    hidden(statusId, false);
     return;
   }
   if (insightsError) {
-    text('insights-status', insightsError);
-    hidden('insights-status', false);
+    text(statusId, insightsError);
+    hidden(statusId, false);
   } else {
     hidden('insights-status', true);
+    hidden('sessions-status', true);
   }
   if (!insightsData) return;
+
+  if (insightsData.cacheInfo) {
+    const cacheMeta = t('insightsCacheMeta', { total: insightsData.cacheInfo.totalScanned, ms: insightsData.cacheInfo.scanMs });
+    text('insights-cache-meta', cacheMeta);
+    text('insights-overview-meta', cacheMeta);
+  }
+
+  if (panelView === 'sessions') {
+    renderSessionsList();
+    return;
+  }
 
   const credits = insightsData.accountCredits || snapshot?.accountCredits || null;
   const creditsBar = $('insights-credits-bar');
@@ -1411,10 +2415,6 @@ function renderInsightsView() {
     }
   }
 
-  // Activity heatmap
-  const heat = Array.isArray(insightsData.heatmap) ? insightsData.heatmap : [];
-  renderInsightsHeatmap(heat);
-
   // Token composition across sessions
   const ic = insightsData.composition || {};
   const compParts = [
@@ -1436,9 +2436,13 @@ function renderInsightsView() {
     }));
     compLegend.replaceChildren(...compParts.map(p => {
       const item = document.createElement('span'); item.className = 'composition-legend-item';
+      const left = document.createElement('span'); left.className = 'composition-legend-left';
       const dot = document.createElement('i'); dot.className = `composition-legend-dot composition-seg-${p.id}`;
+      const name = Object.assign(document.createElement('span'), { className: 'composition-legend-name', textContent: p.label });
+      left.append(dot, name);
       const pct = Math.round((p.val / (compSum || 1)) * 100);
-      item.append(dot, Object.assign(document.createElement('span'), { textContent: `${p.label} ${pct}%` }));
+      const val = Object.assign(document.createElement('span'), { className: 'composition-legend-val', textContent: `${compact(p.val)} · ${pct}%` });
+      item.append(left, val);
       setAttr(item, 'title', `${p.label}: ${count(p.val)}`);
       return item;
     }));
@@ -1462,53 +2466,151 @@ function renderInsightsView() {
   renderDistList('insights-dist-projects', projects, {
     tone: 'projects',
     metric: p => p.tokens || p.sessions || 0,
-    formatVal: p => `${t('insightsUnitSessions', { n: smallCount(p.sessions) })} · ${compact(p.tokens)} toks`,
+    formatVal: p => ({ prefix: `${t('insightsUnitSessions', { n: smallCount(p.sessions) })} · `, strong: `${compact(p.tokens)} toks` }),
   });
   renderDistList('insights-dist-skills', skills, {
     tone: 'skills',
     metric: s => s.count || 0,
-    formatVal: s => `${t('insightsUnitRuns', { n: smallCount(s.count) })} · ${t('insightsUnitSessions', { n: smallCount(s.sessions) })}`,
+    formatVal: s => ({ strong: t('insightsUnitRuns', { n: smallCount(s.count) }), suffix: ` · ${t('insightsUnitSessions', { n: smallCount(s.sessions) })}` }),
   });
   renderDistList('insights-dist-tools', tools, {
     tone: 'tools',
+    mono: true,
     metric: item => item.count || 0,
     formatVal: item => t('insightsUnitCalls', { n: count(item.count) }),
   });
   renderDistList('insights-dist-commands', commands, {
     tone: 'commands',
+    mono: true,
     metric: item => item.count || 0,
     formatVal: item => t('insightsUnitRuns', { n: count(item.count) }),
   });
+}
 
-  // Sessions list
-  const allSessions = Array.isArray(insightsData.sessions) ? insightsData.sessions : [];
-  const sessions = selectedHeatmapDate
-    ? allSessions.filter(s => Array.isArray(s.activeDates) && s.activeDates.includes(selectedHeatmapDate))
-    : allSessions;
-  const dateFilterBtn = $('insights-date-filter');
-  if (dateFilterBtn) {
-    dateFilterBtn.hidden = !selectedHeatmapDate;
-    dateFilterBtn.textContent = selectedHeatmapDate ? t('insightsHeatmapClearDate', { date: selectedHeatmapDate }) : '';
+function formatPanelLiveDuration(sec) {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
+  if (sec < 60) return '<1m';
+  const m = Math.floor(sec / 60), h = Math.floor(m / 60);
+  if (h >= 24) return `${Math.floor(h / 24)}d ${h % 24}h`;
+  if (h > 0) return `${h}h ${m % 60}m`;
+  return `${m}m`;
+}
+
+function panelLiveActivityLabel(kind) {
+  return t(kind === 'waiting' ? 'liveActWaiting' : kind === 'command' ? 'liveActCommand' : kind === 'thinking' ? 'liveActThinking' : kind === 'status' ? 'liveActStatus' : kind === 'tool' ? 'liveActTool' : 'liveActRunning');
+}
+
+function renderPanelLiveSessions() {
+  const panel = $('panel-live-sessions');
+  const listEl = $('panel-live-list');
+  if (!panel || !listEl) return;
+  const list = Array.isArray(snapshot?.runningSessions) ? snapshot.runningSessions : [];
+  if (!list.length) {
+    panel.hidden = true;
+    delete listEl.dataset.signature;
+    return;
   }
-  text('insights-sessions-title', t('insightsSessionsTitle', { n: count(selectedHeatmapDate ? sessions.length : (insightsData.totalMatchingSessions ?? sessions.length)) }));
+  panel.hidden = false;
+  const blockerCount = list.filter(s => Boolean(s.waitingBlocker)).length;
+  const baseCount = t('liveSessionsCount', { n: list.length });
+  text('panel-live-count', blockerCount > 0 ? `${baseCount} · ${t('liveSessionsBlocked', { n: blockerCount })}` : baseCount);
+  const curCid = String(activeConversationId() || snapshot?.speed?.conversationId || '').toLowerCase();
+  const sig = JSON.stringify([list, curCid, language.language]);
+  if (listEl.dataset.signature === sig) return;
+  listEl.dataset.signature = sig;
+  listEl.replaceChildren(...list.map(s => {
+    const isCur = Boolean(curCid && String(s.id || '').toLowerCase() === curCid);
+    const item = document.createElement('div');
+    item.className = `panel-live-item${isCur ? ' is-current' : ''}${s.waitingBlocker ? ' is-blocker' : ''}`;
+    item.dataset.liveSessionId = s.id;
+    item.setAttribute('role', 'button');
+    item.tabIndex = 0;
+    if (isCur) { item.dataset.current = 'true'; item.setAttribute('aria-current', 'true'); }
+    const top = document.createElement('div'); top.className = 'panel-live-top';
+    const dot = document.createElement('span'); dot.className = s.waitingBlocker ? 'panel-live-dot is-blocker' : 'panel-live-dot'; dot.setAttribute('aria-hidden', 'true');
+    const name = Object.assign(document.createElement('span'), { className: 'panel-live-name', textContent: s.title });
+    top.append(dot, name);
+    if (isCur) top.append(Object.assign(document.createElement('span'), { className: 'panel-here-tag', textContent: t('liveSessionsHere') }));
+    const durText = formatPanelLiveDuration(s.durationSec);
+    if (durText) top.append(Object.assign(document.createElement('span'), { className: 'panel-live-dur', textContent: durText }));
+    item.append(top);
+    const actRow = document.createElement('div'); actRow.className = 'panel-live-act';
+    actRow.append(Object.assign(document.createElement('span'), { className: 'panel-live-verb', textContent: panelLiveActivityLabel(s.activity?.kind) }));
+    if (s.activity?.detail) actRow.append(Object.assign(document.createElement('span'), { className: 'panel-live-detail', textContent: `· ${s.activity.detail}` }));
+    item.append(actRow);
+    if (s.waitingBlocker) {
+      const blk = document.createElement('div'); blk.className = 'panel-live-blocker';
+      blk.append(Object.assign(document.createElement('span'), { className: 'panel-live-blocker-tag', textContent: t(s.waitingBlocker.kind === 'approval' ? 'liveBlockerApproval' : 'liveBlockerQuestion') }));
+      if (s.waitingBlocker.detail) blk.append(Object.assign(document.createElement('span'), { className: 'panel-live-blocker-text', textContent: s.waitingBlocker.detail }));
+      item.append(blk);
+    }
+    if (s.stepProgress && s.stepProgress.total > 0) {
+      const bar = document.createElement('div'); bar.className = 'panel-live-step';
+      bar.append(
+        Object.assign(document.createElement('span'), { className: 'panel-live-step-tag', textContent: t('liveSessionsStep', { done: s.stepProgress.done, total: s.stepProgress.total }) }),
+        Object.assign(document.createElement('span'), { className: 'panel-live-step-text', textContent: s.stepProgress.current || '' }),
+      );
+      item.append(bar);
+    }
+    const foot = document.createElement('div'); foot.className = 'panel-live-foot';
+    const metrics = document.createElement('span'); metrics.className = 'panel-live-metrics';
+    const parts = [];
+    if (typeof s.tps === 'number') parts.push(`${s.tps} t/s`);
+    if (typeof s.contextPercent === 'number') parts.push(`${s.contextPercent}%`);
+    metrics.append(document.createTextNode(parts.join(' · ') || (s.stepCount ? `${s.stepCount} steps` : '')));
+    if (typeof s.contextPercent === 'number') {
+      const mc = document.createElement('span'); mc.className = 'panel-live-ctx';
+      const mf = document.createElement('i'); mf.style.width = `${Math.max(4, Math.min(100, s.contextPercent))}%`;
+      mc.append(mf); metrics.append(mc);
+    }
+    const detBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'panel-live-detail-btn', textContent: `${t('liveSessionsDetail')} ›` });
+    const openDetail = () => { setInspectedConversation(s.id); showCard('context'); showPanelView('session'); };
+    detBtn.addEventListener('click', e => { e.stopPropagation(); openDetail(); });
+    foot.append(metrics, detBtn);
+    item.append(foot);
+    item.addEventListener('click', openDetail);
+    item.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(); } });
+    return item;
+  }));
+}
+
+function renderSessionsList() {
+  renderPanelLiveSessions();
+  if (!insightsData) return;
+  // Sessions list
+  const sessions = Array.isArray(insightsData.sessions) ? insightsData.sessions : [];
+  const totalMatching = Math.max(sessions.length, Number(insightsData.totalMatchingSessions) || 0);
+  text('insights-sessions-title', t('insightsSessionsTitle', { n: count(totalMatching) }));
   if (insightsData.cacheInfo) {
     text('insights-cache-meta', t('insightsCacheMeta', { total: insightsData.cacheInfo.totalScanned, ms: insightsData.cacheInfo.scanMs }));
   }
   const sessList = $('insights-sessions-list');
+  const sessFoot = $('insights-sessions-foot');
+  const activeSessFootId = (document.activeElement?.id === 'insights-sessions-more' || document.activeElement?.id === 'insights-sessions-less')
+    ? document.activeElement.id
+    : null;
+  const curCid = String(activeConversationId() || snapshot?.speed?.conversationId || '').toLowerCase();
   if (sessList) {
     if (!sessions.length) {
       sessList.replaceChildren(Object.assign(document.createElement('div'), {
         className: 'insights-status',
-        textContent: selectedHeatmapDate ? t('insightsEmptyDate', { date: selectedHeatmapDate }) : t('insightsEmpty'),
+        textContent: t('insightsEmpty'),
       }));
+      if (sessFoot) { sessFoot.hidden = true; sessFoot.replaceChildren(); }
     } else {
-      sessList.replaceChildren(...sessions.slice(0, 100).map(s => {
-        const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'session-row';
+      const visibleLimit = Math.min(sessions.length, Math.max(INSIGHTS_SESSIONS_STEP, insightsSessionsLimit));
+      sessList.replaceChildren(...sessions.slice(0, visibleLimit).map(s => {
+        const isCur = Boolean(curCid && String(s.id || '').toLowerCase() === curCid);
+        const btn = document.createElement('button'); btn.type = 'button'; btn.className = isCur ? 'session-row is-current' : 'session-row';
+        if (isCur) { btn.dataset.current = 'true'; btn.setAttribute('aria-current', 'true'); }
         const top = document.createElement('div'); top.className = 'session-row-top';
+        const titleWrap = document.createElement('span'); titleWrap.className = 'session-row-title-wrap';
         const title = Object.assign(document.createElement('span'), { className: 'session-row-title', textContent: s.title });
+        titleWrap.append(title);
+        if (isCur) titleWrap.append(Object.assign(document.createElement('span'), { className: 'panel-here-tag', textContent: t('liveSessionsHere') }));
         const costTag = s.estimatedCostUsd !== null ? formatUsd(s.estimatedCostUsd) : '—';
         const badge = Object.assign(document.createElement('span'), { className: 'audit-badge', textContent: `${compact(s.totalTokens)} · ${costTag}` });
-        top.append(title, badge);
+        top.append(titleWrap, badge);
         const meta = document.createElement('div'); meta.className = 'session-row-meta';
         meta.append(
           Object.assign(document.createElement('span'), { textContent: [s.project, s.model, s.archived ? t('insightsArchived') : s.status].filter(Boolean).join(' · ') }),
@@ -1522,32 +2624,85 @@ function renderInsightsView() {
         });
         return btn;
       }));
+      if (sessFoot) {
+        const hasMore = visibleLimit < sessions.length;
+        const canCollapse = visibleLimit > INSIGHTS_SESSIONS_STEP;
+        if (!hasMore && !canCollapse) {
+          sessFoot.hidden = true;
+          sessFoot.replaceChildren();
+        } else {
+          const actions = document.createElement('div');
+          actions.className = 'insights-sessions-foot-actions';
+          let moreBtn = null, lessBtn = null;
+          if (hasMore) {
+            moreBtn = document.createElement('button');
+            moreBtn.type = 'button';
+            moreBtn.id = 'insights-sessions-more';
+            moreBtn.className = 'drilldown-more-btn';
+            moreBtn.textContent = t('insightsSessionsMore');
+            moreBtn.addEventListener('click', () => {
+              insightsSessionsLimit = Math.min(sessions.length, visibleLimit + INSIGHTS_SESSIONS_STEP);
+              renderInsightsView();
+            });
+            actions.append(moreBtn);
+          }
+          if (canCollapse) {
+            lessBtn = document.createElement('button');
+            lessBtn.type = 'button';
+            lessBtn.id = 'insights-sessions-less';
+            lessBtn.className = 'drilldown-more-btn';
+            lessBtn.textContent = t('insightsSessionsLess');
+            lessBtn.addEventListener('click', () => {
+              insightsSessionsLimit = INSIGHTS_SESSIONS_STEP;
+              renderInsightsView();
+            });
+            actions.append(lessBtn);
+          }
+          const meta = Object.assign(document.createElement('span'), {
+            className: 'insights-sessions-foot-meta',
+            textContent: t('insightsSessionsCount', { shown: count(visibleLimit), total: count(totalMatching) }),
+          });
+          sessFoot.replaceChildren(actions, meta);
+          sessFoot.hidden = false;
+          if (activeSessFootId) {
+            const focusTarget = (activeSessFootId === 'insights-sessions-more' ? (moreBtn || lessBtn) : (lessBtn || moreBtn));
+            focusTarget?.focus({ preventScroll: true });
+          }
+        }
+      }
     }
   }
 }
 
 function renderUsageSummary(usage){
-  const entry=$('panel-usage-entry');
-  if(!entry)return;
+  const box=$('session-usage-overview');
+  if(!box)return;
   const hasUsage=Boolean(usage);
-  hidden('panel-usage-entry',!hasUsage);
+  hidden('session-usage-overview',!(panelView==='session'&&hasUsage));
   if(!hasUsage)return;
-  const todayTokens=usage.todayTokens,monthTokens=usage.monthTokens;
-  const hasToday=Number.isSafeInteger(todayTokens)&&todayTokens>=0;
-  const hasMonth=Number.isSafeInteger(monthTokens)&&monthTokens>=0;
-  text('panel-usage-today',hasToday?compact(todayTokens):'—');
-  text('panel-usage-today-unit',` ${tokUnit(hasToday?todayTokens:0)}`);
-  hidden('panel-usage-today-unit',!hasToday);
-  text('panel-usage-month',hasMonth?compact(monthTokens):'—');
-  text('panel-usage-month-unit',` ${tokUnit(hasMonth?monthTokens:0)}`);
-  hidden('panel-usage-month-unit',!hasMonth);
+  const scopeTag=usage.scope==='local'?t('usageScopeLocal'):t('usageScopeAccount');
+  text('session-usage-scope-label',`${t('usageOverviewTitle')} · ${scopeTag}`);
+  const items=[
+    ['today',usage.todayTokens],
+    ['week',usage.weekTokens],
+    ['month',usage.monthTokens],
+    ['total',usage.totalTokens],
+  ];
+  for(const [key,val] of items){
+    const valid=Number.isSafeInteger(val)&&val>=0;
+    text(`panel-usage-${key}`,valid?compact(val):'—');
+    text(`panel-usage-${key}-unit`,` ${tokUnit(valid?val:0)}`);
+    hidden(`panel-usage-${key}-unit`,!valid);
+    setAttr($(`panel-usage-${key}-cell`),'title',valid?`${count(val)} ${tokUnit(val)}`:'');
+  }
 }
 
 function render() {
   if (!snapshot) return;
-  const groups = snapshot.groups || [], speed = snapshot.speed, composerModel = snapshot.composerModel || null;
+  const groups = language.entitledQuotaGroups(snapshot.groups), speed = snapshot.speed, composerModel = snapshot.composerModel || null;
   renderAccountCredits(snapshot.accountCredits || null);
   hidden('strip-session-reset', !inspectedConversationId);
+  if (panelView === 'sessions') renderPanelLiveSessions();
   const modelSig = `${composerModel || ''}\n${speed?.model || ''}`;
   if (lastModelSig === null) lastModelSig = modelSig;
   else if (modelSig !== lastModelSig) { lastModelSig = modelSig; selectedGroup = null; }
@@ -1570,7 +2725,8 @@ function render() {
   if (panelSpot) {
     text('panel-group-name', group ? groupLabel(group) : '—');
     hidden('panel-active-group', !group);
-    const pace = group ? language.groupQuotaPace(group, now, { dailyWorkHours: snapshot?.usage?.dailyWorkHours }) : null;
+    const forecastEnabled = snapshot?.preferences?.quotaForecast === true;
+    const pace = forecastEnabled && group ? language.groupQuotaPace(group, now, { dailyWorkHours: snapshot?.usage?.dailyWorkHours }) : null;
     const badge = $('panel-quota-pace');
     if (badge) {
       hidden('panel-quota-pace', !pace);
@@ -1590,6 +2746,7 @@ function render() {
   $('week-details').setAttribute('aria-label',t(isArgon?'argonWeek':'week'));
   renderQuota('5h','five',now); renderQuota('weekly','week',now);
   renderQuotaStrip(now);
+  renderAccountQuotas(snapshot.account || null, snapshot.accountQuotas || [], now);
   const sibWrap = $('panel-quota-siblings');
   if (sibWrap) {
     const siblings = group ? groups.filter(g => g.id !== group.id) : groups;
@@ -1635,11 +2792,13 @@ function render() {
       for (const w of wins) {
         const winEl = btn.querySelector(`.sibling-win[data-window="${w}"]`);
         if (!winEl) continue;
-        const b = g?.windows?.[w], remaining = language.quotaRemaining(b), val = b?.disabled ? t('unavailableQuota') : percent(remaining);
+        const b = g?.windows?.[w], remaining = language.quotaRemaining(b);
+        const ratio = typeof remaining === 'number' ? (quotaBarMode === 'used' ? Math.max(0, Math.min(1, 1 - remaining)) : remaining) : null;
+        const val = b?.disabled ? t('unavailableQuota') : percent(ratio);
         const valEl = winEl.querySelector('.sibling-val'), fillEl = winEl.querySelector('.sibling-bar i');
         if (valEl && valEl.textContent !== val) valEl.textContent = val;
         if (fillEl) {
-          const nextWidth = typeof remaining === 'number' ? `${remaining * 100}%` : '0%';
+          const nextWidth = typeof ratio === 'number' ? `${ratio * 100}%` : '0%';
           const nextBg = remaining !== null && remaining < .05 ? 'var(--pulse-danger)' : '';
           if (fillEl.style.width !== nextWidth) fillEl.style.width = nextWidth;
           if (fillEl.style.background !== nextBg) fillEl.style.background = nextBg;
@@ -1863,6 +3022,7 @@ function render() {
   contextLimitControl?.update();
   renderContextComposition(speed?.contextComposition||null);
   text('strip-cache',percent(cache?.hitRate));text('cache-rate',percent(cache?.hitRate));
+  setAttr($('strip-cache'),'data-has-rate',Number.isFinite(cache?.hitRate)?'true':null);
   const tokens=usage?.tokens || cache;
   const hasTotal=tokens?.measuredRequests&&Number.isSafeInteger(tokens.totalTokens)&&tokens.totalTokens>=0;
   text('strip-cache-total-num',hasTotal?compact(tokens.totalTokens):'—');
@@ -1896,11 +3056,16 @@ function render() {
   $('cache-seg-miss').style.width=meterSum?`${(missVal/meterSum)*100}%`:'0%';
   $('cache-seg-out').style.width=meterSum?`${(outVal/meterSum)*100}%`:'0%';
   hidden('cache-write-row',!(tokens?.cacheWriteTokens>0));
-  const estCost=speed?.estimatedCost;
-  hidden('session-cost-row',!(estCost?.hasPriced&&estCost.totalUsd!==null));
-  if(estCost?.hasPriced&&estCost.totalUsd!==null){
+  const taskEstCost=taskUsage?.estimatedCost?.hasPriced&&taskUsage.estimatedCost.totalUsd!==null?taskUsage.estimatedCost:null;
+  const ownEstCost=speed?.estimatedCost?.hasPriced&&speed.estimatedCost.totalUsd!==null?speed.estimatedCost:null;
+  const estCost=taskEstCost||ownEstCost;
+  hidden('session-cost-row',!estCost);
+  if(estCost){
     text('session-cost-value',`${formatUsd(estCost.totalUsd)} (${t('estimatedBadge')})`);
-    setTip($('session-cost-row'),t('estimatedCostTitle'));
+    const costTip=taskEstCost&&ownEstCost&&taskUsage?.subagents>0
+      ?`${t('estimatedCostTitle')} · ${t('taskOwn')}: ${formatUsd(ownEstCost.totalUsd)} / ${formatUsd(taskEstCost.totalUsd)}`
+      :t('estimatedCostTitle');
+    setTip($('session-cost-row'),costTip);
   }
   hidden('task-own-row',!taskUsage);hidden('task-subagents-row',!taskUsage);
   text('task-subagents-label',taskUsage?(taskUsage.isSwarm?t('taskSwarm',{n:count(taskUsage.subagents)}):t('taskSubagents',{n:count(taskUsage.subagents)})):'');
@@ -1965,6 +3130,10 @@ function render() {
     }else if(taskUsage?.isSwarm){
       routeLabel=t('routeSwarm',{n:count(taskUsage.subagents)});
       routeTip=taskUsage.swarmTitle?`Swarm · ${taskUsage.swarmTitle}`:t('taskSwarm',{n:count(taskUsage.subagents)});
+    }else if(routeMeta?.isSwarmMember){
+      const roleKey=routeMeta.agentRole==='monitor'?'roleMonitor':routeMeta.agentRole==='coordinator'?'roleCoordinator':'roleWorker';
+      routeLabel=routeMeta.swarmMemberName?`Swarm · ${routeMeta.swarmMemberName}`:t(roleKey);
+      routeTip=[routeMeta.swarmTitle?`Swarm · ${routeMeta.swarmTitle}`:'Swarm',routeMeta.swarmMemberName||t(roleKey),routeMeta.swarmMemberPhase||''].filter(Boolean).join(' · ');
     }else if(routeMeta?.isSubagent||routeMeta?.isSidecar){
       const roleKey=routeMeta.isSidecar?'roleSidecar':routeMeta.agentRole==='monitor'?'roleMonitor':routeMeta.agentRole==='coordinator'?'roleCoordinator':'roleWorker';
       routeLabel=t(roleKey);
@@ -1981,7 +3150,7 @@ function render() {
     const models=taskUsage&&taskModels.length?taskModels:sessionModels;
     const surges=speed?.cacheMissSurges||0;
     const roleMeta=speed?.sessionMeta||null;
-    const showOrch=Boolean(taskUsage||sessionModels.length>1||surges>0||roleMeta?.isSubagent||roleMeta?.isSidecar);
+    const showOrch=Boolean(taskUsage||sessionModels.length>1||surges>0||roleMeta?.isSubagent||roleMeta?.isSidecar||roleMeta?.isSwarmMember);
     hidden('orchestration-breakdown',!showOrch);
     if(showOrch){
       const orchSig=JSON.stringify([language.language,models,taskUsage?.poolBreakdown||null,taskUsage?.roleBreakdown||null,taskUsage?.agents||null,taskUsage?.isSwarm||false,taskUsage?.swarmTitle||null,surges,speed?.cacheMissSurgeTokens||0,roleMeta,swarmRosterFilter]);
@@ -2023,9 +3192,10 @@ function render() {
             sec.append(mkRow(`${roleLabels[rk]} (${rv.agents})`,`${compact(rv.totalTokens)} ${tokUnit(rv.totalTokens)}`));
           }
           nodes.push(sec);
-        }else if(roleMeta?.isSubagent||roleMeta?.isSidecar){
+        }else if(roleMeta?.isSwarmMember||roleMeta?.isSubagent||roleMeta?.isSidecar){
           const roleKey=roleMeta.isSidecar?'roleSidecar':roleMeta.agentRole==='monitor'?'roleMonitor':roleMeta.agentRole==='coordinator'?'roleCoordinator':'roleWorker';
-          nodes.push(mkRow(t('sessionRoleLabel'),t(roleKey)));
+          const roleVal=roleMeta.isSwarmMember&&roleMeta.swarmMemberName?`${t(roleKey)} · ${roleMeta.swarmMemberName}`:t(roleKey);
+          nodes.push(mkRow(t('sessionRoleLabel'),roleVal));
         }
         if(models.length){
           const sec=mkEl('div','breakdown-section');
@@ -2071,15 +3241,20 @@ function render() {
           for(const a of visibleAgents){
             const item=mkEl('div',a.killed?'roster-item is-ended':'roster-item');
             const wsTag=a.workspaceMode&&a.workspaceMode!=='inherit'?` [${a.workspaceMode}]`:'';
-            const killedTag=a.killed?` · ${t('swarmStatusKilled')}`:'';
+            const phaseTag=a.killed?` · ${t('swarmStatusKilled')}`:(a.phase?` · ${a.phase}`:'');
+            const ctxPct=a.context&&a.context.maxTokens>0?`${Math.round(a.context.usedFraction*100)}%`:'';
+            const hitPct=typeof a.cacheHitRate==='number'?`${Math.round(a.cacheHitRate*100)}%`:'';
+            const mismatchTip=a.modelMismatch&&a.desiredModel?` (≠ ${a.desiredModel})`:'';
             const tokText=compact(a.tokens),reqText=t('reqCountShort',{n:smallCount(a.requests)});
-            setTip(item,`${a.label}${wsTag}${killedTag} · ${a.model} — ${tokText} · ${reqText}`);
+            const subMetrics=[reqText,ctxPct?`ctx ${ctxPct}`:'',hitPct?`hit ${hitPct}`:''].filter(Boolean).join(' · ');
+            setTip(item,`${a.label}${wsTag}${phaseTag} · ${a.model}${mismatchTip} — ${tokText} · ${subMetrics}`);
             const top=mkEl('div','roster-top'),left=mkEl('span','roster-left');
             left.append(mkEl('span','roster-dot'),mkEl('span','roster-name',shortName(a.label)));
             if(a.workspaceMode&&a.workspaceMode!=='inherit')left.append(mkEl('span','roster-ws',a.workspaceMode));
             top.append(left,mkEl('span','roster-tok',tokText));
             const sub=mkEl('div','roster-sub');
-            sub.append(mkEl('span','roster-model',a.model),mkEl('span','roster-req',reqText));
+            const modelText=a.modelMismatch&&a.desiredModel?`${a.model} ≠`:a.model;
+            sub.append(mkEl('span','roster-model',modelText),mkEl('span','roster-req',subMetrics));
             item.append(top,sub);
             if(!a.killed&&(a.tokens||0)>0){
               const bar=mkEl('div','roster-bar'),fill=mkEl('i');
@@ -2216,9 +3391,9 @@ function refreshBusy(busy){
   button.dataset.i18nAria=busy?'refreshing':'refreshStats';button.title=t(button.dataset.i18nAria);button.setAttribute('aria-label',button.title);
 }
 function refreshManually(eventOrSync=false){
-  if(panelView==='insights'){void loadInsights(true);return;}
+  if(panelView==='insights'||panelView==='sessions'){void loadInsights(true);return;}
   if(manualRequest)return;
-  const syncUsage=eventOrSync===true||panelView==='activity'||panelView==='models';
+  const syncUsage=eventOrSync===true||panelView==='models';
   refreshBusy(true);const started=performance.now();
   manualRequest=(async()=>{
     try{
@@ -2256,6 +3431,7 @@ function refresh(force = false, {usageSync=false}={}) {
     if (force) params.set('force','1');
     if (needContextDetail) { params.set('contextDetail','1'); lastContextDetailAt = Date.now(); }
     if (usageSync) params.set('usageSync','1');
+    if (panelView === 'sessions') params.set('includeLiveSessions','1');
     if (didSyncUsageScope || localGet('ag-pulse-usage-scope')) params.set('usageScope', usageScope.scope);
     const response = await transportFetch(`/api/metrics?${params}`,{cache:'no-store'});
     if (!response.ok) throw new Error(t('panelUnavailable'));
@@ -2265,7 +3441,7 @@ function refresh(force = false, {usageSync=false}={}) {
     const preservedUsage = reqScopeEpoch !== scopeRequestEpoch && snapshot?.usage ? snapshot.usage : value.usage;
     snapshot = preservedUsage === value.usage ? value : {...value, usage: preservedUsage};
     if(Object.hasOwn(value,'theme'))themeController.setHostTheme(value.theme);
-    if(value.preferences){didSyncUsageScope=true;syncUsageGuide(value.preferences);preferences.sync(value.preferences);speedStyle.sync(value.preferences);hostUiLocalization.sync(value.preferences);barColorsPref.sync(value.preferences);themeModePref.sync(value.preferences);usageScope.sync(value.preferences);contextLimit.sync(value.preferences);}
+    if(value.preferences){didSyncUsageScope=true;syncUsageGuide(value.preferences);preferences.sync(value.preferences);speedStyle.sync(value.preferences);hostUiLocalization.sync(value.preferences);barColorsPref.sync(value.preferences);themeModePref.sync(value.preferences);panelThemePref.sync(value.preferences);panelWallpaperPref.sync(value.preferences);usageScope.sync(value.preferences);contextLimit.sync(value.preferences);}
     serverOffset = Date.parse(value.serverTime) - Date.now();
     if (!Number.isFinite(serverOffset)) serverOffset = 0;
     render();
@@ -2276,7 +3452,9 @@ function refresh(force = false, {usageSync=false}={}) {
   } finally {
     pending = false; refreshRequest=null; inFlightUsageSync=false;
     clearTimeout(timer);
-    if (queuedRefresh) {
+    if (pageHidden) {
+      timer = null;
+    } else if (queuedRefresh) {
       const nextForce = queuedRefreshForce, nextUsageSync = queuedRefreshUsageSync;
       queuedRefresh = false; queuedRefreshForce = false; queuedRefreshUsageSync = false;
       void refresh(nextForce, {usageSync: nextUsageSync});
@@ -2288,8 +3466,79 @@ function refresh(force = false, {usageSync=false}={}) {
   return refreshRequest;
 }
 
-$('comp-view-bar')?.addEventListener('click',()=>{compositionView='bar';renderContextComposition(snapshot?.speed?.contextComposition||null);});
-$('comp-view-list')?.addEventListener('click',()=>{compositionView='list';renderContextComposition(snapshot?.speed?.contextComposition||null);});
+function setPanelCompositionView(next){
+  const normalized=PANEL_COMPOSITION_VIEWS.includes(next)?next:'pie';
+  if(compositionView===normalized)return;
+  compositionView=normalized;
+  localSet('ag-pulse-panel-composition-view',normalized);
+  renderContextComposition(snapshot?.speed?.contextComposition||null);
+}
+$('comp-view-bar')?.addEventListener('click',()=>setPanelCompositionView('bar'));
+$('comp-view-pie')?.addEventListener('click',()=>setPanelCompositionView('pie'));
+$('comp-view-list')?.addEventListener('click',()=>setPanelCompositionView('list'));
+$('comp-view-map')?.addEventListener('click',()=>setPanelCompositionView('map'));
+$('comp-copy-report')?.addEventListener('click',async()=>{
+  const comp=snapshot?.speed?.contextComposition||null;
+  const labels=Object.fromEntries(Object.entries(COMP_LABELS).map(([k,v])=>[k,t(v)]));
+  const report=buildContextReport({composition:comp,model:snapshot?.speed?.context?.model||snapshot?.speed?.model||'',labels});
+  const btn=$('comp-copy-report');
+  if(!report||!btn)return;
+  let copied=false;
+  try{
+    if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(report);copied=true;}
+  }catch{}
+  if(!copied){
+    try{
+      const ta=document.createElement('textarea');ta.value=report;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.left='-9999px';
+      document.body.append(ta);ta.select();copied=document.execCommand('copy');ta.remove();
+    }catch{}
+  }
+  btn.textContent=t(copied?'compositionCopied':'compositionCopyFailed');
+  clearTimeout(compCopyTimer);
+  compCopyTimer=setTimeout(()=>{if($('comp-copy-report'))$('comp-copy-report').textContent=t('compositionCopyReport');},1600);
+});
+let handoffSkillTimer=null;
+function currentHandoffSkillPrompt(){
+  const cid=activeConversationId()||snapshot?.speed?.conversationId||null;
+  const model=snapshot?.speed?.context?.model||snapshot?.speed?.model||'';
+  return buildHandoffSkillPrompt({conversationId:cid||'',goal:t('handoffDefaultGoal'),model,locale:language.language});
+}
+function syncHandoffVisibility(){
+  const enabled=handoffPref?.enabled===true;
+  hidden('comp-handoff-btn',!enabled);
+  const btn=$('comp-handoff-btn');
+  if(btn)setAttr(btn,'title',t('handoffTitle'));
+}
+$('comp-handoff-btn')?.addEventListener('click',async()=>{
+  const btn=$('comp-handoff-btn');
+  const labelEl=$('comp-handoff-btn-text')||btn;
+  if(!btn)return;
+  const cid=activeConversationId()||snapshot?.speed?.conversationId||null;
+  const model=snapshot?.speed?.context?.model||snapshot?.speed?.model||'';
+  let launched=false;
+  try{
+    const res=await fetch('/api/handoff',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conversationId:cid,goal:t('handoffDefaultGoal'),model,locale:language.language})});
+    if(res.ok){
+      const data=await res.json().catch(()=>null);
+      if(data?.ok&&data.conversationId){
+        launched=true;
+        labelEl.textContent=`${t('handoffSkillSent')} · ${String(data.conversationId).slice(0,8)}`;
+      }
+    }
+  }catch{}
+  if(!launched){
+    const prompt=currentHandoffSkillPrompt();
+    if(!prompt)return;
+    let copied=false;
+    try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(prompt);copied=true;}}catch{}
+    if(!copied){
+      try{const ta=document.createElement('textarea');ta.value=prompt;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.left='-9999px';document.body.append(ta);ta.select();copied=document.execCommand('copy');ta.remove();}catch{}
+    }
+    labelEl.textContent=t(copied?'handoffSkillCopied':'compositionCopyFailed');
+  }
+  clearTimeout(handoffSkillTimer);
+  handoffSkillTimer=setTimeout(()=>{handoffSkillTimer=null;const el=$('comp-handoff-btn-text')||$('comp-handoff-btn');if(el)el.textContent=t('handoffButton');},2600);
+});
 $('trend-mode-total')?.addEventListener('click',()=>{trendMode='total';renderContextComposition(snapshot?.speed?.contextComposition||null);});
 $('trend-mode-delta')?.addEventListener('click',()=>{trendMode='delta';renderContextComposition(snapshot?.speed?.contextComposition||null);});
 $('token-base-toggle')?.addEventListener('click',()=>{tokenBaseExpanded=!tokenBaseExpanded;renderTokenBaseDrilldown(snapshot?.speed?.contextComposition?.customization);});
@@ -2314,24 +3563,81 @@ $('strip-session-reset')?.addEventListener('click',()=>{
   void refresh(false);
   if(auditOpen)void loadAudit(false);
 });
+for (const kind of ['scope', 'model', 'role']) {
+  const cfg = REQ_DD_CONFIG[kind];
+  const trigger = $(cfg.triggerId), menu = $(cfg.menuId);
+  trigger?.addEventListener('click', () => openReqDropdownMenu(kind));
+  trigger?.addEventListener('keydown', event => {
+    if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key)) {
+      event.preventDefault();
+      openReqDropdownMenu(kind);
+    }
+  });
+  menu?.addEventListener('keydown', event => {
+    const opts = [...menu.querySelectorAll('.req-dd-opt')];
+    const cur = opts.indexOf(document.activeElement);
+    if (event.key === 'Escape') { event.preventDefault(); closeReqDropdowns(true); return; }
+    if (event.key === 'ArrowDown') { event.preventDefault(); opts[(cur + 1 + opts.length) % opts.length]?.focus(); return; }
+    if (event.key === 'ArrowUp') { event.preventDefault(); opts[(cur - 1 + opts.length) % opts.length]?.focus(); return; }
+    if (event.key === 'Home') { event.preventDefault(); opts[0]?.focus(); return; }
+    if (event.key === 'End') { event.preventDefault(); opts.at(-1)?.focus(); return; }
+    if (event.key === 'Tab') { closeReqDropdowns(false); }
+  });
+}
+document.addEventListener('pointerdown', event => {
+  if (!openReqDropdown) return;
+  const cfg = REQ_DD_CONFIG[openReqDropdown];
+  const tEl = $(cfg.triggerId), mEl = $(cfg.menuId);
+  if (!tEl?.contains(event.target) && !mEl?.contains(event.target)) closeReqDropdowns(false);
+});
+window.addEventListener('resize', () => { if (openReqDropdown) positionReqDropdown(openReqDropdown); });
+window.addEventListener('scroll', () => { if (openReqDropdown) positionReqDropdown(openReqDropdown); }, true);
+$('requests-refresh-btn')?.addEventListener('click', () => { closeReqDropdowns(false); void loadRequestLogs(true); });
+$('requests-prev-btn')?.addEventListener('click', () => { if (requestsPage > 1) { requestsPage--; selectedRequestId = null; void loadRequestLogs(false); } });
+$('requests-next-btn')?.addEventListener('click', () => { if (requestsPage < (requestsData?.totalPages || 1)) { requestsPage++; selectedRequestId = null; void loadRequestLogs(false); } });
+$('requests-detail-close')?.addEventListener('click', () => { selectedRequestId = null; renderRequestsView(); });
+$('requests-inspect-session')?.addEventListener('click', event => {
+  const cid = event.currentTarget?.dataset?.conversationId || '';
+  if (!cid) return;
+  setInspectedConversation(cid);
+  showPanelView('session');
+  void refresh(false);
+});
 $('insights-refresh-btn')?.addEventListener('click',()=>{void loadInsights(true);});
+$('sessions-refresh-btn')?.addEventListener('click',()=>{void loadInsights(true);});
 $('insights-status-filter')?.addEventListener('change',()=>{void loadInsights(false);});
 $('insights-sort')?.addEventListener('change',()=>{void loadInsights(false);});
 $('insights-search')?.addEventListener('input',()=>{
   clearTimeout(insightsSearchTimer);
   insightsSearchTimer=setTimeout(()=>void loadInsights(false),200);
 });
-$('heatmap-metric-sessions')?.addEventListener('click',()=>{heatmapMetric='sessions';renderInsightsView();});
-$('heatmap-metric-tokens')?.addEventListener('click',()=>{heatmapMetric='tokens';renderInsightsView();});
-$('insights-date-filter')?.addEventListener('click',()=>{toggleHeatmapDate(null);});
-$('insights-view')?.addEventListener('scroll',()=>{const cur=$('insights-view')?.scrollTop??0;if(Math.abs(cur-heatmapTipScrollTop)>=2)hideHeatmapTip();},{passive:true});
-const syncHeatmapTipPosition=()=>{if(activeHeatmapTipCell)positionHeatmapTip(activeHeatmapTipCell);};
-window.addEventListener('resize',syncHeatmapTipPosition);
-if(typeof ResizeObserver==='function'&&$('insights-heatmap-grid'))new ResizeObserver(syncHeatmapTipPosition).observe($('insights-heatmap-grid'));
+const onVisibilityChange=()=>{if(!document.hidden)refresh();};
+const stickyHead=$('panel-sticky-head');
+let stickyObserver=null;
+const syncStickyHeadHeight=()=>{
+  if(!stickyHead)return;
+  const h=Math.ceil(stickyHead.getBoundingClientRect().height);
+  const style=document.documentElement.style;
+  if(h>0&&style.getPropertyValue('--panel-sticky-height')!==`${h}px`){
+    style.setProperty('--panel-sticky-height',`${h}px`);
+  }
+};
+const startPanelLoops=()=>{
+  pageHidden=false;
+  if(!countdownTimer)countdownTimer=setInterval(updateCountdowns,1000);
+  window.removeEventListener('resize',syncStickyHeadHeight);
+  window.addEventListener('resize',syncStickyHeadHeight);
+  document.removeEventListener('visibilitychange',onVisibilityChange);
+  document.addEventListener('visibilitychange',onVisibilityChange);
+  syncStickyHeadHeight();
+  if(typeof ResizeObserver==='function'&&stickyHead&&!stickyObserver){
+    stickyObserver=new ResizeObserver(syncStickyHeadHeight);
+    stickyObserver.observe(stickyHead);
+  }
+};
 
 $('quota-group').addEventListener('change', event => { selectedGroup = event.target.value === autoGroupId ? null : event.target.value; render(); });
 $('refresh-button').addEventListener('click', refreshManually);
-$('open-panel-activity')?.addEventListener('click',()=>showPanelView('activity'));
 $('open-panel-models')?.addEventListener('click',()=>showPanelView('models'));
 languagePicker=language.mountLanguagePicker({button:$('language-toggle'),parent:document.body,choose:value=>preferences.choose(value)});
 if($('context-limit-slot')){
@@ -2344,15 +3650,74 @@ if($('context-limit-slot')){
     isInterceptorActive:()=>!snapshot?.integration||snapshot.integration.state==='mounted',
   });
 }
+window.addEventListener('message', event => {
+  const payload = event?.data;
+  if (!payload || typeof payload !== 'object') return;
+  if (payload.type === 'ag-pulse-open-appearance') {
+    setAppearancePopoverOpen(true);
+    return;
+  }
+  if (payload.type !== 'ag-pulse-inspect-conversation') return;
+  const cid = typeof payload.conversationId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(payload.conversationId) ? payload.conversationId.toLowerCase() : null;
+  if (!cid) return;
+  setInspectedConversation(cid);
+  showCard('context');
+  showPanelView('session');
+});
+$('panel-appearance-toggle')?.addEventListener('click',event=>{
+  event.stopPropagation();
+  setAppearancePopoverOpen(!appearancePopoverOpen);
+});
+$('panel-wp-file')?.addEventListener('change',event=>{
+  const file=event.target?.files?.[0];
+  if(event.target)event.target.value='';
+  if(file)void uploadCustomWallpaper(file);
+});
+document.addEventListener('pointerdown',event=>{
+  if(!appearancePopoverOpen)return;
+  const pop=$('panel-appearance-popover'),btn=$('panel-appearance-toggle');
+  if(pop?.contains(event.target)||btn?.contains(event.target))return;
+  setAppearancePopoverOpen(false);
+});
+document.addEventListener('keydown',event=>{
+  if(appearancePopoverOpen&&event.key==='Escape'){
+    setAppearancePopoverOpen(false);
+    $('panel-appearance-toggle')?.focus();
+  }
+});
 for(const button of document.querySelectorAll('[data-speed-style-choice]'))button.addEventListener('click',()=>void speedStyle.choose(button.dataset.speedStyleChoice));
+for(const button of document.querySelectorAll('[data-quota-bar-mode]')){
+  setAttr(button,'aria-pressed',String(button.dataset.quotaBarMode===quotaBarMode));
+  button.addEventListener('click',()=>{
+    quotaBarMode=button.dataset.quotaBarMode==='used'?'used':'remaining';
+    localSet('ag-pulse-quota-bar-mode',quotaBarMode);
+    for(const b of document.querySelectorAll('[data-quota-bar-mode]'))setAttr(b,'aria-pressed',String(b.dataset.quotaBarMode===quotaBarMode));
+    if(snapshot)render();
+  });
+}
 $('host-i18n-toggle')?.addEventListener('click',()=>void hostUiLocalization.choose(!hostUiLocalization.enabled));
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-window.addEventListener('pagehide',()=>{preferences.dispose();speedStyle.dispose();hostUiLocalization.dispose();usageScope.dispose();contextLimit.dispose();contextLimitControl?.dispose();usageDashboard?.dispose();languagePicker.close(false);});
-window.addEventListener('pageshow',event=>{if(event.persisted)preferences=connectPreferences();});
-setInterval(updateCountdowns,1000);
+window.addEventListener('pagehide',()=>{
+  pageHidden=true;
+  clearTimeout(timer);timer=null;
+  clearTimeout(insightsSearchTimer);insightsSearchTimer=null;
+  clearInterval(countdownTimer);countdownTimer=null;
+  window.removeEventListener('resize',syncStickyHeadHeight);
+  document.removeEventListener('visibilitychange',onVisibilityChange);
+  stickyObserver?.disconnect();stickyObserver=null;
+  preferences.dispose();speedStyle.dispose();hostUiLocalization.dispose();usageScope.dispose();contextLimit.dispose();contextLimitControl?.dispose();panelThemePref.dispose();panelWallpaperPref.dispose();handoffPref?.dispose?.();handoffSkillPref?.dispose?.();usageDashboard?.dispose();languagePicker.close(false);
+});
+window.addEventListener('pageshow',event=>{
+  if(!event.persisted)return;
+  preferences=connectPreferences();
+  startPanelLoops();
+  void refresh();
+});
+startPanelLoops();
+applyPanelWallpaper();
 applySpeedStyle();
 localize();
 showCard('speed');
+try{if(new URLSearchParams(location.search).get('openAppearance')==='1')setAppearancePopoverOpen(true);}catch{}
 refresh();
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initPanel,{once:true});

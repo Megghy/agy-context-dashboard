@@ -492,3 +492,266 @@ test('identical planner and executor orchestratorSettings do not falsely mark si
   assert.equal(explicitExit.orchestrator?.source, 'trajectory');
   assert.equal(explicitExit.orchestrator?.switched, true);
 });
+
+test('issue #182: plannerConfig.executionModel gating preserves #140 single-model invariant and detects cross-model switches', () => {
+  // Single-model session with saved executionModel in plannerConfig stays orchestrator: null (#140)
+  const single = trajectoryMetrics({
+    trajectory: {
+      cascadeId: coord,
+      steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT' }, { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', plannerResponse: { response: 'ok' } }],
+      generatorMetadata: [
+        {
+          stepIndices: [1],
+          plannerConfig: { planExecuteConfig: { executionModel: 'MODEL_PLACEHOLDER_M525' } },
+          chatModel: { model: 'MODEL_PLACEHOLDER_M533', streamingDuration: '1s', usage: { responseId: 's1', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 1000, outputTokens: 100 } },
+        },
+      ],
+    },
+  });
+  assert.equal(single.orchestrator, null);
+
+  // Cross-model session invoking executionModel detects trajectory Orchestrator and preserves bucket cacheWrite/thinking/context
+  const cross = trajectoryMetrics({
+    trajectory: {
+      cascadeId: coord,
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', plannerResponse: { response: 'plan' } },
+        { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', plannerResponse: { response: 'exec' } },
+      ],
+      generatorMetadata: [
+        {
+          stepIndices: [1],
+          plannerConfig: { planExecuteConfig: { executionModel: 'MODEL_PLACEHOLDER_M525' } },
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M532',
+            streamingDuration: '2s',
+            chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: 20000, maxContextTokens: 1000000 } },
+            usage: { responseId: 'x1', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 5000, cacheReadTokens: 15000, cacheWriteTokens: 500, outputTokens: 800, thinkingOutputTokens: 300 },
+          },
+        },
+        {
+          stepIndices: [2],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M525',
+            streamingDuration: '1s',
+            chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: 22000, maxContextTokens: 1000000 } },
+            usage: { responseId: 'x2', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 2000, cacheReadTokens: 20000, outputTokens: 400, thinkingOutputTokens: 100 },
+          },
+        },
+      ],
+    },
+  });
+  assert.equal(cross.orchestrator?.detected, true);
+  assert.equal(cross.orchestrator?.source, 'trajectory');
+  assert.equal(cross.orchestrator?.switched, true);
+  assert.equal(cross.orchestrator?.configuredExecutor, 'Gemini 4 Hydrogen (High)');
+  assert.equal(cross.orchestrator?.planner?.model, 'Gemini 4 Neon (High)');
+  assert.equal(cross.orchestrator?.planner?.cacheWriteTokens, 500);
+  assert.equal(cross.orchestrator?.planner?.thinkingTokens, 300);
+  assert.equal(cross.orchestrator?.planner?.latestContextTokens, 21300);
+  assert.equal(cross.orchestrator?.planner?.maxContextTokens, 1000000);
+  assert.equal(cross.orchestrator?.executor?.model, 'Gemini 4 Hydrogen (High)');
+  assert.equal(cross.orchestrator?.executor?.thinkingTokens, 100);
+  assert.deepEqual(safeMetrics(cross, coord).orchestrator, cross.orchestrator);
+
+  // Legacy persisted orchestrator bucket without cacheWriteTokens/thinkingTokens/context loads cleanly
+  const legacyOrch = {
+    detected: true,
+    source: 'trajectory',
+    configuredPlanner: null,
+    configuredExecutor: null,
+    switched: true,
+    phaseSwitchCount: 1,
+    coldStartSwitches: 0,
+    planner: { model: 'Orchestrator (Neon)', pool: 'gemini', requests: 1, inputTokens: 1000, cachedTokens: 500, uncachedTokens: 500, outputTokens: 100, totalTokens: 1100, hitRate: 0.5 },
+    executor: null,
+  };
+  const safeLegacy = safeMetrics({ ...cross, orchestrator: legacyOrch }, coord);
+  assert.deepEqual(safeLegacy.orchestrator, legacyOrch);
+});
+
+test('issue #182: Swarm members using gemini-flash-worker-agy avoid false Orchestrator flag, price per model bucket, and surface phase/mismatch/context/hitRate', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'ag-issue-182-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const brainRoot = join(dir, 'brain');
+  const history = new SessionHistory(join(dir, 'history'));
+  const w1 = '22222222-2222-2222-2222-222222222222';
+  const w2 = '33333333-3333-3333-3333-333333333333';
+  await mkdir(join(brainRoot, coord, '.system_generated', 'swarm'), { recursive: true });
+  await writeFile(join(brainRoot, coord, '.system_generated', 'swarm', 'members.json'), JSON.stringify({
+    title: 'Swarm 182 Team',
+    members: {
+      coordinator: { conversation_id: coord, role: 'coordinator', phase: 'RUNNING', applied_model: 'gemini-flash-worker-agy', desired_model: 'gemini-flash-worker-agy', workspace_mode: 'inherit' },
+      'coder-1': { conversation_id: w1, role: 'worker', phase: 'RUNNING', desired_model: 'MODEL_PLACEHOLDER_M532', applied_model: 'gemini-flash-worker-agy', workspace_mode: 'share' },
+      'verifier-1': { conversation_id: w2, role: 'worker', phase: 'KILLED', desired_model: 'MODEL_PLACEHOLDER_M405', applied_model: 'MODEL_PLACEHOLDER_M405', workspace_mode: 'inherit' },
+    },
+  }));
+
+  // Coordinator ran 1M Neon High input ($3) + 1M gemini-flash-worker-agy input ($1.50), trailing model is Hydrogen
+  const coordRaw = {
+    trajectory: {
+      cascadeId: coord,
+      steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT' }, { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', plannerResponse: { response: 'done' } }],
+      generatorMetadata: [
+        {
+          stepIndices: [1],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M532',
+            streamingDuration: '2s',
+            chatStartMetadata: { createdAt: '2026-12-03T10:00:00Z', contextWindowMetadata: { estimatedTokensUsed: 100000, maxContextTokens: 1000000 } },
+            usage: { responseId: 'c-neon', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 0 },
+          },
+        },
+        {
+          stepIndices: [1],
+          chatModel: {
+            model: 'MODEL_PLACEHOLDER_M669',
+            responseModel: 'gemini-flash-worker-agy',
+            streamingDuration: '2s',
+            chatStartMetadata: { createdAt: '2026-12-03T10:01:00Z', contextWindowMetadata: { estimatedTokensUsed: 120000, maxContextTokens: 1000000 } },
+            usage: { responseId: 'c-hydro', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 0 },
+          },
+        },
+      ],
+    },
+  };
+  const w1Raw = {
+    trajectory: {
+      cascadeId: w1,
+      steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT' }],
+      generatorMetadata: [{
+        stepIndices: [0],
+        chatModel: {
+          model: 'MODEL_PLACEHOLDER_M669',
+          responseModel: 'gemini-flash-worker-agy',
+          streamingDuration: '1s',
+          chatStartMetadata: { createdAt: '2026-12-03T10:02:00Z', contextWindowMetadata: { estimatedTokensUsed: 400000, maxContextTokens: 1000000 } },
+          usage: { responseId: 'w1-r1', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 100000, cacheReadTokens: 300000, outputTokens: 10000 },
+        },
+      }],
+    },
+  };
+  const w2Raw = {
+    trajectory: {
+      cascadeId: w2,
+      steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT' }],
+      generatorMetadata: [{
+        stepIndices: [0],
+        chatModel: {
+          model: 'MODEL_PLACEHOLDER_M405',
+          streamingDuration: '1s',
+          chatStartMetadata: { createdAt: '2026-12-03T10:03:00Z', contextWindowMetadata: { estimatedTokensUsed: 50000, maxContextTokens: 1000000 } },
+          usage: { responseId: 'w2-r1', apiProvider: 'API_PROVIDER_ANTHROPIC_VERTEX', inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 0 },
+        },
+      }],
+    },
+  };
+
+  const summaries = {
+    [w1]: { trajectoryMetadata: { parentConversationId: coord, rootConversationId: coord, nestingDepth: 1 } },
+    [w2]: { trajectoryMetadata: { parentConversationId: coord, rootConversationId: coord, nestingDepth: 1 } },
+  };
+  const map = new Map([[coord, coordRaw], [w1, w1Raw], [w2, w2Raw]]);
+  const client = {
+    discover: async () => ({ pid: 1 }),
+    call: async method => method === 'GetUserStatus' ? { userStatus: { email: 'orch-swarm@example.test' } } : {},
+    trajectory: async id => map.get(id),
+    reader: { summaries },
+  };
+  const store = new MetricsStore(client, { history, transcripts: new TranscriptReader({ root: brainRoot }) });
+  t.after(() => store.dispose());
+
+  // Coordinator view: no false Orchestrator detection, stripped (Orchestrator) suffix, accurate multi-model cost ($3 + $1.50 = $4.50, NOT $3.00!)
+  await store.snapshot({ conversationId: coord });
+  await store.delegated.idle();
+  const coordSnap = await store.snapshot({ conversationId: coord });
+  assert.equal(coordSnap.speed.orchestrator, null, 'Swarm coordinator running gemini-flash-worker-agy must not falsely trigger Orchestrator');
+  assert.equal(coordSnap.speed.model, 'Gemini 4 Hydrogen');
+  assert.ok(Math.abs(coordSnap.speed.estimatedCost.totalUsd - 4.50) < 1e-6, `Expected $4.50 per-model cost, got ${coordSnap.speed.estimatedCost.totalUsd}`);
+
+  // Swarm taskUsage inclusive cost includes Claude Sonnet 5.5 ($2.00) + w1 Hydrogen ($0.15 + $0.0225 + $0.075 = $0.2475)
+  assert.ok(coordSnap.speed.taskUsage.estimatedCost?.hasPriced);
+  assert.ok(Math.abs(coordSnap.speed.taskUsage.estimatedCost.totalUsd - (4.50 + 2.00 + 0.2475)) < 1e-6);
+
+  const coderAgent = coordSnap.speed.taskUsage.agents.find(a => a.label === 'Worker (coder-1)');
+  assert.ok(coderAgent);
+  assert.equal(coderAgent.model, 'Gemini 4 Hydrogen');
+  assert.equal(coderAgent.desiredModel, 'Gemini 4 Neon (High)');
+  assert.equal(coderAgent.modelMismatch, true);
+  assert.equal(coderAgent.phase, 'running');
+  assert.equal(coderAgent.killed, false);
+  assert.equal(coderAgent.context.usedTokens, 410000);
+  assert.equal(coderAgent.context.maxTokens, 1000000);
+  assert.ok(Math.abs(coderAgent.cacheHitRate - 0.75) < 1e-9);
+
+  const verifierAgent = coordSnap.speed.taskUsage.agents.find(a => a.label === 'Worker (verifier-1)');
+  assert.ok(verifierAgent);
+  assert.equal(verifierAgent.phase, 'killed');
+  assert.equal(verifierAgent.killed, true);
+  assert.equal(verifierAgent.modelMismatch, undefined);
+  assert.deepEqual(safeTaskUsage(store.sessions.get(coord).data.taskUsage), store.sessions.get(coord).data.taskUsage);
+
+  // Worker view: opening w1 directly stays taskUsage: null, avoids false Orchestrator, surfaces sanitized Swarm membership + ephemeral swarmTitle
+  const workerSnap = await store.snapshot({ conversationId: w1 });
+  await store.delegated.idle();
+  assert.equal(workerSnap.speed.taskUsage, null);
+  assert.equal(workerSnap.speed.orchestrator, null);
+  assert.equal(workerSnap.speed.model, 'Gemini 4 Hydrogen');
+  assert.equal(workerSnap.speed.sessionMeta.isSwarmMember, true);
+  assert.equal(workerSnap.speed.sessionMeta.swarmMemberName, 'coder-1');
+  assert.equal(workerSnap.speed.sessionMeta.swarmMemberPhase, 'running');
+  assert.equal(workerSnap.speed.sessionMeta.swarmWorkspaceMode, 'share');
+  assert.equal(workerSnap.speed.sessionMeta.swarmTitle, 'Swarm 182 Team');
+  const savedWorker = await history.load(account, w1);
+  assert.equal(savedWorker.metrics.sessionMeta.isSwarmMember, true);
+  assert.equal(savedWorker.metrics.sessionMeta.swarmMemberName, 'coder-1');
+  assert.equal(Object.hasOwn(savedWorker.metrics.sessionMeta, 'swarmTitle'), false, 'swarmTitle must remain ephemeral');
+});
+
+test('issue #182: ListConversations fallback discovers Swarm/child conversations when brainRoot is unavailable (Remote SSH)', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'ag-list-fallback-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const history = new SessionHistory(join(dir, 'history'));
+  const w1 = '44444444-4444-4444-4444-444444444444';
+  let listCalls = 0;
+  const rootRaw = {
+    trajectory: {
+      cascadeId: coord,
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        { type: 'CORTEX_STEP_TYPE_GENERIC', metadata: { toolCall: { name: 'swarm' } } },
+      ],
+      generatorMetadata: [{ chatModel: { model: 'MODEL_PLACEHOLDER_M532', usage: { responseId: 'r1', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 100, outputTokens: 50 } } }],
+    },
+  };
+  const childRaw = {
+    trajectory: {
+      cascadeId: w1,
+      steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT' }],
+      generatorMetadata: [{ chatModel: { model: 'MODEL_PLACEHOLDER_M669', usage: { responseId: 'w1', apiProvider: 'API_PROVIDER_GOOGLE_GEMINI', inputTokens: 200, outputTokens: 40 } } }],
+    },
+  };
+  const map = new Map([[coord, rootRaw], [w1, childRaw]]);
+  const client = {
+    discover: async () => ({ pid: 1 }),
+    call: async method => method === 'GetUserStatus' ? { userStatus: { email: 'orch-swarm@example.test' } } : {},
+    trajectory: async id => map.get(id),
+    listChildConversations: async parentId => {
+      listCalls++;
+      return parentId === coord ? [w1] : [];
+    },
+    reader: { summaries: {} },
+  };
+  const store = new MetricsStore(client, { history, transcripts: null });
+  t.after(() => store.dispose());
+
+  await store.snapshot({ conversationId: coord });
+  await store.delegated.idle();
+  const snap = await store.snapshot({ conversationId: coord });
+  assert.equal(listCalls, 1, 'ListConversations fallback should be called once and cached');
+  assert.equal(snap.speed.taskUsage.subagents, 1);
+  assert.equal(snap.speed.taskUsage.loadedSubagents, 1);
+  assert.equal(snap.speed.taskUsage.subagentTokens, 240);
+  assert.equal(snap.speed.taskUsage.agents.find(a => a.role === 'worker')?.model, 'Gemini 4 Hydrogen');
+});

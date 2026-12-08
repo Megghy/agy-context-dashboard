@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -207,5 +208,247 @@ class LifecycleTests(unittest.TestCase):
              patch('sys.stdout', io.StringIO()):
             manager.install(panel_only=True)
         kill_mock.assert_not_called()
+
+    def test_install_and_enable_reject_source_inside_plugins_root_with_zero_writes(self):
+        import shutil
+        import subprocess
+        import sys
+        for rel, expected_pattern in (
+            (Path('.'), 'Do NOT move or delete'),
+            (Path('agy-context-dashboard'), 'must not live inside the Antigravity plugins directory'),
+            (Path('antigrative-dashboard'), 'must not live inside the Antigravity plugins directory'),
+            (Path('nested/checkout'), 'must not live inside the Antigravity plugins directory'),
+            (Path('antigravity-pulse'), 'must not live inside the Antigravity plugins directory'),
+        ):
+            with tempfile.TemporaryDirectory() as case_tmp:
+                case_home = Path(case_tmp)
+                case_plugins = case_home / '.gemini' / 'config' / 'plugins'
+                case_plugin = case_plugins / 'antigravity-pulse'
+                case_config = case_home / '.gemini' / 'config' / 'config.json'
+                case_settings = case_home / 'AppData' / 'Local' / 'AntigravityPulse' / 'settings.json'
+                src_dir = case_plugins if rel == Path('.') else (case_plugins / rel)
+                src_dir.mkdir(parents=True, exist_ok=True)
+                with self.subTest(rel=str(rel)), patch.multiple(
+                    manager,
+                    HOME=case_home,
+                    LOCAL=case_home / 'AppData' / 'Local',
+                    PLUGIN=case_plugin,
+                    CONFIG=case_config,
+                    SETTINGS=case_settings,
+                    SOURCE=src_dir,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, expected_pattern):
+                        manager.install(panel_only=True)
+                    self.assertFalse((case_plugins / '.antigravity-pulse-update.lock').exists())
+                    self.assertFalse(case_config.exists())
+                    self.assertFalse(case_settings.exists())
+                    with self.assertRaisesRegex(RuntimeError, expected_pattern):
+                        manager.enable()
+                    self.assertFalse((case_plugins / '.antigravity-pulse-update.lock').exists())
+
+        # Sibling folder name starting with "plugins" outside the discovery root remains valid.
+        outside_prefix = self.home / '.gemini' / 'config' / 'plugins-backup' / 'agy-context-dashboard'
+        outside_prefix.mkdir(parents=True)
+        for item in ('assets', 'compat', 'sidecars', 'plugin.json', 'manage.py'):
+            src_item = ROOT / item
+            dst_item = outside_prefix / item
+            if src_item.is_dir():
+                shutil.copytree(src_item, dst_item, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            else:
+                shutil.copy2(src_item, dst_item)
+        with patch.object(manager, 'SOURCE', outside_prefix):
+            manager.install(panel_only=True)
+        self.assertTrue((self.plugin / 'plugin.json').is_file())
+
+        # Real subprocess WITHOUT -B on a fresh writable copy inside plugins/ must write zero .pyc or lock files.
+        with tempfile.TemporaryDirectory() as sub_tmp:
+            sub_home = Path(sub_tmp)
+            sub_plugins = sub_home / '.gemini' / 'config' / 'plugins'
+            fresh_shadow = sub_plugins / 'antigrative-dashboard'
+            shutil.copytree(outside_prefix, fresh_shadow)
+            before_files = sorted(str(p.relative_to(sub_home)) for p in sub_home.rglob('*'))
+            env = {k: v for k, v in os.environ.items() if k != 'PYTHONDONTWRITEBYTECODE'}
+            env.update({'HOME': str(sub_home), 'USERPROFILE': str(sub_home)})
+            for action in ('install', 'enable'):
+                args = [sys.executable, str(fresh_shadow / 'manage.py'), action] + (['--panel-only'] if action == 'install' else [])
+                proc = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn('must not live inside the Antigravity plugins directory', proc.stderr)
+            after_files = sorted(str(p.relative_to(sub_home)) for p in sub_home.rglob('*'))
+            self.assertEqual(after_files, before_files)
+
+            # Case-insensitive filesystem check (macOS APFS / Windows NTFS): PLUGINS/a/b rejected & Antigravity-Pulse not self-conflicting.
+            upper_plugins = sub_home / '.gemini' / 'config' / 'PLUGINS'
+            if upper_plugins.exists() and os.path.samestat(upper_plugins.stat(), sub_plugins.stat()):
+                shutil.rmtree(fresh_shadow)
+                case_src = upper_plugins / 'a' / 'b'
+                case_src.mkdir(parents=True)
+                with patch.multiple(
+                    manager,
+                    HOME=sub_home,
+                    LOCAL=sub_home / 'AppData' / 'Local',
+                    PLUGIN=sub_plugins / 'antigravity-pulse',
+                    CONFIG=sub_home / '.gemini' / 'config' / 'config.json',
+                    SETTINGS=sub_home / 'AppData' / 'Local' / 'AntigravityPulse' / 'settings.json',
+                    SOURCE=case_src,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, 'must not live inside the Antigravity plugins directory'):
+                        manager.install(panel_only=True)
+                shutil.rmtree(upper_plugins / 'a')
+                cased_canonical = sub_plugins / 'Antigravity-Pulse'
+                shutil.copytree(self.plugin, cased_canonical)
+                with patch.multiple(
+                    manager,
+                    HOME=sub_home,
+                    LOCAL=sub_home / 'AppData' / 'Local',
+                    PLUGIN=sub_plugins / 'antigravity-pulse',
+                    CONFIG=sub_home / '.gemini' / 'config' / 'config.json',
+                    SETTINGS=sub_home / 'AppData' / 'Local' / 'AntigravityPulse' / 'settings.json',
+                ):
+                    st_buf = io.StringIO()
+                    with patch('sys.stdout', st_buf):
+                        manager.status()
+                    self.assertEqual(json.loads(st_buf.getvalue())['conflictingPluginDirectories'], [])
+                    manager.enable()
+
+        # Lexical symlink inside plugins pointing to external checkout is also rejected before lock creation.
+        if os.name != 'nt':
+            with tempfile.TemporaryDirectory() as sym_tmp:
+                sym_home = Path(sym_tmp)
+                sym_plugins = sym_home / '.gemini' / 'config' / 'plugins'
+                sym_plugins.mkdir(parents=True)
+                sym_entry = sym_plugins / 'agy-context-dashboard'
+                sym_entry.symlink_to(outside_prefix, target_is_directory=True)
+                env = {**os.environ, 'HOME': str(sym_home), 'USERPROFILE': str(sym_home)}
+                proc = subprocess.run(
+                    [sys.executable, str(sym_entry / 'manage.py'), 'install', '--panel-only'],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn('must not live inside the Antigravity plugins directory', proc.stderr)
+                self.assertFalse((sym_plugins / '.antigravity-pulse-update.lock').exists())
+                self.assertFalse((sym_plugins / 'antigravity-pulse').exists())
+
+    def test_duplicate_plugin_entries_block_install_and_enable_and_surface_in_status_and_uninstall(self):
+        plugins_dir = self.plugin.parent
+        shadow_before = plugins_dir / 'agy-context-dashboard'
+        shadow_after = plugins_dir / 'z-shadow-copy'
+        unrelated = plugins_dir / 'another-plugin'
+        malformed = plugins_dir / 'broken-manifest'
+        for folder in (shadow_before, shadow_after, unrelated, malformed):
+            folder.mkdir(parents=True)
+        (shadow_before / 'plugin.json').write_bytes(b'\xef\xbb\xbf{"name": "antigravity-pulse", "version": "1.0.13"}')
+        (shadow_before / 'user-note.txt').write_text('preserve user checkout', encoding='utf-8')
+        manager.atomic_json(shadow_after / 'plugin.json', {'name': 'antigravity-pulse', 'version': '1.0.12'})
+        manager.atomic_json(unrelated / 'plugin.json', {'name': 'unrelated-plugin', 'version': '0.1.0'})
+        (malformed / 'plugin.json').write_text('{not-json', encoding='utf-8')
+        if os.name != 'nt':
+            (plugins_dir / 'dangling-link').symlink_to(self.home / 'nonexistent-target')
+
+        status_buf = io.StringIO()
+        with patch('sys.stdout', status_buf):
+            manager.status()
+        status_json = json.loads(status_buf.getvalue())
+        self.assertFalse(status_json['installed'])
+        self.assertEqual(status_json['conflictingPluginDirectories'], sorted([str(shadow_before), str(shadow_after)]))
+        self.assertIn('pluginConflictHint', status_json)
+
+        with self.assertRaisesRegex(RuntimeError, 'Duplicate plugin directory'):
+            manager.install(panel_only=True)
+        self.assertFalse(self.plugin.exists())
+        self.assertFalse(self.config.exists())
+        self.assertEqual((shadow_before / 'user-note.txt').read_text(encoding='utf-8'), 'preserve user checkout')
+
+        # If a canonical install already existed before a shadow appeared, disable still works while enable is blocked.
+        import shutil
+        shutil.rmtree(shadow_before)
+        shutil.rmtree(shadow_after)
+        manager.install(panel_only=True)
+        shadow_before.mkdir(parents=True)
+        manager.atomic_json(shadow_before / 'plugin.json', {'name': 'antigravity-pulse', 'version': '1.0.13'})
+        (shadow_before / 'user-note.txt').write_text('preserve user checkout', encoding='utf-8')
+
+        with self.assertRaisesRegex(RuntimeError, 'Duplicate plugin directory'):
+            manager.enable()
+        manager.disable()
+        self.assertFalse(manager.json_read(self.settings)['enabled'])
+
+        uninstall_buf = io.StringIO()
+        with patch('sys.stdout', uninstall_buf):
+            manager.uninstall()
+        self.assertFalse(self.plugin.exists())
+        self.assertTrue(shadow_before.exists())
+        self.assertEqual((shadow_before / 'user-note.txt').read_text(encoding='utf-8'), 'preserve user checkout')
+        self.assertIn(str(shadow_before), uninstall_buf.getvalue())
+
+    def test_mixed_source_in_canonical_plugin_directory_refuses_install_enable_and_external_uninstall(self):
+        import shutil
+        self.plugin.mkdir(parents=True)
+        manager.atomic_json(self.plugin / 'plugin.json', {'name': 'antigravity-pulse', 'version': '1.0.13'})
+        (self.plugin / 'manage.py').write_text('# user checkout in canonical path\n', encoding='utf-8')
+        (self.plugin / 'local-edit.txt').write_text('unsaved work', encoding='utf-8')
+
+        status_buf = io.StringIO()
+        with patch('sys.stdout', status_buf):
+            manager.status()
+        status_json = json.loads(status_buf.getvalue())
+        self.assertTrue(status_json['mixedSourceInPluginDirectory'])
+        self.assertEqual(status_json['conflictingPluginDirectories'], [])
+        self.assertIn('pluginConflictHint', status_json)
+
+        with self.assertRaisesRegex(RuntimeError, r'manage\.py install'):
+            manager.enable()
+        for fn in (lambda: manager.install(panel_only=True), manager.uninstall):
+            with self.assertRaisesRegex(RuntimeError, 'contains repository or archive source files'):
+                fn()
+        self.assertEqual((self.plugin / 'local-edit.txt').read_text(encoding='utf-8'), 'unsaved work')
+        self.assertTrue((self.plugin / 'manage.py').is_file())
+
+        # Nested checkout inside canonical runtime (direct & >64-dir archive) must also block external uninstall fail-closed.
+        shutil.rmtree(self.plugin)
+        manager.install(panel_only=True)
+        nested = self.plugin / 'agy-context-dashboard'
+        nested.mkdir(parents=True)
+        (nested / 'manage.py').write_text('# nested checkout\n', encoding='utf-8')
+        (nested / 'nested-edit.txt').write_text('keep nested edit', encoding='utf-8')
+        for fn in (lambda: manager.install(panel_only=True), manager.enable, manager.uninstall):
+            with self.assertRaisesRegex(RuntimeError, 'contains repository or archive source files'):
+                fn()
+        self.assertEqual((nested / 'nested-edit.txt').read_text(encoding='utf-8'), 'keep nested edit')
+
+        shutil.rmtree(nested)
+        large_archive = self.plugin / 'unowned-archive'
+        for idx in range(80):
+            (large_archive / f'item-{idx:03d}').mkdir(parents=True)
+        late_checkout = large_archive / 'item-079' / 'checkout'
+        late_checkout.mkdir(parents=True)
+        (late_checkout / 'manage.py').write_text('# deep checkout\n', encoding='utf-8')
+        (late_checkout / 'local-edit.txt').write_text('preserve deep edit', encoding='utf-8')
+        for fn in (lambda: manager.install(panel_only=True), manager.enable, manager.uninstall):
+            with self.assertRaisesRegex(RuntimeError, 'contains repository or archive source files'):
+                fn()
+        self.assertEqual((late_checkout / 'local-edit.txt').read_text(encoding='utf-8'), 'preserve deep edit')
+
+    def test_install_disables_bundled_handoff_skill_by_default_and_respects_opt_in(self):
+        manager.install(panel_only=True)
+        skill_dir = self.plugin / 'skills' / 'agy-handoff'
+        self.assertFalse((skill_dir / 'SKILL.md').exists())
+        self.assertTrue((skill_dir / 'SKILL.md.disabled').is_file())
+
+        prefs = self.settings.parent / 'preferences.json'
+        prefs.parent.mkdir(parents=True, exist_ok=True)
+        prefs.write_text(json.dumps({'handoffSkill': True}), encoding='utf-8')
+        manager.install(panel_only=True)
+        self.assertTrue((skill_dir / 'SKILL.md').is_file())
+        self.assertFalse((skill_dir / 'SKILL.md.disabled').exists())
+
+    def test_install_ships_help_skill_enabled_with_references(self):
+        manager.install(panel_only=True)
+        skill_dir = self.plugin / 'skills' / 'agy-dashboard-help'
+        skill = (skill_dir / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertTrue(skill.startswith('---\nname: agy-dashboard-help\n'))
+        self.assertTrue((self.plugin / 'compat' / 'dashboard-cli.mjs').is_file())
+        for name in re.findall(r'`(references/[\w-]+\.md)`', skill):
+            self.assertTrue((skill_dir / name).is_file(), name)
 
 if __name__ == '__main__': unittest.main()

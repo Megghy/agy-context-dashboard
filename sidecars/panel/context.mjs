@@ -95,7 +95,11 @@ function identify(model){
  if(match)return {key:null,display:'GPT-6 Astra'+formatEffort(match[1])};
  return {key:null,display:aliased||name};
 }
-export function formatModelName(model){return identify(model)?.display||null;}
+export function formatModelName(model,{stripBuiltInExecutorTag=false}={}){
+ const display=identify(model)?.display||null;
+ if(stripBuiltInExecutorTag&&display==='Gemini 4 Hydrogen (Orchestrator)')return 'Gemini 4 Hydrogen';
+ return display;
+}
 export function usageModelKey(model){
  const raw=typeof model==='string'?model.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g,'').trim().slice(0,120):'';
  return raw?(formatModelName(raw)||raw).slice(0,120):'Unknown';

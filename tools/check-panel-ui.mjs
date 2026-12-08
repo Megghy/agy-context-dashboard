@@ -39,7 +39,7 @@ const server=createServer(async(req,res)=>{
  }
  if(path==='/'){
   let content=url.searchParams.has('sync')?html.replace('<script defer src=','<script src='):html;
-  if(preview){const light=url.searchParams.get('theme')==='light';content=content.replace('</head>',`<style>:root{--background:${light?'#f5f6f8':'#16181c'};--foreground:${light?'#242830':'#e2e4e8'}}.preview-note{position:fixed;top:12px;left:16px;font:12px sans-serif;color:${light?'#606978':'#9ca5b4'}}.preview-note a{color:inherit}</style></head>`).replace('<body>',`<body><aside class="preview-note">侧栏本地预览 · 示例数据 · <a href="/?theme=dark">Dark</a> / <a href="/?theme=light">Light</a></aside>`);}
+   if(preview||url.searchParams.has('preview')){const light=url.searchParams.get('theme')==='light';const header='<div class="panel-sticky-head" id="panel-sticky-head">';content=content.replace('</head>',`<style>:root{--background:${light?'#f5f6f8':'#16181c'};--foreground:${light?'#242830':'#e2e4e8'}}.preview-note{padding:6px 12px;border-bottom:1px solid var(--pulse-separator);font:12px sans-serif;color:var(--pulse-muted)}.preview-note a{color:inherit}</style></head>`).replace(header,`${header}<aside class="preview-note">侧栏本地预览 · 示例数据 · <a href="/?theme=dark">Dark</a> / <a href="/?theme=light">Light</a></aside>`);}
   res.setHeader('Content-Type','text/html');res.end(content);return;
  }
  // Intentionally no CORS-enabled module endpoints.
@@ -50,6 +50,20 @@ if(preview){console.log('Side panel preview: '+base);await new Promise(()=>{});}
 const {chromium}=await import(process.env.PLAYWRIGHT_MODULE?pathToFileURL(process.env.PLAYWRIGHT_MODULE).href:'playwright');
 const launchOpts=process.env.PLAYWRIGHT_CHANNEL?{channel:process.env.PLAYWRIGHT_CHANNEL,headless:true}:process.platform==='win32'&&!process.env.CI?{channel:'msedge',headless:true}:{headless:true};
 const browser=await chromium.launch(launchOpts);
+const assertPanelWidth=async(view)=>{
+ const size=await view.locator('.widget').evaluate(widget=>{
+  const doc=document.scrollingElement,box=widget.getBoundingClientRect();
+  return {left:box.left,width:box.width,docWidth:doc.clientWidth,docOverflow:doc.scrollWidth-doc.clientWidth,widgetOverflow:widget.scrollWidth-widget.clientWidth};
+ });
+ const expectedWidth=size.docWidth>=820?Math.min(860,size.docWidth):size.docWidth;
+ const expectedLeft=size.docWidth>=820?(size.docWidth-expectedWidth)/2:0;
+ assert.ok(Math.abs(size.left-expectedLeft)<=1&&Math.abs(size.width-expectedWidth)<=1&&size.docOverflow<=1&&size.widgetOverflow<=1,JSON.stringify(size));
+};
+const assertCardFlow=async card=>{
+ const flow=await card.evaluate(e=>({overflowY:getComputedStyle(e).overflowY,excess:e.scrollHeight-e.clientHeight}));
+ assert.equal(flow.overflowY,'visible');
+ assert.ok(flow.excess<=1,JSON.stringify(flow));
+};
 try{
  for(const mode of ['deferred','early-classic','opaque-iframe']){
   prefs={language:'en',revision:1};rate=38.7;
@@ -68,60 +82,80 @@ try{
   assert.ok((await view.locator('#context-tab').getAttribute('title')||'').includes('1 turns'));
   assert.equal(await view.locator('#context-provider-limit,#context-compaction-limit,#context-host-limit,#context-note,#transcript-details').count(),0,'Compact context omits duplicate capacities and diagnostic prose');
   await view.locator('#strip-tps').filter({hasText:'38.7'}).waitFor();
-  assert.deepEqual(await view.locator('.metric-label span').allTextContents(),['Speed','Token · Cache','Quota','Context']);
+  assert.deepEqual(await view.locator('.metric-label span').allTextContents(),['Speed','Session Token','Quota','Context']);
   assert.ok(await view.locator('#strip-tps').evaluate(e=>parseFloat(getComputedStyle(e).fontSize))>=18);
-  assert.equal(await view.locator('#strip-cache').textContent(),'75.0%');assert.equal(await view.locator('#strip-quota').textContent(),'80.0%');assert.equal(await view.locator('#strip-quota-unit').textContent(),'5h');assert.match(await view.locator('#strip-quota-sub').textContent()||'',/^Wk 75% · (?:1h0m|59m)$/);assert.equal(await view.locator('#strip-context').textContent(),'20%');
+  assert.equal(await view.locator('#strip-cache').textContent(),'75.0%');assert.equal(await view.locator('#strip-cache').getAttribute('data-has-rate'),'true');assert.equal(await view.locator('#strip-quota').textContent(),'80.0%');assert.equal(await view.locator('#strip-quota-unit').textContent(),'5h');assert.match(await view.locator('#strip-quota-sub').textContent()||'',/^Wk 75% · (?:1h0m|59m)$/);assert.equal(await view.locator('#strip-context').textContent(),'20%');
   assert.equal(await view.locator('#cache-rate').textContent(),'75.0%');
-  assert.equal(await view.locator('#cache-card .hero-label').textContent(),'Token · Cache');
+  assert.equal(await view.locator('#cache-card .hero-label').textContent(),'Session Token · Cache');
   assert.equal(await view.locator('#cache-card .rate-pill').textContent(),'Cache hit rate:75.0%');
   assert.equal(await view.locator('#five-balance').textContent(),'80.0%');assert.equal(await view.locator('#week-balance').textContent(),'75.0%');
   assert.equal(await view.locator('#context-card #five-details,#context-card #week-details,#context-card #panel-active-group,#context-card #panel-quota-siblings,#host-i18n-row').count(),0,'Context card must exclude quota and duplicate host-i18n controls');
-  const frame=()=>view.locator('.widget').evaluate(e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};});
-  const initialFrame=await frame();assert.equal(await view.locator('#speed-card').isVisible(),true,'Default view shows statistics, not an empty hover prompt');
+   assert.equal(await view.locator('#speed-card').isVisible(),true,'Default view shows statistics, not an empty hover prompt');
+   for(const name of ['speed','cache','quota','context'])assert.equal(await view.locator(`#${name}-card`).isVisible(),true,`${mode}: narrow panel keeps ${name} card visible without dragging wider`);
   for(const name of ['cache','quota','context','speed']){
    await view.locator(`[data-card=${name}]`).click();assert.equal(await view.locator(`#${name}-card`).isVisible(),true);
    if(name==='context')assert.equal(await view.locator('#context-rounds-pill .rounds-pill-chevron').isVisible(),true);
    await page.mouse.move(0,0);await page.waitForTimeout(250);assert.equal(await view.locator(`#${name}-card`).isVisible(),true,'Selection remains after pointer leaves');
-   assert.deepEqual(await frame(),initialFrame,'Metric selection must preserve the outer frame');
+    await assertPanelWidth(view);await assertCardFlow(view.locator(`#${name}-card`));
   }
   await view.locator('#speed-tab').focus();await page.keyboard.press('ArrowRight');assert.equal(await view.locator('#cache-tab').getAttribute('aria-selected'),'true');
   await page.keyboard.press('ArrowRight');assert.equal(await view.locator('#quota-tab').getAttribute('aria-selected'),'true');
   await page.keyboard.press('End');assert.equal(await view.locator('#context-tab').getAttribute('aria-selected'),'true');
-  assert.equal(await view.locator('#context-card').evaluate(e=>e.scrollHeight<=e.clientHeight+1),true,'Compact context details fit cleanly inside the 580px frame');
+   const viewport=page.viewportSize();
+   const iframe=page.locator('iframe');
+   if(mode==='opaque-iframe')await iframe.evaluate(e=>{e.style.width='320px';e.style.height='340px';});
+   else await page.setViewportSize({width:320,height:340});
   await view.locator('#quota-tab').click();
-  assert.equal(await view.locator('#quota-card').evaluate(e=>e.scrollHeight<=e.clientHeight+1),true,'Compact quota details fit cleanly inside the 580px frame');
-  await view.locator('.widget').evaluate(e=>{e.style.height='340px';});
-  await view.locator('#quota-card').evaluate(e=>{e.scrollTop=60;});
-  await view.locator('#cache-tab').click();await view.locator('#quota-tab').click();assert.ok(await view.locator('#quota-card').evaluate(e=>e.scrollTop)>0,'Long/constrained quota details preserve scroll inside the stable frame');
-  await view.locator('#context-tab').click();
-  await view.locator('.widget').evaluate(e=>{e.style.height='240px';});
-  await view.locator('#context-card').evaluate(e=>{e.scrollTop=20;});
-  await view.locator('#cache-tab').click();await view.locator('#context-tab').click();assert.ok(await view.locator('#context-card').evaluate(e=>e.scrollTop)>0,'Constrained context details preserve scroll inside the stable frame');
-  await view.locator('.widget').evaluate(e=>{e.style.removeProperty('height');});
+   await assertPanelWidth(view);await assertCardFlow(view.locator('#quota-card'));
+   const panelBox=mode==='opaque-iframe'?await iframe.boundingBox():{x:0,y:0};
+   const docScroll=()=>view.locator('html').evaluate(()=>document.scrollingElement.scrollTop);
+   await page.mouse.move(panelBox.x+160,panelBox.y+300);
+   await page.mouse.wheel(0,500);
+   await view.locator('html').evaluate(()=>new Promise((resolve,reject)=>{
+    if(document.scrollingElement.scrollTop>0){resolve();return;}
+    const timer=setTimeout(()=>reject(new Error('Wheel did not scroll the panel document')),1500);
+    window.addEventListener('scroll',()=>{clearTimeout(timer);resolve();},{once:true});
+   }));
+   assert.ok(await docScroll()>0);
+   assert.equal(await view.locator('.panel-sticky-head').evaluate(e=>e.getBoundingClientRect().top),0);
+   const scrollAfterSelection=await view.locator('html').evaluate(()=>{
+    const doc=document.scrollingElement;
+    document.getElementById('quota-tab').click();const afterSame=doc.scrollTop;
+    document.getElementById('context-tab').click();
+    const contextTop=document.getElementById('context-card').getBoundingClientRect().top;
+    const stickyBottom=document.querySelector('.panel-sticky-head').getBoundingClientRect().bottom;
+    document.getElementById('speed-tab').click();return {afterSame,contextTop,stickyBottom,afterSpeed:doc.scrollTop};
+   });
+   assert.ok(scrollAfterSelection.afterSame>0,`${mode}: selecting the active card preserves document scroll`);
+   assert.ok(scrollAfterSelection.contextTop>=scrollAfterSelection.stickyBottom-2&&scrollAfterSelection.contextTop<340,`${mode}: switching to context card brings it into view below sticky head`);
+   assert.equal(scrollAfterSelection.afterSpeed,0,`${mode}: switching to speed card resets document scroll`);
+   await assertCardFlow(view.locator('#context-card'));
+   if(mode==='opaque-iframe')await iframe.evaluate(e=>{e.style.width='400px';e.style.height='640px';});
+   else await page.setViewportSize(viewport);
   if(mode==='opaque-iframe'){
    assert.equal(await view.locator('html').evaluate(()=>self.origin),'null');
-   assert.equal(await view.locator('body').evaluate(e=>getComputedStyle(e).backgroundColor===getComputedStyle(document.querySelector('.widget')).backgroundColor),true,'SDK inline body background follows the dashboard theme');
+    assert.equal(await view.locator('body').evaluate(e=>getComputedStyle(e).backgroundColor===getComputedStyle(document.querySelector('.panel-sticky-head')).backgroundColor),true,'SDK inline body background follows the sticky header theme');
   }
   await view.locator('#language-toggle').click();await view.locator('[data-language-menu] [data-language="zh-CN"]').click();await view.locator('#language-toggle').filter({hasText:'中'}).waitFor();
   assert.equal(await view.locator('#context-tokens').textContent(),'20K / 100K toks');
   assert.equal(await view.locator('#context-rounds-pill').textContent(),'1 轮 · 1 步');
   assert.match(await view.locator('#context-rounds-pill').getAttribute('title'),/1 轮用户输入 · 1 个轨迹步骤/);
   assert.equal(await view.locator('#strip-context').textContent(),'20%');
-  assert.deepEqual(await view.locator('.metric-label span').allTextContents(),['速度','Token · 缓存','额度','上下文']);
-  assert.equal(await view.locator('#cache-card .hero-label').textContent(),'Token · 缓存');
+  assert.deepEqual(await view.locator('.metric-label span').allTextContents(),['速度','本会话 Token','额度','上下文']);
+  assert.equal(await view.locator('#cache-card .hero-label').textContent(),'本会话 Token · 缓存');
   assert.equal(await view.locator('#cache-card .rate-pill').textContent(),'缓存命中率：75.0%');
-  assert.deepEqual(await frame(),initialFrame,'Language switches must not resize the frame');
+   await assertPanelWidth(view);
   await view.locator('#language-toggle').click();await page.keyboard.press('End');await page.keyboard.press('Enter');
   await view.locator('#language-toggle').filter({hasText:'繁'}).waitFor();
-  assert.deepEqual(await view.locator('.metric-label span').allTextContents(),['速率','Token · 快取','配額','上下文']);
-  assert.deepEqual(await frame(),initialFrame);assert.equal(await view.locator('#context-tokens').textContent(),'20K / 100K toks');
+  assert.deepEqual(await view.locator('.metric-label span').allTextContents(),['速率','本對話 Token','配額','上下文']);
+   await assertPanelWidth(view);assert.equal(await view.locator('#context-tokens').textContent(),'20K / 100K toks');
   assert.equal(await view.locator('#context-rounds-pill').textContent(),'1 輪 · 1 步');
   assert.match(await view.locator('#context-rounds-pill').getAttribute('title'),/1 輪使用者輸入 · 1 個軌跡步驟/);
   await view.locator('#language-toggle').click();await page.keyboard.press('Escape');
   assert.equal(await view.locator('[data-language-menu]').evaluate(e=>e.matches(':popover-open')),false);
   await view.locator('#language-toggle').click();await view.locator('[data-language-menu] [data-language="zh-CN"]').click();
   await mkdir(join(repo,'.data/sidebar-design'),{recursive:true});
-  for(const name of ['speed','cache','quota','context']){await view.locator(`[data-card=${name}]`).click();await view.locator(`#${name}-card`).evaluate(e=>e.scrollTop=0);await page.waitForTimeout(180);await page.screenshot({path:join(repo,`.data/sidebar-design/${mode}-${name}-zh.png`)});}
+   for(const name of ['speed','cache','quota','context']){await view.locator(`[data-card=${name}]`).click();await page.waitForTimeout(180);await page.screenshot({path:join(repo,`.data/sidebar-design/${mode}-${name}-zh.png`)});}
   rate=51.2;await view.locator('#refresh-button').click();await view.locator('#strip-tps').filter({hasText:'51.2'}).waitFor();
   collectionFixture={state:'limited',code:'budget-exceeded',kind:'projected-json',freshness:'unavailable'};
   await view.locator('#refresh-button').click();await view.locator('#strip-model').filter({hasText:'统计受限'}).waitFor();
@@ -138,7 +172,7 @@ try{
  for(const width of [280,360,440]){
   const page=await browser.newPage({viewport:{width,height:800}});page.on('pageerror',e=>errors.push(e.message));prefs={language:'en',revision:1};
   await page.goto(base);await page.locator('#strip-tps').filter({hasText:'51.2'}).waitFor();
-  const size=()=>page.locator('.widget').evaluate(e=>({width:e.getBoundingClientRect().width,height:e.getBoundingClientRect().height,overflow:e.scrollWidth>e.clientWidth}));const initial=await size();assert.equal(initial.overflow,false);
+   await assertPanelWidth(page);
   const header=await page.locator('.widget-header').evaluate(element=>{
    const rect=element.getBoundingClientRect();
    const parts=[...element.querySelectorAll('.brand>.icon,#panel-name,#connection-dot,#panel-version,#host-i18n-toggle,#language-toggle,#quota-group,#refresh-button')]
@@ -151,7 +185,7 @@ try{
   for(let i=1;i<header.parts.length;i++)assert.ok(header.parts[i-1].right<=header.parts[i].left+.5,`${width}px header controls must not overlap`);
   assert.equal(await page.locator('#panel-version').isVisible(),width===440,'Badge gives its space back to controls in narrow panels');
   assert.equal(await page.locator('#panel-name').getAttribute('title'),'Antigravity Dashboard v'+releaseVersion,'Hidden badge remains discoverable through the title');
-  for(const name of ['speed','cache','quota','context']){await page.locator(`[data-card=${name}]`).click();assert.deepEqual(await size(),initial);assert.equal(await page.locator(`#${name}-card`).evaluate(e=>e.scrollWidth<=e.clientWidth+1),true,`${width}px ${name}-card fits without horizontal overflow`);}
+   for(const name of ['speed','cache','quota','context']){await page.locator(`[data-card=${name}]`).click();await assertPanelWidth(page);assert.equal(await page.locator(`#${name}-card`).evaluate(e=>e.scrollWidth<=e.clientWidth+1),true,`${width}px ${name}-card fits without horizontal overflow`);}
   const badgeColor=()=>page.locator('#panel-version').evaluate(node=>getComputedStyle(node).backgroundColor);
   const beforeTheme=await badgeColor();
   await page.evaluate(()=>{const style=document.documentElement.style;style.setProperty('--background','#f7f0e4');style.setProperty('--foreground','#30241d');style.setProperty('--primary','#985322');});
@@ -161,11 +195,23 @@ try{
   await page.evaluate(()=>{const style=document.documentElement.style;style.setProperty('--background','#201b18');style.setProperty('--foreground','#f4e8df');style.setProperty('--primary','#db8e59');});
   await page.waitForFunction(color=>getComputedStyle(document.getElementById('panel-version')).backgroundColor!==color,lightBadge);
   assert.equal(await page.locator('html').getAttribute('data-pulse-theme'),'dark');
-  assert.deepEqual(await size(),initial,'Host theme changes preserve panel geometry');
+   await assertPanelWidth(page);
   await page.waitForTimeout(180); // Capture the settled host-theme transition.
   await page.screenshot({path:join(repo,`.data/sidebar-design/width-${width}.png`)});await page.close();
  }
- const page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));prefs={language:'en',revision:1};failMetrics=true;
+  const previewPage=await browser.newPage({viewport:{width:280,height:340}});
+  previewPage.on('pageerror',e=>errors.push(e.message));
+  await previewPage.goto(base+'/?preview');
+  await previewPage.locator('#quota-tab').click();
+  const previewLayout=await previewPage.locator('.preview-note').evaluate(note=>{
+   document.scrollingElement.scrollTop=24;
+   const head=note.closest('.panel-sticky-head'),toolbar=head.querySelector('.widget-header');
+   return {scroll:document.scrollingElement.scrollTop,top:head.getBoundingClientRect().top,noteBottom:note.getBoundingClientRect().bottom,toolbarTop:toolbar.getBoundingClientRect().top};
+  });
+  assert.ok(previewLayout.scroll>0&&previewLayout.top===0&&previewLayout.noteBottom<=previewLayout.toolbarTop,JSON.stringify(previewLayout));
+  await previewPage.screenshot({path:join(repo,'.data/sidebar-design/short-preview.png')});
+  await previewPage.close();
+  const page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));prefs={language:'en',revision:1};failMetrics=true;
  await page.goto(base);await page.waitForFunction(()=>document.getElementById('health-note').textContent.length>0);
  failMetrics=false;rate=61.3;await page.locator('#strip-tps').filter({hasText:'61.3'}).waitFor();
  // A duplicate script must not start another poll/listener tree.
@@ -175,20 +221,33 @@ try{
  assert.equal(requests.some(p=>['/format.mjs','/i18n.js','/theme.js'].includes(p)),false);
  await mkdir(join(repo,'.data/issue11'),{recursive:true});await page.screenshot({path:join(repo,'.data/issue11/panel-regression.png')});
  // Verify missing-debug-port relaunch controls render unclipped, persist autoRelaunchDebug, localize, and vanish cleanly on mount.
- await page.setViewportSize({width:280,height:800});
+  await page.setViewportSize({width:280,height:340});
  integrationFixture={state:'reconnecting',mode:'runtime',reason:'missing-debug-port',message:'Antigravity debug port unavailable',windows:0,checkedAt:new Date().toISOString()};
  await page.locator('#refresh-button').click();
  await page.locator('#relaunch-debug-button').waitFor({state:'visible'});
  await page.locator('#auto-relaunch-toggle').waitFor({state:'visible'});
+  assert.equal(await page.locator('#relaunch-debug-button').evaluate(e=>e.getBoundingClientRect().bottom>document.documentElement.clientHeight),true,'Footer action starts below the fold');
+  const footerScroll=await page.evaluate(()=>{
+   const doc=document.scrollingElement;
+   return doc.scrollHeight-doc.clientHeight-doc.scrollTop-2;
+  });
+  assert.ok(footerScroll>0);
+  await page.mouse.move(140,300);await page.mouse.wheel(0,footerScroll);
+  await page.waitForFunction(()=>document.scrollingElement.scrollTop>0&&document.getElementById('auto-relaunch-toggle').getBoundingClientRect().bottom<=document.documentElement.clientHeight);
+  await assertPanelWidth(page);
  const actionBox=await page.evaluate(()=>{
-  const note=document.getElementById('integration-note'),btn=document.getElementById('relaunch-debug-button'),chk=document.getElementById('auto-relaunch-toggle'),widget=document.querySelector('.widget');
-  const nr=note.getBoundingClientRect(),br=btn.getBoundingClientRect(),cr=chk.getBoundingClientRect(),wr=widget.getBoundingClientRect();
-  return {noteHeight:nr.height,noteOverflow:note.scrollHeight>note.clientHeight+1,widgetOverflow:widget.scrollWidth>widget.clientWidth,widgetHeight:wr.height,btnInside:br.bottom<=nr.bottom+1&&br.bottom<=wr.bottom+1,chkInside:cr.bottom<=nr.bottom+1&&cr.bottom<=wr.bottom+1,hasAction:note.classList.contains('has-action'),hasWarning:note.classList.contains('warning')};
+   const note=document.getElementById('integration-note'),head=document.getElementById('panel-sticky-head').getBoundingClientRect();
+   const nr=note.getBoundingClientRect(),bottom=Math.min(nr.bottom,document.documentElement.clientHeight);
+   const reachable=id=>{const r=document.getElementById(id).getBoundingClientRect();return r.top>=Math.max(head.bottom,nr.top)&&r.bottom<=bottom;};
+   const refresh=document.getElementById('refresh-button'),control=refresh.getBoundingClientRect();
+   return {noteHeight:nr.height,noteOverflow:note.scrollHeight>note.clientHeight+1,stickyTop:head.top,headerOperable:control.top>=0&&refresh.contains(document.elementFromPoint(control.left+control.width/2,control.top+control.height/2)),btnInside:reachable('relaunch-debug-button'),chkInside:reachable('auto-relaunch-toggle'),hasAction:note.classList.contains('has-action'),hasWarning:note.classList.contains('warning')};
  });
  assert.equal(actionBox.hasAction,true);assert.equal(actionBox.hasWarning,true);
  assert.ok(actionBox.noteHeight>36,'missing-debug-port action block must expand beyond 36px');
- assert.equal(actionBox.noteOverflow,false);assert.equal(actionBox.widgetOverflow,false);
- assert.equal(actionBox.widgetHeight,580);assert.equal(actionBox.btnInside,true);assert.equal(actionBox.chkInside,true);
+  assert.equal(actionBox.noteOverflow,false);assert.equal(actionBox.stickyTop,0);assert.equal(actionBox.headerOperable,true);
+  assert.equal(actionBox.btnInside,true);assert.equal(actionBox.chkInside,true);
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  await page.screenshot({path:join(repo,'.data/sidebar-design/short-footer.png')});
  assert.equal(await page.locator('#auto-relaunch-toggle').isChecked(),true);
  await page.locator('#auto-relaunch-toggle').click();
  await page.waitForFunction(async()=>{const p=await(await fetch('/api/preferences')).json();return p.autoRelaunchDebug===false;});
@@ -209,7 +268,7 @@ try{
  await page.waitForFunction(async()=>{const p=await(await fetch('/api/preferences')).json();return p.hostUiLocalization===false;});
  assert.equal(await page.locator('#host-i18n-toggle').getAttribute('aria-pressed'),'false');
  await page.locator('#relaunch-debug-button').click();
- await page.waitForFunction(()=>document.getElementById('relaunch-debug-status')?.textContent.includes('重启'));
+ await page.waitForFunction(()=>!document.getElementById('relaunch-debug-button')?.disabled&&document.getElementById('relaunch-debug-status')?.textContent.includes('重启'));
  assert.equal(relaunchCalls.length,1);
  integrationFixture={state:'mounted',mode:'runtime',message:'ok',windows:1,checkedAt:new Date().toISOString()};
  overshootFixture=true;
@@ -220,6 +279,17 @@ try{
  assert.equal(await page.locator('#strip-context').textContent(),'100%');
  assert.equal(await page.locator('#context-summary').textContent(),'100% 已用');
  assert.match(await page.locator('#context-summary').getAttribute('title')||'',/103%/);
+ // Composition segments use twelve distinct palette colors (#196), not host-accent mixes.
+ const segPalette=await page.evaluate(()=>{
+  const keys=['chat','tool','system','rules','skills','subagents','plugins','mcp','thinking','reply','assistant','other'];
+  const classes={chat:'chatMessages',tool:'tools',system:'systemPrompt',rules:'rules',skills:'skills',subagents:'subagents',plugins:'plugins',mcp:'mcpTools',thinking:'thinking',reply:'reply',assistant:'assistant',other:'other'};
+  const style=getComputedStyle(document.documentElement);
+  const vars=Object.fromEntries(keys.map(k=>[k,style.getPropertyValue(`--pulse-seg-${k}`).trim()]));
+  const rendered=Object.fromEntries(keys.map(k=>{const el=document.createElement('i');el.className=`composition-seg-${classes[k]}`;document.body.append(el);const color=getComputedStyle(el).backgroundColor;el.remove();return [k,color];}));
+  return {vars,rendered};
+ });
+ assert.equal(new Set(Object.values(segPalette.vars)).size,12,'Theme must expose twelve distinct segment colors');
+ assert.equal(new Set(Object.values(segPalette.rendered)).size,12,'Panel composition segments must render twelve distinct colors');
  assert.deepEqual(errors,[]);
  await page.close();
  console.log(JSON.stringify({checks:results,automaticRecovery:true,duplicateInitSafe:true,missingDebugPortUi:true,overWindowCapUi:true,moduleRequests:0,pageErrors:errors}));

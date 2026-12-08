@@ -1,11 +1,13 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { MetricsStore } from './store.mjs';
-import { DesktopUsage } from './usage.mjs';
+import { DesktopUsage, usageRecords, createUsageModelNormalizer } from './usage.mjs';
+import { buildConvLookup, convHashFor, enrichRequestRow, queryRowsInMemory, mergeSparseRequestRow } from './request-logs.mjs';
 import { SessionAuditService } from './audit.mjs';
+import { listHandoffModels, spawnHandoffConversation } from './handoff.mjs';
 import { InsightsScanner } from './insights.mjs';
 import { trajectoryMetrics } from './metrics.mjs';
 import { compositionMetrics } from './composition.mjs';
@@ -19,6 +21,9 @@ import { readHostTheme } from '../../compat/host-theme.mjs';
 import { readHostOrchestrator } from '../../compat/host-orchestrator.mjs';
 import { panelAppSource,panelPageSource } from './panel-source.mjs';
 import { AppUpdater, releaseRuntimeDirectory } from './updater.mjs';
+import { AccountManager } from './account-manager.mjs';
+import { WallpaperStore, MAX_WALLPAPER_BYTES } from './wallpaper-store.mjs';
+import { extractAccountPlanTag } from './quota-snapshots.mjs';
 import { scheduleHostRelaunch } from '../../compat/debug-relaunch.mjs';
 import {
   sanitizeRemoteHost,
@@ -55,7 +60,118 @@ store.onTrajectory=async(scope,id,raw,options={})=>{
 };
 store.onBackgroundResult=(scope,id,file,options)=>usage.ingestDisk(scope,id,file,options);
 const preferences=new PreferencesStore();
+const wallpaperStore = new WallpaperStore({ dir: dirname(preferences.file || paths.settings) });
+const MAX_WALLPAPER_BODY_BYTES = Math.ceil(MAX_WALLPAPER_BYTES * 4 / 3) + 65536;
+const handleWallpaperGet = async (query = {}) => {
+  const item = await wallpaperStore.read();
+  if (!item) return { status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'No custom wallpaper stored' }) };
+  return {
+    status: 200,
+    contentType: item.mime,
+    headers: {
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': query?.v ? 'private, max-age=31536000, immutable' : 'no-store',
+    },
+    body: item.buffer,
+  };
+};
+const handleWallpaperPost = async (data = {}) => {
+  if (ownership && !await ownership.isOwner()) {
+    return { status: 403, body: { ok: false, error: 'Sidecar ownership changed' } };
+  }
+  const action = typeof data?.action === 'string' ? data.action : '';
+  if (action === 'upload') {
+    try {
+      const stored = await wallpaperStore.saveFromBase64(data?.dataBase64);
+      const current = (await preferences.get().catch(() => ({}))).panelWallpaper || {};
+      const saved = await preferences.set({
+        panelWallpaper: {
+          type: 'custom',
+          scrim: current.scrim ?? 68,
+          blur: current.blur ?? 4,
+          cardOpacity: current.cardOpacity ?? 82,
+          rev: stored.rev,
+        },
+      });
+      void integration.pushPreferences?.(saved);
+      return { status: 200, body: { ok: true, mime: stored.mime, bytes: stored.bytes, rev: stored.rev, preferences: saved } };
+    } catch (err) {
+      return { status: 400, body: { ok: false, error: err?.message || 'Invalid wallpaper upload' } };
+    }
+  }
+  if (action === 'delete') {
+    await wallpaperStore.remove();
+    const current = (await preferences.get().catch(() => ({}))).panelWallpaper || {};
+    const saved = await preferences.set({
+      panelWallpaper: {
+        type: 'none',
+        scrim: current.scrim ?? 68,
+        blur: current.blur ?? 4,
+        cardOpacity: current.cardOpacity ?? 82,
+        rev: 0,
+      },
+    });
+    void integration.pushPreferences?.(saved);
+    return { status: 200, body: { ok: true, preferences: saved } };
+  }
+  return { status: 400, body: { ok: false, error: 'Invalid wallpaper action' } };
+};
 const updater=new AppUpdater({pluginDir:join(HERE,'..','..'),dataDir:paths.data});
+const accountManager = new AccountManager({
+  dataDir: paths.data,
+  profileDir: paths.profile,
+  quotaSnapshots: store.quotaSnapshots,
+  getLiveActiveQuota: () => {
+    if (!store.identity || !Array.isArray(store.quota) || !store.quota.length) return null;
+    return {
+      identityHash: store.identity,
+      planTag: extractAccountPlanTag(store.accountCredits),
+      planName: store.accountCredits?.planName || null,
+      tierName: store.accountCredits?.tierName || null,
+      quotaUpdatedAt: store.quotaAt ? new Date(store.quotaAt).toISOString() : null,
+      groups: store.quota,
+    };
+  },
+  refreshActiveQuota: () => store.refreshQuota(true),
+  owns,
+  relaunch: () => relaunchHost('manual'),
+});
+const handleAccountRequest = async (input = {}) => {
+  if (ownership && !await ownership.isOwner()) {
+    return { ok: false, code: 'NOT_OWNER', error: 'Sidecar ownership changed' };
+  }
+  runtimeSettings();
+  const readPrefs = typeof preferences.get === 'function' ? preferences.get() : preferences.snapshot();
+  const prefs = await Promise.resolve(readPrefs).catch(() => ({}));
+  if (prefs?.accountSwitcher !== true) {
+    if (accountManager.activeLogin) await accountManager.cancelAcpLogin().catch(() => {});
+    if (accountManager.activePick) accountManager.cleanupActivePick?.();
+    const action = typeof input?.action === 'string' ? input.action : 'status';
+    if (action === 'status') {
+      return {
+        ok: true,
+        enabled: false,
+        supported: true,
+        accounts: [],
+        currentAccountId: null,
+        restartRequired: false,
+        switchIncomplete: false,
+        uncollectedLogin: null,
+        stashedLogin: null,
+        activeLogin: null,
+        lastLoginOutcome: null,
+        activePick: null,
+        lastPickOutcome: null,
+      };
+    }
+    return {
+      ok: false,
+      code: 'ACCOUNT_SWITCHER_DISABLED',
+      error: 'Local manual account switcher is turned off in Settings.',
+    };
+  }
+  return accountManager.request(input);
+};
 let liveComposerModel = null;
 const remoteBackoff = createUnreachableTracker();
 const metrics = async input => {
@@ -63,8 +179,8 @@ const metrics = async input => {
   runtimeSettings();
   const [prefs, hostTheme, orchestratorSettings] = await Promise.all([
     preferences.snapshot(),
-    readHostTheme(),
-    readHostOrchestrator(),
+    readHostTheme({ file: paths.pluginConfig }),
+    readHostOrchestrator({ file: paths.pluginConfig }),
   ]);
   const liveTheme=integration.rendererTheme;
   const theme=(liveTheme?.fontFamily||liveTheme?.monoFontFamily)?{...liveTheme,...hostTheme}:hostTheme;
@@ -162,6 +278,87 @@ const sessionAudit = async input => {
   if (!conversationId) return { version: 1, conversationId: null, totalSteps: 0, totalFiles: 0, totalCommands: 0, counts: { user: 0, thinking: 0, tools: 0, answer: 0, compactions: 0 }, truncated: false, files: [], commands: [], steps: [] };
   return auditService.getAudit(conversationId, { force: input?.force === true });
 };
+const requestLogs = async input => {
+  if (ownership && !await ownership.isOwner()) throw Error('Sidecar ownership changed');
+  runtimeSettings();
+  const reqScope = ['session', 'local', 'account'].includes(input?.scope) ? input.scope : 'session';
+  const page = Math.max(1, Number.parseInt(input?.page, 10) || 1);
+  const pageSize = Math.max(10, Math.min(100, Number.parseInt(input?.pageSize, 10) || 50));
+  const model = typeof input?.model === 'string' ? input.model.trim().slice(0, 120) : '';
+  const role = ['all', 'main', 'worker'].includes(input?.role) ? input.role : 'all';
+  let conversationId = typeof input?.conversationId === 'string' && /^[0-9a-f-]{36}$/i.test(input.conversationId) ? input.conversationId.toLowerCase() : null;
+  let liveSummaries = store.client.reader?.summaries || null;
+  try {
+    const list = await store.listConversations(false);
+    liveSummaries = store.client.reader?.summaries || liveSummaries;
+    if (reqScope === 'session' && !conversationId) conversationId = list[0]?.id?.toLowerCase() || null;
+  } catch {}
+  if (!store.serverPid && !store.identity) {
+    try { await store.snapshot({ conversationId: null, force: false, quotaFetch: false, selectLatest: false }); } catch {}
+  }
+  const identity = store.identity || null;
+  const accountAvailable = Boolean(identity);
+  const convMap = buildConvLookup(liveSummaries, conversationId ? [{ id: conversationId }] : []);
+  const convRoles = Object.fromEntries([...convMap.entries()].filter(([, v]) => v?.role).map(([k, v]) => [k, v.role]));
+  const normalizeModel = createUsageModelNormalizer();
+  if (reqScope === 'account' && !identity) {
+    return { version: 1, scope: 'account', accountAvailable: false, conversationId, page: 1, pageSize, total: 0, totalPages: 1, models: [], items: [], unreadableFiles: 0 };
+  }
+  const ledgerTarget = reqScope === 'account' ? identity : 'all';
+  const targetCid = reqScope === 'session' ? conversationId : null;
+  // Overlay live in-memory trajectory records for the targeted session so fresh
+  // timing (duration/TTFT) and thinking/visible splits appear immediately even
+  // before historical records are re-ingested on disk.
+  let liveRows = [];
+  if (targetCid) {
+    try {
+      const raw = await store.client.trajectory(targetCid, { force: input?.force === true, summaryTtlMs: 3000 });
+      const convHash = convHashFor(targetCid);
+      const convRole = convMap.get(convHash)?.role || null;
+      liveRows = usageRecords(raw, targetCid, { role: convRole }).map(r => ({ ...r, convHash }));
+    } catch {}
+  }
+  if (targetCid && !liveRows.length) {
+    const disk = await usage.ledger.queryRequests(ledgerTarget, { conversationId: targetCid, model, role, page, pageSize, convRoles });
+    if (!disk) return { version: 1, scope: reqScope, accountAvailable, conversationId, page: 1, pageSize, total: 0, totalPages: 1, models: [], items: [], unreadableFiles: 0 };
+    return {
+      version: 1, scope: reqScope, accountAvailable, conversationId,
+      page: disk.page, pageSize: disk.pageSize, total: disk.total, totalPages: disk.totalPages,
+      models: disk.models,
+      items: disk.rows.map(r => enrichRequestRow(r, { convMap, normalizeModel })),
+      unreadableFiles: disk.unreadableFiles || 0,
+    };
+  }
+  if (targetCid && liveRows.length) {
+    const disk = await usage.ledger.queryRequests(ledgerTarget, { conversationId: targetCid, model, role, page, pageSize, convRoles });
+    if (!disk || disk.total <= 100) {
+      const allDisk = disk && !model && role === 'all' && page === 1 && disk.total <= pageSize
+        ? disk
+        : await usage.ledger.queryRequests(ledgerTarget, { conversationId: targetCid, model: '', role: 'all', page: 1, pageSize: 100, convRoles });
+      const combined = new Map();
+      for (const r of allDisk?.rows || []) combined.set(r.id, r);
+      for (const r of liveRows) combined.set(r.id, mergeSparseRequestRow(r, combined.get(r.id)));
+      const paged = queryRowsInMemory([...combined.values()], { model, role, page, pageSize, convMap, normalizeModel });
+      return { version: 1, scope: reqScope, accountAvailable, conversationId, ...paged, unreadableFiles: allDisk?.unreadableFiles || 0 };
+    }
+    if (liveRows.length >= disk.total) {
+      const paged = queryRowsInMemory(liveRows, { model, role, page, pageSize, convMap, normalizeModel });
+      return { version: 1, scope: reqScope, accountAvailable, conversationId, ...paged, unreadableFiles: disk.unreadableFiles || 0 };
+    }
+    const liveById = new Map(liveRows.map(r => [r.id, r]));
+    const items = disk.rows.map(r => enrichRequestRow(mergeSparseRequestRow(liveById.get(r.id) || r, r), { convMap, normalizeModel }));
+    return { version: 1, scope: reqScope, accountAvailable, conversationId, page: disk.page, pageSize: disk.pageSize, total: disk.total, totalPages: disk.totalPages, models: disk.models, items, unreadableFiles: disk.unreadableFiles || 0 };
+  }
+  const disk = await usage.ledger.queryRequests(ledgerTarget, { conversationId: null, model, role, page, pageSize, convRoles });
+  if (!disk) return { version: 1, scope: reqScope, accountAvailable, conversationId, page: 1, pageSize, total: 0, totalPages: 1, models: [], items: [], unreadableFiles: 0 };
+  return {
+    version: 1, scope: reqScope, accountAvailable, conversationId,
+    page: disk.page, pageSize: disk.pageSize, total: disk.total, totalPages: disk.totalPages,
+    models: disk.models,
+    items: disk.rows.map(r => enrichRequestRow(r, { convMap, normalizeModel })),
+    unreadableFiles: disk.unreadableFiles || 0,
+  };
+};
 const sessionInsights = async input => {
   if (ownership && !await ownership.isOwner()) throw Error('Sidecar ownership changed');
   runtimeSettings();
@@ -200,12 +397,23 @@ const inlineSource=()=>{
 const i18nModule=()=>{const s=readFileSync(join(HERE,'..','..','compat','i18n.cjs'),'utf8');return 'export const createI18n='+s.slice(s.indexOf('module.exports = ')+'module.exports = '.length);};
 const themeModule=()=>{const s=readFileSync(join(HERE,'..','..','compat','theme.cjs'),'utf8');return 'export const createTheme='+s.slice(s.indexOf('module.exports = ')+'module.exports = '.length);};
 const contextLimitModule=()=>{const s=readFileSync(join(HERE,'..','..','compat','context-limit.cjs'),'utf8');return 'export const createContextLimit='+s.slice(s.indexOf('module.exports = ')+'module.exports = '.length);};
+let settingsStatStamp = '';
+const statStamp = files => files.map(f => {
+  try {
+    const st = statSync(f, { bigint: true });
+    return `${st.mtimeNs ?? st.mtimeMs}:${st.ctimeNs ?? st.ctimeMs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}).join('|');
 const runtimeSettings = () => {
   if(Date.now()-settingsAt<1000)return settingsCache;
+  const stamp = statStamp([paths.settings, paths.pluginConfig]);
+  if (stamp === settingsStatStamp) { settingsAt = Date.now(); return settingsCache; }
   let settings = {};
   try { settings = JSON.parse(readFileSync(paths.settings,'utf8').replace(/^\uFEFF/,'')); } catch {}
   try { if (JSON.parse(readFileSync(paths.pluginConfig,'utf8').replace(/^\uFEFF/,'')).plugins?.['antigravity-pulse']?.enabled === false) settings.enabled = false; } catch {}
-  settingsCache=settings;settingsAt=Date.now();return settings;
+  settingsCache=settings;settingsAt=Date.now();settingsStatStamp=stamp;return settings;
 };
 let sidecarStartedAt = Date.now();
 const AUTO_RELAUNCH_WINDOW_MS = process.platform === 'win32' ? 60000 : 20000;
@@ -237,12 +445,13 @@ const syncLaunchConfig = async (force = false) => {
   return cachedLaunch;
 };
 const RENDERER_FILES=[join(HERE,'..','..','compat','i18n.cjs'),join(HERE,'..','..','compat','inline-widget.cjs'),join(HERE,'..','..','compat','theme.cjs'),join(HERE,'..','..','compat','host-settings.cjs'),join(HERE,'..','..','compat','context-limit.cjs')];
+const RENDERER_STAT_FILES=[...RENDERER_FILES,join(HERE,'..','..','compat','update-ui.cjs'),join(HERE,'..','..','compat','usage-ui.cjs'),join(HERE,'..','..','compat','host-i18n.cjs'),join(HERE,'..','..','compat','host-i18n-dict.json'),join(HERE,'..','..','plugin.json')];
 let cachedSourceStamp='',cachedRendererCode='';
 const rendererSource=()=>{
   try{
-    const parts=RENDERER_FILES.map(f=>readFileSync(f,'utf8'));
-    const stamp=parts.join('\0');
+    const stamp=statStamp(RENDERER_STAT_FILES);
     if(stamp!==cachedSourceStamp||!cachedRendererCode){
+      const parts=RENDERER_FILES.map(f=>readFileSync(f,'utf8'));
       cachedRendererCode=makeRendererSource(parts[0],parts[1],parts[2],ownership?.token,ownership?.startedAt,updateSource()+usageSource()+hostI18nSource()+hostSettingsSource()+contextLimitSource());
       cachedSourceStamp=stamp;
     }
@@ -258,6 +467,10 @@ const integration = new RuntimeUi({
   },
   preferences,
   updater,
+  sessionAudit,
+  handoffModels: input => listHandoffModels({ client: store.client, conversationId: input?.conversationId || null }),
+  handoffSpawn: async input => spawnHandoffConversation({ client: store.client, sourceConversationId: input?.sourceConversationId || null, goal: input?.goal || '', model: input?.model || '', locale: input?.locale || 'en', useSkill: (await preferences.get().catch(() => ({}))).handoffSkill === true }),
+  accounts: handleAccountRequest,
   owner:ownership?.token,owns:()=>ownership?ownership.isOwner():true,
   source: rendererSource(),
   sourceForTarget: rendererSource,
@@ -315,6 +528,7 @@ const relaunchHost = async reason => {
 if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
   const { SidecarApp, Response } = await loadSidecarSdk();
   if(!await ownership.claim())process.exit(0);
+  void preferences.syncBundledHandoffSkill?.().catch(() => {});
   if (!isRemoteHeadlessHost({ server: store.client?.server, hasLocalHostApp: Boolean(resolveHostResources()) })) {
     void syncLaunchConfig(true).catch(() => {});
   }
@@ -325,9 +539,23 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
   app.page('/theme.js',themeModule);
   app.page('/context-limit.js',contextLimitModule);
   app.api('/theme.css',()=>new Response(themeCss(),{contentType:'text/css'}),'GET');
-  app.api('/api/metrics', data => metrics({ conversationId: data.conversationId || null, force: data.force === true || data.force === '1', quotaRefresh: data.quotaRefresh === true || data.quotaRefresh === '1', ...(data.contextDetail === true || data.contextDetail === '1' ? { contextDetail: true } : {}), ...(data.usageSync === true || data.usageSync === '1' ? { usageSync: true } : {}), ...(data.usageOnly === true || data.usageOnly === '1' ? { usageOnly: true } : {}), ...(data.usageScope === 'local' || data.usageScope === 'account' ? { usageScope: data.usageScope } : {}) }), 'GET');
+  app.api('/api/metrics', data => metrics({ conversationId: data.conversationId || null, force: data.force === true || data.force === '1', quotaRefresh: data.quotaRefresh === true || data.quotaRefresh === '1', ...(data.contextDetail === true || data.contextDetail === '1' ? { contextDetail: true } : {}), ...(data.includeLiveSessions === true || data.includeLiveSessions === '1' ? { includeLiveSessions: true } : {}), ...(data.usageSync === true || data.usageSync === '1' ? { usageSync: true } : {}), ...(data.usageOnly === true || data.usageOnly === '1' ? { usageOnly: true } : {}), ...(data.usageScope === 'local' || data.usageScope === 'account' ? { usageScope: data.usageScope } : {}) }), 'GET');
   app.api('/api/session-audit', data => sessionAudit({ conversationId: data.conversationId || null, force: data.force === true || data.force === '1' }), 'GET');
+  app.api('/api/handoff-models', data => listHandoffModels({ client: store.client, conversationId: data.conversationId || null }), 'GET');
+  app.api('/api/handoff', async data => {
+    if (ownership && !await ownership.isOwner()) return new Response(JSON.stringify({ ok: false, error: 'Sidecar ownership changed' }), { status: 403, contentType: 'application/json' });
+    const useSkill = (await preferences.get().catch(() => ({}))).handoffSkill === true;
+    return await spawnHandoffConversation({
+      client: store.client,
+      sourceConversationId: data?.conversationId || null,
+      goal: typeof data?.goal === 'string' ? data.goal : '',
+      model: typeof data?.model === 'string' ? data.model : '',
+      locale: ['en', 'zh-CN', 'zh-TW'].includes(data?.locale) ? data.locale : 'en',
+      useSkill,
+    });
+  }, 'POST');
   app.api('/api/insights', data => sessionInsights({ force: data.force === true || data.force === '1', status: data.status, sort: data.sort, query: data.query, date: data.date }), 'GET');
+  app.api('/api/request-logs', data => requestLogs({ scope: data.scope, conversationId: data.conversationId || null, model: data.model || '', role: data.role || 'all', page: data.page, pageSize: data.pageSize, force: data.force === true || data.force === '1' }), 'GET');
   app.api('/api/integration', () => integration.health, 'GET');
   app.api('/api/preferences',()=>preferences.snapshot(),'GET');
   app.api('/api/preferences',async data=>{try{const saved=await preferences.set(data);void integration.pushPreferences?.(saved);return saved;}catch{return new Response(JSON.stringify({error:'Language preference could not be saved'}),{status:400,contentType:'application/json'});}},'POST');
@@ -336,6 +564,16 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     try{return await relaunchHost('manual');}
     catch{return new Response(JSON.stringify({error:'Relaunch failed'}),{status:500,contentType:'application/json'});}
   },'POST');
+  app.api('/api/accounts', () => handleAccountRequest({ action: 'status' }), 'GET');
+  app.api('/api/accounts', data => handleAccountRequest(data), 'POST');
+  app.api('/api/wallpaper', async data => {
+    const out = await handleWallpaperGet(data);
+    return new Response(out.body, { status: out.status, contentType: out.contentType, headers: out.headers });
+  }, 'GET');
+  app.api('/api/wallpaper', async data => {
+    const out = await handleWallpaperPost(data);
+    return new Response(JSON.stringify(out.body), { status: out.status, contentType: 'application/json' });
+  }, 'POST');
   app.run();
   sidecarStartedAt = Date.now();
   integration.start();
@@ -352,6 +590,7 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
   const shutdown=async()=>{
     clearTimeout(passiveUpdateBoot);clearInterval(passiveUpdateTimer);
     try { remoteBridge?.close(); } catch {}
+    accountManager.dispose();
     auditService.dispose();insightsScanner.dispose();usage.dispose();store.dispose();
     const exitTimer=setTimeout(()=>process.exit(0),2000);exitTimer.unref();
     await integration.stop();ownership.stop();process.exit(0);
@@ -382,6 +621,30 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
       }
       res.writeHead(405);res.end();return;
     }
+    if (url.pathname === '/api/handoff') {
+      const sameOrigin = req.headers.origin === `http://${host}`;
+      if (req.headers.origin && !sameOrigin) { res.writeHead(403); res.end(); return; }
+      res.setHeader('Cache-Control', 'no-store'); res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      if (req.method === 'POST' && sameOrigin && String(req.headers['content-type']).startsWith('application/json')) {
+        let body = '';
+        try {
+          for await (const chunk of req) { body += chunk; if (body.length > 8192) throw new Error('Payload too large'); }
+          const data = JSON.parse(body || '{}');
+          const useSkill = (await preferences.get().catch(() => ({}))).handoffSkill === true;
+          const result = await spawnHandoffConversation({
+            client: store.client,
+            sourceConversationId: data?.conversationId || null,
+            goal: typeof data?.goal === 'string' ? data.goal : '',
+            model: typeof data?.model === 'string' ? data.model : '',
+            locale: ['en', 'zh-CN', 'zh-TW'].includes(data?.locale) ? data.locale : 'en',
+            useSkill,
+          });
+          res.end(JSON.stringify(result));
+        } catch { res.writeHead(400); res.end(JSON.stringify({ ok: false, error: 'Invalid handoff request' })); }
+        return;
+      }
+      res.writeHead(405); res.end(); return;
+    }
     if (url.pathname === '/api/relaunch-debug') {
       const sameOrigin = req.headers.origin === `http://${host}`;
       if (req.headers.origin && !sameOrigin) { res.writeHead(403); res.end(); return; }
@@ -393,13 +656,73 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
       }
       res.writeHead(405); res.end(); return;
     }
+    if (url.pathname === '/api/accounts') {
+      const sameOrigin = req.headers.origin === `http://${host}`;
+      if (req.headers.origin && !sameOrigin) { res.writeHead(403); res.end(); return; }
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      if (req.method === 'GET') {
+        try { res.end(JSON.stringify(await handleAccountRequest({ action: 'status' }))); }
+        catch { res.writeHead(500); res.end(JSON.stringify({ ok: false, error: 'Account service unavailable' })); }
+        return;
+      }
+      if (req.method === 'POST' && sameOrigin && String(req.headers['content-type']).startsWith('application/json')) {
+        let body = '';
+        try {
+          for await (const chunk of req) {
+            body += chunk;
+            if (Buffer.byteLength(body, 'utf8') > 8192) throw new Error('Payload too large');
+          }
+          res.end(JSON.stringify(await handleAccountRequest(JSON.parse(body || '{}'))));
+        } catch { res.writeHead(400); res.end(JSON.stringify({ ok: false, error: 'Invalid account request' })); }
+        return;
+      }
+      res.writeHead(405); res.end(); return;
+    }
+    if (url.pathname === '/api/wallpaper') {
+      const sameOrigin = req.headers.origin === `http://${host}`;
+      if (req.headers.origin && !sameOrigin) { res.writeHead(403); res.end(); return; }
+      if (req.method === 'GET') {
+        const out = await handleWallpaperGet({ v: url.searchParams.get('v') });
+        res.writeHead(out.status, { 'Content-Type': out.contentType, ...(out.headers || {}) });
+        res.end(out.body);
+        return;
+      }
+      if (req.method === 'POST' && sameOrigin && String(req.headers['content-type']).startsWith('application/json')) {
+        let body = '';
+        try {
+          for await (const chunk of req) {
+            body += chunk;
+            if (Buffer.byteLength(body, 'utf8') > MAX_WALLPAPER_BODY_BYTES) throw new Error('Payload too large');
+          }
+          const out = await handleWallpaperPost(JSON.parse(body || '{}'));
+          res.writeHead(out.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+          res.end(JSON.stringify(out.body));
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ ok: false, error: 'Invalid wallpaper request' }));
+        }
+        return;
+      }
+      res.writeHead(405); res.end(); return;
+    }
     if (req.method !== 'GET') { res.writeHead(405); res.end(); return; }
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (url.pathname === '/api/metrics') {
       if (req.headers.origin && req.headers.origin !== `http://${host}`) { res.writeHead(403); res.end(); return; }
-      try { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); const scopeParam = url.searchParams.get('usageScope'); res.end(JSON.stringify(await metrics({ conversationId: url.searchParams.get('conversationId'), force: url.searchParams.get('force') === '1', quotaRefresh: url.searchParams.get('quotaRefresh') === '1', ...(url.searchParams.get('contextDetail') === '1' ? { contextDetail: true } : {}), ...(url.searchParams.get('usageSync') === '1' ? { usageSync: true } : {}), ...(url.searchParams.get('usageOnly') === '1' ? { usageOnly: true } : {}), ...(scopeParam === 'local' || scopeParam === 'account' ? { usageScope: scopeParam } : {}) }))); }
+      try { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); const scopeParam = url.searchParams.get('usageScope'); res.end(JSON.stringify(await metrics({ conversationId: url.searchParams.get('conversationId'), force: url.searchParams.get('force') === '1', quotaRefresh: url.searchParams.get('quotaRefresh') === '1', ...(url.searchParams.get('contextDetail') === '1' ? { contextDetail: true } : {}), ...(url.searchParams.get('includeLiveSessions') === '1' ? { includeLiveSessions: true } : {}), ...(url.searchParams.get('usageSync') === '1' ? { usageSync: true } : {}), ...(url.searchParams.get('usageOnly') === '1' ? { usageOnly: true } : {}), ...(scopeParam === 'local' || scopeParam === 'account' ? { usageScope: scopeParam } : {}) }))); }
       catch { res.writeHead(500); res.end('{"error":"数据暂时不可用"}'); }
+      return;
+    }
+    if (url.pathname === '/api/handoff-models') {
+      if (req.headers.origin && req.headers.origin !== `http://${host}`) { res.writeHead(403); res.end(); return; }
+      try {
+        const result = await listHandoffModels({ client: store.client, conversationId: url.searchParams.get('conversationId') || null });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(result));
+      } catch { res.writeHead(500); res.end(JSON.stringify({ ok: false, models: [] })); }
       return;
     }
     if (url.pathname === '/api/session-audit') {
@@ -433,6 +756,26 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
       }
       return;
     }
+    if (url.pathname === '/api/request-logs') {
+      if (req.headers.origin && req.headers.origin !== `http://${host}`) { res.writeHead(403); res.end(); return; }
+      try {
+        const result = await requestLogs({
+          scope: url.searchParams.get('scope') || 'session',
+          conversationId: url.searchParams.get('conversationId') || null,
+          model: url.searchParams.get('model') || '',
+          role: url.searchParams.get('role') || 'all',
+          page: url.searchParams.get('page'),
+          pageSize: url.searchParams.get('pageSize'),
+          force: url.searchParams.get('force') === '1',
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(result));
+      } catch {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '请求日志暂时不可用' }));
+      }
+      return;
+    }
     if (url.pathname === '/api/integration') { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(integration.health)); return; }
     if (url.pathname === '/preload.js') { res.writeHead(200, { 'Content-Type': 'text/javascript' }); res.end('// Standalone preview: no host bridge.'); return; }
     if(url.pathname==='/i18n.js'){res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8'});res.end(i18nModule());return;}
@@ -446,5 +789,5 @@ if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     if (!file) { res.writeHead(404); res.end(); return; }
     res.writeHead(200, { 'Content-Type': `${file[1]}; charset=utf-8` }); res.end(url.pathname==='/'?panelPageSource():readFileSync(join(HERE, file[0])));
   });
-  server.listen(port, '127.0.0.1', () => console.log(`Antigrative Dashboard: http://127.0.0.1:${port}`));
+  server.listen(port, '127.0.0.1', () => console.log(`Antigravity Dashboard: http://127.0.0.1:${port}`));
 }

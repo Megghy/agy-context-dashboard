@@ -7,6 +7,7 @@ import { safeTranscriptStats } from './transcript.mjs';
 import { RATE_VERSION, RATE_REASONS } from './rate-quality.mjs';
 import {safeTaskUsage} from './task-usage.mjs';
 import {normalizeConversationId} from './delegation.mjs';
+import {cleanAgentLabel, SWARM_PHASES} from './swarm.mjs';
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SCOPE = /^[0-9a-f]{64}$/;
@@ -17,6 +18,7 @@ const tokens = ['inputTokens','cachedTokens','cacheWriteTokens','uncachedTokens'
 const POOLS = ['gemini','3p','local','other'];
 const ROLES = ['coordinator','worker','monitor','sidecar'];
 const ORCH_SOURCES = ['trajectory','model-id','settings'];
+const WORKSPACE_MODES = ['inherit','share','branch'];
 const number = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
 const tokenNumber = value => number(value) && Number.isSafeInteger(value);
@@ -38,12 +40,28 @@ function safeOrchestratorBucket(raw) {
     if (!tokenNumber(raw[k])) return null;
     values[k] = raw[k];
   }
-  if (values.cachedTokens + values.uncachedTokens > values.inputTokens) return null;
+  const extra = {};
+  let cacheWriteTokens = 0;
+  if (Object.hasOwn(raw, 'cacheWriteTokens')) {
+    if (!tokenNumber(raw.cacheWriteTokens)) return null;
+    cacheWriteTokens = raw.cacheWriteTokens;
+    extra.cacheWriteTokens = cacheWriteTokens;
+  }
+  if (Object.hasOwn(raw, 'thinkingTokens')) {
+    if (!tokenNumber(raw.thinkingTokens)) return null;
+    extra.thinkingTokens = raw.thinkingTokens;
+  }
+  if (Object.hasOwn(raw, 'latestContextTokens') || Object.hasOwn(raw, 'maxContextTokens')) {
+    if (!tokenNumber(raw.latestContextTokens) || !tokenNumber(raw.maxContextTokens) || raw.maxContextTokens <= 0) return null;
+    extra.latestContextTokens = raw.latestContextTokens;
+    extra.maxContextTokens = raw.maxContextTokens;
+  }
+  if (values.cachedTokens + values.uncachedTokens + cacheWriteTokens > values.inputTokens) return null;
   if (values.inputTokens + values.outputTokens !== values.totalTokens) return null;
   const model = cleanOrchModelName(raw.model) || 'Unknown';
   const pool = POOLS.includes(raw.pool) ? raw.pool : quotaPoolForModel(model, '');
   return {
-    model, pool, requests, ...values,
+    model, pool, requests, ...values, ...extra,
     hitRate: values.inputTokens > 0 ? values.cachedTokens / values.inputTokens : null,
   };
 }
@@ -178,11 +196,23 @@ export function safeMetrics(value, conversationId) {
     result.stepBreakdown = sb;
   }
   if (value.sessionMeta && typeof value.sessionMeta === 'object' && !Array.isArray(value.sessionMeta)) {
-    result.sessionMeta = {
+    const meta = {
       agentRole: ROLES.includes(value.sessionMeta.agentRole) ? value.sessionMeta.agentRole : 'coordinator',
       isSubagent: value.sessionMeta.isSubagent === true,
       isSidecar: value.sessionMeta.isSidecar === true,
     };
+    if (value.sessionMeta.isSwarmMember === true) {
+      meta.isSwarmMember = true;
+      const memberName = cleanAgentLabel(value.sessionMeta.swarmMemberName || '', 28) || null;
+      if (memberName) meta.swarmMemberName = memberName;
+      if (typeof value.sessionMeta.swarmMemberPhase === 'string' && SWARM_PHASES.has(value.sessionMeta.swarmMemberPhase)) {
+        meta.swarmMemberPhase = value.sessionMeta.swarmMemberPhase;
+      }
+      if (WORKSPACE_MODES.includes(value.sessionMeta.swarmWorkspaceMode)) {
+        meta.swarmWorkspaceMode = value.sessionMeta.swarmWorkspaceMode;
+      }
+    }
+    result.sessionMeta = meta;
   }
   const task=safeTaskUsage(value.taskUsage);
   if(task)result.taskUsage=task;

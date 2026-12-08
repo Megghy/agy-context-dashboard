@@ -40,14 +40,30 @@ def _load_sidecar_runtime():
     return module
 
 REPO = 'wycocoyu/agy-context-dashboard'
-RUNTIME = ('assets', 'compat', 'sidecars', 'plugin.json')
+RUNTIME = ('assets', 'compat', 'sidecars', 'skills', 'plugin.json')
 class RollbackError(RuntimeError):
     pass
 
 
+LOCATION_DETAILS = frozenset({
+    'install-location',
+    'plugin-conflict',
+    'non-native-location',
+    'linked-location',
+})
+MIXED_SOURCE_MARKERS = ('manage.py', '.git', 'install.ps1', 'install.sh')
+RESERVED_PLUGIN_ENTRIES = frozenset({
+    '.antigravity-pulse-update-transaction',
+    '.antigravity-pulse-update-backups',
+    '.antigravity-pulse-update.lock',
+})
+
+
 class LocationError(ValueError):
     """A local installation/transaction path is unsafe, not a bad package."""
-    pass
+    def __init__(self, message, detail='install-location'):
+        self.detail = detail if detail in LOCATION_DETAILS else 'install-location'
+        super().__init__(message)
 
 
 def canonical_directory(path):
@@ -91,7 +107,7 @@ class DirectoryAnchor:
 
 
 def overlaps(first, second):
-    return first.is_relative_to(second) or second.is_relative_to(first)
+    return _containment_relation(first, second) is not None or _containment_relation(second, first) is not None
 
 
 def transaction_roots(target, working):
@@ -105,7 +121,8 @@ PRIVATE = {'data', 'history-v1', 'usage-v1', 'sdk'}
 REQUIRED = ('plugin.json', 'compat/inline-widget.cjs', 'compat/runtime-ui.mjs',
             'compat/i18n.cjs', 'compat/theme.cjs', 'compat/launch-config.mjs',
             'compat/launch_config.py', 'sidecars/panel/main.mjs',
-            'sidecars/panel/metrics.mjs', 'sidecars/panel/history.mjs', 'assets/logo.svg')
+            'sidecars/panel/metrics.mjs', 'sidecars/panel/history.mjs', 'assets/logo.svg',
+            'skills/agy-handoff/SKILL.md')
 MAX_ZIP = 64 * 1024 * 1024
 MAX_EXPANDED = 256 * 1024 * 1024
 CHECK_BUDGET = 60
@@ -231,7 +248,7 @@ def _fetch(url, limit, destination, metadata, method, progress, deadline):
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme != 'https' or parsed.hostname not in allowed or parsed.username or parsed.password or parsed.port not in (None, 443):
             raise ValueError('Untrusted update URL')
-        req = urllib.request.Request(url, headers={'User-Agent': 'Antigrative-Dashboard-Updater', 'Accept': 'application/vnd.github+json'}, method=method)
+        req = urllib.request.Request(url, headers={'User-Agent': 'Antigravity-Dashboard-Updater', 'Accept': 'application/vnd.github+json'}, method=method)
         try:
             response = open_verified(req)
         except urllib.error.HTTPError as error:
@@ -437,21 +454,235 @@ def stage_archive(archive, stage, expected_version):
         raise ValueError('Incomplete App runtime')
 
 
-def validate_location(target, home=None):
-    expected = (home or Path.home()) / '.gemini/config/plugins/antigravity-pulse'
+def _containment_relation(candidate, root):
+    cand_path = Path(candidate)
+    root_path = Path(root)
+    cand_norm = Path(os.path.normcase(str(cand_path)))
+    root_norm = Path(os.path.normcase(str(root_path)))
+    if cand_norm == root_norm:
+        return 'equal'
+    if cand_norm.is_relative_to(root_norm):
+        return 'descendant'
+    try:
+        root_stat = root_path.stat()
+    except OSError:
+        return None
+    try:
+        if os.path.samestat(cand_path.stat(), root_stat):
+            return 'equal'
+    except OSError:
+        pass
+    for ancestor in cand_path.parents:
+        try:
+            if os.path.samestat(ancestor.stat(), root_stat):
+                return 'descendant'
+        except OSError:
+            continue
+    return None
+
+
+def _manifest_declares_expected_id(directory, expected_name='antigravity-pulse'):
+    manifest = Path(directory) / 'plugin.json'
+    try:
+        info = manifest.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            return False
+        payload = json.loads(manifest.read_text(encoding='utf-8-sig'))
+        return isinstance(payload, dict) and payload.get('name') == expected_name
+    except (OSError, ValueError):
+        return False
+
+
+def _has_mixed_source_markers(directory):
+    if not directory.exists():
+        return False
+    if any((directory / marker).exists() for marker in MIXED_SOURCE_MARKERS):
+        return True
+    runtime_set = set(RUNTIME)
+    try:
+        with os.scandir(directory) as entries:
+            children = list(entries)
+    except OSError:
+        return True
+    child_markers = (*MIXED_SOURCE_MARKERS, 'plugin.json')
+    for child in children:
+        if child.name in runtime_set:
+            continue
+        child_path = directory / child.name
+        try:
+            if not child.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            return True
+        if any((child_path / marker).exists() for marker in child_markers):
+            return True
+        walk_error = False
+        def _on_walk_error(_err):
+            nonlocal walk_error
+            walk_error = True
+        visited = 0
+        for _root, dirs, files in os.walk(child_path, followlinks=False, onerror=_on_walk_error):
+            if walk_error or any(m in files or m in dirs for m in child_markers):
+                return True
+            visited += 1
+            if visited >= 64:
+                return True
+        if walk_error:
+            return True
+    return False
+
+
+def _is_shadow_plugin_path(target, plugins_root, expected):
+    target_path = Path(target).expanduser().absolute()
+    roots = [plugins_root.expanduser().absolute()]
+    if plugins_root.exists():
+        try:
+            resolved_root = plugins_root.resolve()
+            if resolved_root not in roots:
+                roots.append(resolved_root)
+        except OSError:
+            pass
+    try:
+        canonical_lstat = expected.lstat()
+    except OSError:
+        canonical_lstat = None
+    for root in roots:
+        if _containment_relation(target_path, root) != 'descendant':
+            continue
+        # Walk up to immediate child under root
+        cur = target_path
+        for parent in [target_path, *target_path.parents]:
+            if _containment_relation(parent.parent, root) == 'equal':
+                cur = parent
+                break
+        if cur.name == expected.name or (os.name == 'nt' and cur.name.lower() == expected.name.lower()):
+            return False
+        if canonical_lstat is not None and not linked(cur) and not linked(expected):
+            try:
+                if os.path.samestat(cur.lstat(), canonical_lstat):
+                    return False
+            except OSError:
+                pass
+        return True
+    return False
+
+
+def scan_plugin_siblings(roots, expected, expected_name='antigravity-pulse'):
+    try:
+        canonical_lstat = expected.lstat()
+    except OSError:
+        canonical_lstat = None
+    seen_roots, conflicts, warnings = [], [], []
+    for raw_root in roots:
+        root = Path(raw_root)
+        if not root.exists() and not root.is_symlink():
+            continue
+        try:
+            root_stat = root.stat()
+            if any(os.path.samestat(root_stat, s) for s in seen_roots):
+                continue
+            seen_roots.append(root_stat)
+        except OSError:
+            pass
+        try:
+            with os.scandir(root) as entries:
+                items = list(entries)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            warnings.append(f'{root}: {error}')
+            continue
+        for entry in items:
+            if entry.name in RESERVED_PLUGIN_ENTRIES:
+                continue
+            if entry.name == expected.name or (os.name == 'nt' and entry.name.lower() == expected.name.lower()):
+                continue
+            entry_path = root / entry.name
+            if canonical_lstat is not None and not linked(entry_path) and not linked(expected):
+                try:
+                    if os.path.samestat(entry.stat(follow_symlinks=False), canonical_lstat):
+                        continue
+                except OSError:
+                    pass
+            try:
+                if not entry.is_dir(follow_symlinks=True):
+                    continue
+            except PermissionError as error:
+                warnings.append(f'{entry_path}: {error}')
+                continue
+            except OSError:
+                continue
+            manifest = entry_path / 'plugin.json'
+            try:
+                info = manifest.lstat()
+            except FileNotFoundError:
+                continue
+            except PermissionError as error:
+                warnings.append(f'{manifest}: {error}')
+                continue
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+                continue
+            try:
+                payload = json.loads(manifest.read_text(encoding='utf-8-sig'))
+            except PermissionError as error:
+                warnings.append(f'{manifest}: {error}')
+                continue
+            except (OSError, ValueError):
+                continue
+            if isinstance(payload, dict) and payload.get('name') == expected_name:
+                conflicts.append(str(entry_path))
+    return sorted(set(conflicts)), sorted(set(warnings))
+
+
+def _same_directory(first, second):
+    if first == second:
+        return True
+    try:
+        return os.path.samestat(Path(first).stat(), Path(second).stat())
+    except OSError:
+        return False
+
+
+def validate_location(target, home=None, check_conflicts=True):
+    plugins_root = (home or Path.home()) / '.gemini/config/plugins'
+    expected = plugins_root / 'antigravity-pulse'
+    target = Path(target)
     # User-owned ancestors such as .gemini may be relocated. Node also resolves
     # imported module filenames to their physical paths. Accept either spelling,
     # but reject a linked plugin root even when supplied through its real alias.
-    if linked(expected) or linked(target):
-        raise LocationError('Linked plugin root is unsupported')
+    if linked(target):
+        if _is_shadow_plugin_path(target, plugins_root, expected) and _manifest_declares_expected_id(target):
+            raise LocationError('Linked shadow plugin directory is unsupported', 'plugin-conflict')
+        raise LocationError('Linked plugin root is unsupported', 'linked-location')
+    if linked(expected):
+        raise LocationError('Linked plugin root is unsupported', 'linked-location')
     resolved = canonical_directory(target)
-    if resolved != canonical_directory(expected):
-        raise LocationError('Not the native App plugin installation')
-    return resolved
+    if not expected.exists():
+        conflicts, _ = scan_plugin_siblings([plugins_root], expected)
+        is_same_id_shadow = _is_shadow_plugin_path(target, plugins_root, expected) and _manifest_declares_expected_id(resolved)
+        detail = 'plugin-conflict' if (is_same_id_shadow or conflicts) else 'non-native-location'
+        raise LocationError('Not the native App plugin installation', detail)
+    expected_resolved = canonical_directory(expected)
+    if not _same_directory(resolved, expected_resolved):
+        conflicts, _ = scan_plugin_siblings([plugins_root, expected_resolved.parent], expected)
+        is_same_id_shadow = _is_shadow_plugin_path(target, plugins_root, expected) and _manifest_declares_expected_id(resolved)
+        detail = 'plugin-conflict' if (is_same_id_shadow or conflicts) else 'non-native-location'
+        raise LocationError('Not the native App plugin installation', detail)
+    if check_conflicts:
+        if _has_mixed_source_markers(expected_resolved):
+            raise LocationError('Plugin directory contains source checkout files', 'install-location')
+        conflicts, warnings = scan_plugin_siblings([plugins_root, expected_resolved.parent], expected)
+        if conflicts:
+            raise LocationError('Duplicate plugin directory shares plugin identity', 'plugin-conflict')
+        if warnings:
+            raise LocationError('Cannot verify sibling plugin directories', 'install-location')
+    return expected_resolved
 
 
-def validate_target(target, home=None):
-    target = validate_location(target, home)
+def validate_target(target, home=None, check_conflicts=True):
+    target = validate_location(target, home, check_conflicts=check_conflicts)
     manifest = json.loads((target / 'plugin.json').read_text(encoding='utf-8-sig'))
     if manifest.get('name') != 'antigravity-pulse':
         raise ValueError('Wrong installed plugin identity')
@@ -484,7 +715,7 @@ def file_inventory(value):
                 '\\' in name or ':' in name or any(p in ('.', '..') or p.lower() in PRIVATE or
                 p.rstrip(' .') != p or p.split('.')[0].upper() in reserved or
                 re.search(r'[\x00-\x1f<>"|?*]', p) for p in parts) or
-                not (name == 'plugin.json' or len(parts) > 1 and parts[0] in RUNTIME[:3])):
+                not (name == 'plugin.json' or len(parts) > 1 and parts[0] in RUNTIME[:-1])):
             raise ValueError('Invalid update file path')
         key = name.casefold()
         if key in seen:
@@ -579,8 +810,20 @@ def recover_transaction(working, target):
         value = json.loads(journal.read_text(encoding='utf-8'))
         if value.get('schema') != 1 or value.get('phase') not in ('installing', 'committed', 'restored'):
             raise ValueError('Invalid recovery journal')
-        if 'target' in value and value['target'] != target_anchor.record():
-            raise LocationError('Recovery belongs to a different installation')
+        if 'target' in value:
+            recorded_target = value['target']
+            current_record = target_anchor.record()
+            same_ids = (
+                isinstance(recorded_target, dict)
+                and recorded_target.get('identity') == current_record['identity']
+                and recorded_target.get('parentIdentity') == current_record['parentIdentity']
+            )
+            recorded_path = recorded_target.get('path') if isinstance(recorded_target, dict) else None
+            same_path = isinstance(recorded_path, str) and (
+                recorded_path == current_record['path'] or _same_directory(recorded_path, target_anchor.path)
+            )
+            if not (same_ids and same_path):
+                raise LocationError('Recovery belongs to a different installation')
         original = value.get('original')
         if not isinstance(original, list) or len(original) != len(set(original)) or any(n not in RUNTIME for n in original):
             raise ValueError('Invalid recovery inventory')
@@ -736,7 +979,7 @@ def install_staged(stage, target, backup, current, expected, fault=None, progres
         return
     # Preserve old sidecar-local preferences/statistics if an older installer
     # stored them inside its runtime instead of the current external data root.
-    for name in RUNTIME[:3]:
+    for name in RUNTIME[:-1]:
         old = target / name
         if old.is_dir():
             for directory, dirs, _ in os.walk(old):
@@ -787,6 +1030,7 @@ def perform(plan, target, updates, progress=None):
         if progress:
             try: progress({'phase': phase, **fields})
             except Exception: pass
+    target = validate_location(target)
     current = validate_target(target)
     target_anchor = DirectoryAnchor(target)
     target = target_anchor.path
@@ -794,14 +1038,14 @@ def perform(plan, target, updates, progress=None):
         raise LocationError('Linked update directory is unsupported')
     updates = updates.resolve()
     working = target.parent / '.antigravity-pulse-update-transaction'
-    if updates.is_relative_to(target):
+    if _containment_relation(updates, target) is not None:
         # Older SDKs keep data inside sidecars/panel/data. Backing up the runtime
         # into that directory recursively copies the backup into itself. Keep
         # only backups beside the installed plugin; private data stays in place.
         updates = target.parent / '.antigravity-pulse-update-backups'
         if linked(updates):
             raise LocationError('Linked backup root is unsupported')
-    if overlaps(updates, working) or target.is_relative_to(updates):
+    if overlaps(updates, working) or _containment_relation(target, updates) is not None:
         raise LocationError('Update directory overlaps managed paths')
     # Reconstruct and validate the plan rather than trusting persisted URLs.
     latest = plan['latestVersion']
@@ -872,13 +1116,14 @@ def main():
     try:
         # Pin the verified native installation to its physical root. Relocated
         # user-owned ancestors may be links; runtime/transaction roots may not.
-        args.target = validate_location(args.target)
+        is_recover = args.action == 'recover'
+        args.target = validate_location(args.target, check_conflicts=not is_recover)
         with lifecycle_lock(args.target):
             working = args.target.parent / '.antigravity-pulse-update-transaction'
             if linked(working):
                 raise LocationError('Linked recovery transaction is unsupported')
             recovered = False
-            if args.action == 'recover':
+            if is_recover:
                 recovered = recover_transaction(working, args.target)
             elif args.action == 'check' and (working / 'journal.json').exists():
                 # Checks have a short cancellable subprocess timeout. Never
@@ -888,7 +1133,7 @@ def main():
                 journal = json.loads((working / 'journal.json').read_text(encoding='utf-8'))
                 if journal.get('phase') not in ('committed', 'restored'):
                     raise RollbackError('Interrupted update requires recovery')
-        current = validate_target(args.target)
+        current = validate_target(args.target, check_conflicts=not is_recover)
         if args.action == 'recover':
             result = {'version': current, 'recovered': recovered}
         elif args.action == 'check':
@@ -905,7 +1150,7 @@ def main():
     except Exception as error:
         # Only static error categories cross into the renderer, never proxy
         # credentials, paths, HTTP response text or helper tracebacks.
-        detail = 'install-location' if isinstance(error, LocationError) else 'permission' if isinstance(error, PermissionError) else network_failure(error)
+        detail = error.detail if isinstance(error, LocationError) else 'permission' if isinstance(error, PermissionError) else network_failure(error)
         code = 'location' if isinstance(error, LocationError) else 'rollback' if isinstance(error, RollbackError) else 'network' if detail in NETWORK_DETAILS else 'busy' if isinstance(error, FileExistsError) else 'verification' if isinstance(error, ValueError) else 'install'
         print(json.dumps({'ok': False, 'code': code, **({'detail': detail} if detail else {})}))
         return 1

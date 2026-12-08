@@ -5,16 +5,19 @@ import {SidecarOwner} from '../compat/sidecar-owner.mjs';
 import {RuntimeUi,makeRendererSource} from '../compat/runtime-ui.mjs';
 import {PreferencesStore} from '../compat/preferences.mjs';
 import {readHostTheme} from '../compat/host-theme.mjs';
+import {platformPaths} from '../compat/platform.mjs';
 import {MetricsStore} from '../sidecars/panel/store.mjs';
 import {SessionHistory} from '../sidecars/panel/history.mjs';
 import {TranscriptReader,transcriptBrainRoot} from '../sidecars/panel/transcript.mjs';
 import {DesktopUsage as LocalUsage,UsageLedger} from '../sidecars/panel/usage.mjs';
+import {listHandoffModels,spawnHandoffConversation} from '../sidecars/panel/handoff.mjs';
 import {IdeClient} from './client.mjs';
 import {ideTargets} from './runtime.mjs';
 const root=join(dirname(fileURLToPath(import.meta.url)),'..');
 const profile=process.env.AG_PULSE_IDE_PROFILE;
 if(!profile)throw Error('IDE profile is required');
 const data=process.env.AG_PULSE_IDE_DATA||join(profile,'User','globalStorage','you-should-know-me.antigrative-dashboard-ide');
+const pluginConfigFile=platformPaths().pluginConfig;
 let debugPort=0;
 const client=new IdeClient({profile,debugPort:()=>debugPort});
 const ownership=new SidecarOwner(data);
@@ -66,7 +69,7 @@ const webviewSource=makeRendererSource(...files.slice(0,3),owner,ownership.start
 const snapshot=async input=>{
   if(!await ownership.isOwner())throw Error('Sidecar ownership changed');
   const prefs=await preferences.snapshot();
-  const hostTheme=await readHostTheme(),liveTheme=ui.rendererTheme;
+  const hostTheme=await readHostTheme({file:pluginConfigFile}),liveTheme=ui.rendererTheme;
   const theme=(liveTheme?.fontFamily||liveTheme?.monoFontFamily)?{...liveTheme,...hostTheme}:hostTheme;
   if(input?.usageOnly===true){
     if(!store.serverPid&&!store.identity){
@@ -93,7 +96,11 @@ const snapshot=async input=>{
   if(input.usageSync===true)void usage.sync(true);
   return {...value,usage:await usage.snapshot({sync:input.usageSync===true,scope:prefs?.usageScope||'local',groups:value.groups}),enabled:true,preferences:prefs,theme};
 };
-const ui=new RuntimeUi({profile,source,sourceForTarget:target=>target.ideWebview?webviewSource:source,owner,owns:()=>ownership.isOwner(),preferences,snapshot,dataDir:data,targetOrigin:target=>target.ideWebview?new URL(target.url).origin:'vscode-file://vscode-app',
+const ui=new RuntimeUi({profile,source,sourceForTarget:target=>target.ideWebview?webviewSource:source,owner,owns:()=>ownership.isOwner(),preferences,snapshot,
+  handoffModels:input=>listHandoffModels({client:storeForInput(input).activeClient,conversationId:input?.conversationId||null}),
+  handoffSpawn:async input=>spawnHandoffConversation({client:storeForInput(input).activeClient,sourceConversationId:input?.sourceConversationId||null,goal:input?.goal||'',model:input?.model||'',locale:input?.locale||'en',useSkill:(await preferences.get().catch(()=>({}))).handoffSkill===true}),
+  dataDir:data,targetOrigin:target=>target.ideWebview?new URL(target.url).origin:'vscode-file://vscode-app',
+  onTargetInvalidated:target=>{if(target?.ideWebview)ideTargets.invalidate?.(debugPort);},
   discover:async()=>{const result=await ideTargets(profile);debugPort=result.port;return result.targets;}});
 await mkdir(data,{recursive:true});
 await writeFile(join(data,'runtime.json'),JSON.stringify({pid:process.pid,startedAt:new Date().toISOString(),mode:'ide'}));

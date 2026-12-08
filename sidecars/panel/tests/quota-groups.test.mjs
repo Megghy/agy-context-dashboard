@@ -166,3 +166,16 @@ test('dailyWorkHours derives automatically from today active conversation durati
  const five={available:true,remaining:.7,resetAt:new Date(now+2*hourMs).toISOString()};
  assert.deepEqual(ui.quotaForecast(five,'5h',now,{dailyWorkHours:8}),ui.quotaForecast(five,'5h',now,{dailyWorkHours:24}));
 });
+
+test('pools with neither quota window are hidden, but an all-empty list is kept',()=>{
+ const ui=createI18n('en');
+ const win=remaining=>({available:true,remaining});
+ const none={available:false};
+ const live={id:'gemini',name:'Gemini',windows:{'5h':win(.8),weekly:none}};
+ const weeklyOnly={id:'3p',name:'Claude / GPT',windows:{'5h':none,weekly:win(.4)}};
+ const unentitled={id:'opaque-premium',name:'Gemini 4 Argon',windows:{'5h':none,weekly:none}};
+ assert.deepEqual(ui.entitledQuotaGroups([live,unentitled,weeklyOnly]),[live,weeklyOnly]);
+ assert.deepEqual(ui.entitledQuotaGroups([unentitled]),[unentitled]);
+ assert.deepEqual(ui.entitledQuotaGroups(undefined),[]);
+ assert.equal(ui.chooseQuotaGroup(ui.entitledQuotaGroups([live,unentitled]),'Gemini 4 Argon'),live);
+});

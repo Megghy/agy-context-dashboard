@@ -403,6 +403,7 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
   const stepDeltaMap = buildGeneratorDeltaMap(generators, modelAliases);
   const maxSteps = 1000;
   const maxCommands = 500;
+  const maxFiles = 4096;
   let totalSteps = 0;
   let totalCommands = 0;
   let lastStepEndMs = null;
@@ -419,7 +420,7 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
 
     if (fileInfo) {
       let entry = fileMap.get(fileInfo.path);
-      if (!entry) {
+      if (!entry && fileMap.size < maxFiles) {
         entry = {
           path: fileInfo.path,
           name: basename(fileInfo.path) || fileInfo.path,
@@ -435,15 +436,17 @@ export function createAuditAccumulator({ conversationId = null, generators = [],
         };
         fileMap.set(fileInfo.path, entry);
       }
-      entry.ops.add(fileInfo.op);
-      if (fileInfo.op === 'read') entry.reads++;
-      else if (fileInfo.op === 'edit') entry.edits++;
-      else if (fileInfo.op === 'write') entry.writes++;
-      else if (fileInfo.op === 'search') entry.searches++;
-      entry.additions += fileInfo.additions;
-      entry.deletions += fileInfo.deletions;
-      if (entry.stepIndices.length < 32) entry.stepIndices.push(i);
-      entry.lastStepIndex = i;
+      if (entry) {
+        entry.ops.add(fileInfo.op);
+        if (fileInfo.op === 'read') entry.reads++;
+        else if (fileInfo.op === 'edit') entry.edits++;
+        else if (fileInfo.op === 'write') entry.writes++;
+        else if (fileInfo.op === 'search') entry.searches++;
+        entry.additions += fileInfo.additions;
+        entry.deletions += fileInfo.deletions;
+        if (entry.stepIndices.length < 32) entry.stepIndices.push(i);
+        entry.lastStepIndex = i;
+      }
     }
 
     const toolName = cleanText(step.metadata?.toolCall?.name || '', 64);
@@ -638,7 +641,10 @@ export async function resolveTranscriptFile(root, conversationId) {
       const file = await realpath(candidate);
       const expected = join(resolvedRoot, id, '.system_generated', 'logs', name);
       const rel = relative(resolvedRoot, file);
-      if (!rel || rel.startsWith('..') || isAbsolute(rel) || file !== expected) continue;
+      const sameTarget = process.platform === 'win32'
+        ? file.toLowerCase() === expected.toLowerCase()
+        : file === expected;
+      if (!rel || rel.startsWith('..') || isAbsolute(rel) || !sameTarget) continue;
       const info = await stat(file);
       if (info.isFile()) return file;
     } catch {}
@@ -646,7 +652,7 @@ export async function resolveTranscriptFile(root, conversationId) {
   return null;
 }
 
-async function streamTranscriptJsonl(filePath, projection, onRecord) {
+async function streamTranscriptJsonl(filePath, projection, onRecord, { maxBytes = 128 * 1024 * 1024 } = {}) {
   const handle = await open(filePath, 'r');
   try {
     const buf = Buffer.allocUnsafe(65536);
@@ -654,6 +660,8 @@ async function streamTranscriptJsonl(filePath, projection, onRecord) {
     const lineParser = new TrajectoryJson({ projection, maxRetainedBytes: 32768 });
     let lineStarted = false;
     let badLine = false;
+    let totalRead = 0;
+    let truncated = false;
     const finishLine = () => {
       if (lineStarted && !badLine) {
         try { onRecord(lineParser.end()); } catch {}
@@ -664,8 +672,14 @@ async function streamTranscriptJsonl(filePath, projection, onRecord) {
     };
 
     for (;;) {
-      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+      if (totalRead >= maxBytes) {
+        truncated = true;
+        break;
+      }
+      const toRead = Math.min(buf.length, maxBytes - totalRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, null);
       if (!bytesRead) break;
+      totalRead += bytesRead;
       const text = decoder.write(buf.subarray(0, bytesRead));
       let start = 0;
       for (let i = 0; i <= text.length; i++) {
@@ -682,12 +696,18 @@ async function streamTranscriptJsonl(filePath, projection, onRecord) {
       }
       await yieldLoop();
     }
-    const tail = decoder.end();
-    if (tail.trim().length) {
-      lineStarted = true;
-      if (!badLine) { try { lineParser.write(tail); } catch { badLine = true; } }
+    if (truncated) {
+      lineParser.reset();
+      lineStarted = false;
+      badLine = false;
+    } else {
+      const tail = decoder.end();
+      if (tail.trim().length) {
+        lineStarted = true;
+        if (!badLine) { try { lineParser.write(tail); } catch { badLine = true; } }
+      }
+      finishLine();
     }
-    finishLine();
   } finally {
     await handle.close();
   }
@@ -697,7 +717,7 @@ async function streamTranscriptJsonl(filePath, projection, onRecord) {
  * Stream local transcript.jsonl (fallback transcript_full.jsonl) for per-step
  * text token estimates and tool args without retaining message bodies.
  */
-export async function readTranscriptStepEstimates(root, conversationId, { maxRows = 8192 } = {}) {
+export async function readTranscriptStepEstimates(root, conversationId, { maxRows = 8192, maxBytes = 128 * 1024 * 1024 } = {}) {
   const targetFile = await resolveTranscriptFile(root, conversationId);
   if (!targetFile) return null;
   const map = new Map();
@@ -712,7 +732,7 @@ export async function readTranscriptStepEstimates(root, conversationId, { maxRow
         args: firstTool?.args || null,
       });
     }
-  });
+  }, { maxBytes });
   return map;
 }
 
@@ -964,6 +984,7 @@ export class SessionAuditService {
   }
 
   async fetchAllGenerators(id) {
+    const MAX_GENERATORS = 16384;
     if (typeof this.client.streamTrajectoryPage === 'function') {
       const generators = [];
       let offset = 0;
@@ -976,18 +997,20 @@ export class SessionAuditService {
             projection: GENERATOR_AUDIT_PROJECTION,
             recordKeys: ['generatorMetadata'],
             maxRetainedBytes: 2 * 1024 * 1024,
-            onRecord: (_kind, _idx, gen) => { generators.push(gen); },
+            onRecord: (_kind, _idx, gen) => {
+              if (generators.length < MAX_GENERATORS) generators.push(gen);
+            },
           },
         );
         const added = generators.length - before;
-        if (added === 0) break;
+        if (added === 0 || generators.length >= MAX_GENERATORS) break;
         offset += added;
       }
       return generators;
     }
     if (typeof this.client.call === 'function') {
       const res = await this.client.call('GetCascadeTrajectoryGeneratorMetadata', { cascadeId: id, generatorMetadataOffset: 0, includeMessages: false });
-      return Array.isArray(res?.generatorMetadata) ? res.generatorMetadata : [];
+      return Array.isArray(res?.generatorMetadata) ? res.generatorMetadata.slice(0, MAX_GENERATORS) : [];
     }
     return [];
   }

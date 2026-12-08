@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { tokenBaseMetrics, parseTruncatedTokenBase, compositionMetrics, attachTokenBase, hostContextMetrics, attachHostContextUsage } from '../composition.mjs';
+import { compositionDrilldownItems, buildHandoffSkillPrompt } from '../format.mjs';
 import { MetricsStore } from '../store.mjs';
 import { SessionHistory, reconcileMetrics, safeMetrics } from '../history.mjs';
 import { TrajectoryJson } from '../trajectory-json.mjs';
@@ -458,4 +459,84 @@ test('parseTruncatedTokenBase normalizes empty groups to null and captures demot
   const comp=attachTokenBase(compositionMetrics({context,steps:[],generators:[]}),withTrunc);
   assert.equal(comp.customization.truncated.totalItems,1);
   assert.equal(tokenBaseMetrics({...tokenBaseResponse,truncatedCustomizationTokenBase:{groups:[]}}).truncated,null);
+});
+
+test('compositionDrilldownItems resolves static groups, aliases, MCP child counts, and chatBreakdown',()=>{
+  const base=tokenBaseMetrics({
+    customizationTokenBase:{
+      totalTokens:12000,
+      groups:[
+        {name:'Rules',type:'TOKEN_TYPE_RULES',numTokens:5000,children:[
+          {name:'/Users/me/.gemini/rules/team.md',numTokens:3500},
+          {name:'/Users/me/.gemini/rules/style.md',numTokens:1500},
+        ]},
+        {name:'MCP Tools',type:'TOKEN_TYPE_MCP_TOOLS',numTokens:7000,children:[
+          {name:'agy-fast',numTokens:7000,children:[{name:'batch_search',numTokens:4000},{name:'apply_edits',numTokens:3000}]},
+        ]},
+      ],
+    },
+  });
+  const host=hostContextMetrics({
+    estimatedTokensUsed:40000,maxContextTokens:1000000,
+    tokenGroups:[
+      {type:'TOKEN_TYPE_RULES',name:'Rules',numTokens:5000},
+      {type:'TOKEN_TYPE_MCP_TOOLS',name:'MCP Tools',numTokens:7000},
+      {type:'TOKEN_TYPE_SUBAGENT_NOTIFICATIONS',name:'Subagent Notifications',numTokens:1200},
+      {type:'TOKEN_TYPE_SYSTEM_TOOLS',name:'System Tools',numTokens:2800},
+      {type:'TOKEN_TYPE_CHAT_MESSAGES',name:'Chat Messages',numTokens:24000},
+    ],
+  });
+  assert.ok(host.groups.some(g=>g.id==='subagentNotifications'&&g.tokens===1200));
+  assert.ok(host.groups.some(g=>g.id==='systemTools'&&g.tokens===2800));
+  const steps=[stepUsage('USER_INPUT',2000),stepUsage('TOOL_RESULT',6000)];
+  const comp=attachHostContextUsage(attachTokenBase(compositionMetrics({context,steps,generators:[]}),base),host);
+
+  const rules=compositionDrilldownItems(comp,'rules');
+  assert.equal(rules.kind,'items');
+  assert.equal(rules.totalTokens,5000);
+  assert.deepEqual(rules.items.map(i=>i.displayName),['team.md','style.md']);
+  assert.ok(Math.abs(rules.items[0].share-0.7)<1e-9);
+
+  const alias=compositionDrilldownItems(comp,'group-rules');
+  assert.equal(alias.id,'rules');
+  assert.equal(alias.items.length,2);
+
+  const mcp=compositionDrilldownItems(comp,'group-mcp');
+  assert.equal(mcp.id,'mcpTools');
+  assert.equal(mcp.items[0].childCount,2);
+
+  const chat=compositionDrilldownItems(comp,'chatMessages');
+  assert.equal(chat.kind,'breakdown');
+  assert.equal(chat.items.length,2);
+
+  assert.equal(compositionDrilldownItems(comp,'systemTools'),null);
+  assert.equal(compositionDrilldownItems(null,'rules'),null);
+});
+
+test('buildHandoffSkillPrompt includes agy-handoff skill trigger, default goal, session ID/link, task URL, ask_question click gate, no anchor jargon, and redacts secrets/paths (#214)',()=>{
+  const cid='afe4985d-5b2d-4c55-a29b-c9b511afcc09';
+  const promptZh=buildHandoffSkillPrompt({conversationId:cid,goal:'继续修 /Users/alice/secret.env token=sk-abcdef1234567890 api_key=mysecretvalue99',model:'Gemini 4 Neon (High)',taskUrl:'https://github.com/wycocoyu/agy-context-dashboard/issues/214',locale:'zh-CN'});
+  assert.match(promptZh,/agy-handoff/);
+  assert.match(promptZh,/ask_question/);
+  assert.match(promptZh,/未点击前不要自动发送/);
+  assert.match(promptZh,/当前模型: Gemini 4 Neon \(High\)/);
+  assert.match(promptZh,new RegExp(`原会话 ID: ${cid}`));
+  assert.match(promptZh,new RegExp(`会话链接: conversation://${cid}`));
+  assert.match(promptZh,/任务地址: https:\/\/github\.com\/wycocoyu\/agy-context-dashboard\/issues\/214/);
+  assert.match(promptZh,new RegExp(`对话记录: ~/.gemini/antigravity/brain/${cid}/.system_generated/logs/transcript.jsonl`));
+  assert.match(promptZh,/\[REDACTED\]/);
+  assert.doesNotMatch(promptZh,/\/Users\/alice|sk-abcdef1234567890|mysecretvalue99/);
+  assert.doesNotMatch(promptZh,/锚点|錨點/);
+
+  const promptDefaultZh=buildHandoffSkillPrompt({conversationId:cid,goal:'',locale:'zh-CN'});
+  assert.match(promptDefaultZh,/交接目的: 继续/);
+
+  const promptEn=buildHandoffSkillPrompt({conversationId:cid,goal:'',model:'Gemini 4 Carbon (High)',locale:'en'});
+  assert.match(promptEn,/Use the bundled `agy-handoff` skill/);
+  assert.match(promptEn,/Handoff goal: Continue/);
+  assert.match(promptEn,/ask_question/);
+  assert.match(promptEn,/Current model: Gemini 4 Carbon \(High\)/);
+  assert.match(promptEn,new RegExp(`Source session ID: ${cid}`));
+  assert.match(promptEn,new RegExp(`Session link: conversation://${cid}`));
+  assert.doesNotMatch(promptEn,/anchor/i);
 });

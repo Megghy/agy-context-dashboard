@@ -1,8 +1,8 @@
 {
   "name": "antigrative-dashboard-ide",
-  "displayName": "Antigrative Dashboard IDE",
+  "displayName": "Antigravity Dashboard IDE",
   "publisher": "you-should-know-me",
-  "version": "1.0.12",
+  "version": "1.0.24",
   "description": "Adaptive throughput, cache and context icons with local token usage charts in the Antigravity IDE Agent composer.",
   "license": "MIT",
   "repository": {
@@ -23,11 +23,11 @@
     "commands": [
       {
         "command": "antigrativeDashboard.ide.openHealth",
-        "title": "Antigrative Dashboard: Show IDE Status"
+        "title": "Antigravity Dashboard: Show IDE Status"
       }
     ],
     "configuration": {
-      "title": "Antigrative Dashboard IDE",
+      "title": "Antigravity Dashboard IDE",
       "properties": {
         "antigrativeDashboard.ide.enabled": {
           "type": "boolean",

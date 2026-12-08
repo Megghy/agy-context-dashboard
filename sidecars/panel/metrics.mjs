@@ -2,7 +2,7 @@
 import { contextMetrics, formatModelName, quotaPoolForModel } from './context.mjs';
 import { estimateTextTokens } from './trajectory-json.mjs';
 import { classifyRates, median, RATE_VERSION, RATE_REASONS } from './rate-quality.mjs';
-const TOOL_STEP_RE=/SEARCH_WEB|BROWSE|RUN_COMMAND|COMMAND|READ|WRITE|EDIT|CODE_ACTION|TOOL|MCP|LIST|GREP|VIEW|FIND|TERMINAL/i;
+const TOOL_STEP_RE=/SEARCH_WEB|BROWSE|RUN_COMMAND|COMMAND|READ|WRITE|EDIT|CODE_ACTION|TOOL|MCP|LIST|GREP|VIEW|FIND|TERMINAL|INVOKE_SUBAGENT/i;
 const cleanToolName=value=>typeof value==='string'?value.replace(/[\x00-\x1f\x7f]/g,'').trim().slice(0,80):'';
 const isBuiltInPlannerModel=(rawModel,formattedModel)=>{
   const raw=String(rawModel||'').toLowerCase().replace(/^word\//,'');
@@ -21,6 +21,11 @@ const isExitPlanModeStep=step=>{
   if(String(step?.metadata?.toolCall?.name||'').trim()==='exit_plan_mode')return true;
   return Array.isArray(step?.plannerResponse?.toolCalls)&&step.plannerResponse.toolCalls.some(tc=>String(tc?.name||'').trim()==='exit_plan_mode');
 };
+const isEnterPlanModeStep=step=>{
+  if(/ENTER_PLAN_MODE/.test(String(step?.type||'')))return true;
+  if(String(step?.metadata?.toolCall?.name||'').trim()==='enter_plan_mode')return true;
+  return Array.isArray(step?.plannerResponse?.toolCalls)&&step.plannerResponse.toolCalls.some(tc=>String(tc?.name||'').trim()==='enter_plan_mode');
+};
 const isCompactionStepRecord=step=>{
   const typeText=String(step?.type||'');
   return /COMPACTION|CONTEXT_COMPACTION/.test(typeText)||
@@ -32,18 +37,29 @@ const hasPlanReviewMarker=step=>{
     ...(Array.isArray(step?.userInput?.items)?step.userInput.items.map(item=>item?.text):[])];
   return fields.some(v=>typeof v==='string'&&/\[plan review\]/i.test(v));
 };
-const createOrchBucket=()=>({model:'',pool:'other',requests:0,inputTokens:0,cachedTokens:0,uncachedTokens:0,outputTokens:0,totalTokens:0});
-const addToOrchBucket=(bucket,model,pool,reqUncached,reqRead,reqInput,reqOutput)=>{
+const createOrchBucket=()=>({model:'',pool:'other',requests:0,inputTokens:0,cachedTokens:0,cacheWriteTokens:0,uncachedTokens:0,outputTokens:0,thinkingTokens:0,totalTokens:0,latestContextTokens:null,maxContextTokens:null});
+const addToOrchBucket=(bucket,model,pool,reqUncached,reqRead,reqWrite,reqInput,reqOutput,reqThinking,ctxUsed,ctxMax)=>{
   if(model&&model!=='Unknown'){bucket.model=model;bucket.pool=pool;}
   else if(!bucket.model){bucket.model=model||'Unknown';bucket.pool=pool;}
   bucket.requests++;
   bucket.inputTokens+=reqInput;
   bucket.cachedTokens+=reqRead;
+  bucket.cacheWriteTokens+=reqWrite;
   bucket.uncachedTokens+=reqUncached;
   bucket.outputTokens+=reqOutput;
+  bucket.thinkingTokens+=reqThinking;
   bucket.totalTokens+=reqInput+reqOutput;
+  if(ctxMax>0&&ctxUsed!==null){bucket.latestContextTokens=ctxUsed;bucket.maxContextTokens=ctxMax;}
 };
-const finalizeOrchBucket=bucket=>bucket&&bucket.requests>0?{...bucket,hitRate:bucket.inputTokens>0?bucket.cachedTokens/bucket.inputTokens:null}:null;
+const finalizeOrchBucket=bucket=>{
+  if(!bucket||bucket.requests<=0)return null;
+  const {latestContextTokens,maxContextTokens,...rest}=bucket;
+  return {
+    ...rest,
+    hitRate:bucket.inputTokens>0?bucket.cachedTokens/bucket.inputTokens:null,
+    ...(maxContextTokens>0&&latestContextTokens!==null?{latestContextTokens,maxContextTokens}:{}),
+  };
+};
 const normalizeToolSource=value=>{
   const raw=typeof value==='string'?value.toUpperCase():'';
   if(!raw)return '';
@@ -105,6 +121,24 @@ function settledUsageTokens(usage) {
   return tokenCount(cached.inputTokens + out);
 }
 
+function parseIsoMs(value) {
+  if (typeof value !== 'string' || !value) return NaN;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : NaN;
+}
+
+function clampIntervals(intervals, lo, hi) {
+  if (!intervals?.length) return [];
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return intervals;
+  const out = [];
+  for (const [a, b] of intervals) {
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) continue;
+    const ca = Math.max(a, lo), cb = Math.min(b, hi);
+    if (cb >= ca) out.push([ca, cb]);
+  }
+  return out;
+}
+
 function unionSeconds(intervals) {
   const sorted = intervals.filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b >= a).sort((a, b) => a[0] - b[0]);
   let total = 0, start = null, end = null;
@@ -125,13 +159,14 @@ export function trajectoryMetrics(response, storage = null, options = null) {
   const stepPhases = new Uint8Array(steps.length);
   const stepTurns = new Int32Array(steps.length);
   const orchTurns = new Set();
-  let curPhase = 0, curTurn = 0, phaseSwitchCount = 0, hasExitPlanMode = false, stepIdx = 0;
+  let curPhase = 0, curTurn = 0, phaseSwitchCount = 0, hasExitPlanMode = false, hasEnterPlanMode = false, stepIdx = 0;
   let lastCompactionIdx = -1, compactingInProgress = false;
   for (const s of steps) {
     const typeText = String(s?.type || '');
     const isUser = /USER_INPUT/.test(typeText);
     const isPlanReview = hasPlanReviewMarker(s);
     const isExitPlan = isExitPlanModeStep(s);
+    const isEnterPlan = isEnterPlanModeStep(s);
     if (isCompactionStepRecord(s)) {
       lastCompactionIdx = stepIdx;
       if (/RUNNING/.test(String(s?.status || ''))) compactingInProgress = true;
@@ -145,6 +180,15 @@ export function trajectoryMetrics(response, storage = null, options = null) {
       if (curPhase !== 1) phaseSwitchCount++;
       curPhase = 1;
       hasExitPlanMode = true;
+    } else if (isEnterPlan) {
+      if (stepIdx < stepPhases.length) {
+        stepPhases[stepIdx] = curPhase;
+        stepTurns[stepIdx] = curTurn;
+      }
+      orchTurns.add(curTurn);
+      if (curPhase === 1) phaseSwitchCount++;
+      curPhase = 0;
+      hasEnterPlanMode = true;
     } else if (isPlanReview) {
       if (curPhase === 1) phaseSwitchCount++;
       curPhase = 0;
@@ -166,14 +210,17 @@ export function trajectoryMetrics(response, storage = null, options = null) {
     }
     stepIdx++;
   }
+  const hasPlanModeTransition = hasExitPlanMode || hasEnterPlanMode;
+  const isSwarmOrSubagent = Boolean(options?.isSwarmMember || options?.isSubagent);
   const orchCfg = options?.orchestratorSettings && typeof options.orchestratorSettings === 'object' ? options.orchestratorSettings : null;
   const configuredPlanner = typeof orchCfg?.orchestratorModel === 'string' && orchCfg.orchestratorModel
     ? (formatModelName(orchCfg.orchestratorModel) || orchCfg.orchestratorModel) : null;
   const configuredExecutor = typeof orchCfg?.orchestratorExecutorModel === 'string' && orchCfg.orchestratorExecutorModel
     ? (formatModelName(orchCfg.orchestratorExecutorModel) || orchCfg.orchestratorExecutorModel) : null;
   const hasConfiguredPair = Boolean(configuredPlanner && configuredExecutor && configuredPlanner !== configuredExecutor);
-  let plannerBucket = null, pendingPlannerBucket = null, executorBucket = null;
-  let hasBuiltInPlanner = false, hasBuiltInExecutor = false;
+  let plannerBucket = null, pendingPlannerBucket = null, executorBucket = null, pendingExecModelBucket = null;
+  let hasBuiltInPlanner = false, hasBuiltInExecutor = false, trajectoryExecutionModel = null;
+  const seenModels = new Set();
   let prevOrchRole = null, inActiveExecutorSegment = false, coldStartSwitches = 0;
   const counts = { input: 0, output: 0, responseOutput: 0, thinkingOutput: 0, cacheRead: 0, cacheWrite: 0 };
   let modelSeconds = 0, cacheMissSurges = 0, cacheMissSurgeTokens = 0;
@@ -184,27 +231,49 @@ export function trajectoryMetrics(response, storage = null, options = null) {
   const tokens = { inputTokens:0, cachedTokens:0, cacheWriteTokens:0, uncachedTokens:0, outputTokens:0,
     measuredRequests:0, inputRequests:0, outputRequests:0, missingInputRequests:0, missingOutputRequests:0,
     uncachedRequests:0, cachedRequests:0, cacheWriteRequests:0 };
+  const responseRunning = /RUNNING/.test(String(response.status || ''));
   const turnSegments = [];
-  let turnSeg = { start: 0, end: -1, hasVisible: false, completed: false };
+  let turnSeg = { start: 0, end: -1, hasVisible: false, completed: false, hasStepsAfterReply: false };
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
     const typeText = String(s?.type || '');
     const isUser = /USER_INPUT/.test(typeText);
-    const isSystem = /SYSTEM_MESSAGE/.test(typeText);
-    if (isUser || (isSystem && turnSeg.hasVisible && turnSeg.completed)) {
+    if (isUser) {
       if (turnSeg.hasVisible && turnSeg.completed) turnSegments.push({ start: turnSeg.start, end: i - 1 });
-      turnSeg = { start: i, end: i, hasVisible: false, completed: false };
+      turnSeg = { start: i, end: i, hasVisible: false, completed: false, hasStepsAfterReply: false };
     }
     turnSeg.end = i;
     if (/PLANNER_RESPONSE/.test(typeText) && String(s?.plannerResponse?.response || '').trim()) {
+      const done = !/RUNNING|PENDING|GENERATING/.test(String(s?.status || ''));
+      const hasTools = Array.isArray(s?.plannerResponse?.toolCalls) && s.plannerResponse.toolCalls.length > 0;
       turnSeg.hasVisible = true;
-      turnSeg.completed = !/RUNNING|PENDING|GENERATING/.test(String(s?.status || ''));
+      turnSeg.completed = done;
+      turnSeg.hasStepsAfterReply = hasTools;
+    } else if (!isUser && turnSeg.hasVisible && !/SYSTEM_MESSAGE/.test(typeText)) {
+      turnSeg.hasStepsAfterReply = true;
+      if (/RUNNING|PENDING|GENERATING/.test(String(s?.status || '')) && responseRunning) {
+        turnSeg.completed = false;
+      }
     }
   }
-  if (turnSeg.hasVisible && turnSeg.completed) turnSegments.push({ start: turnSeg.start, end: turnSeg.end });
-  const turnAcc = turnSegments.map(() => ({
-    model: '', models: new Set(), requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, streamTokens: 0, streamSeconds: 0,
+  if (turnSeg.hasVisible && turnSeg.completed && !(responseRunning && turnSeg.hasStepsAfterReply)) {
+    turnSegments.push({ start: turnSeg.start, end: turnSeg.end });
+  }
+  const turnWindowStart = Math.max(0, turnSegments.length - 64);
+  const turnAcc = turnSegments.map((_, idx) => ({
+    turnIndex: idx + 1,
+    model: '', models: new Set(), requests: 0, toolCalls: 0,
+    inputTokens: 0, uncachedTokens: 0, cachedTokens: 0, cacheWriteTokens: 0,
+    outputTokens: 0, responseTokens: 0, thinkingTokens: 0,
+    streamTokens: 0, streamSeconds: 0,
+    modelSeconds: 0, timedRequests: 0,
+    startMs: NaN, firstStepMs: NaN, endMs: NaN, postReplyEndMs: NaN, lastStepMs: NaN,
+    endFromTerminalReply: false,
+    status: null,
+    toolIntervals: idx >= turnWindowStart ? [] : null,
+    plannerIntervals: idx >= turnWindowStart ? [] : null,
   }));
+  const stepGenEndMs = new Float64Array(steps.length).fill(NaN);
   let lastSettledContext = null, lastChatStepIdx = -1;
   for (const [index, generator] of generators.entries()) {
     const chat = generator.chatModel;
@@ -214,12 +283,18 @@ export function trajectoryMetrics(response, storage = null, options = null) {
     const chatCwm = chat?.chatStartMetadata?.contextWindowMetadata;
     const chatMax = tokenCount(chatCwm?.maxContextTokens);
     const chatSettled = settledUsageTokens(chat?.usage);
+    const chatCtxUsed = chatSettled ?? tokenCount(chatCwm?.estimatedTokensUsed);
+    const genExecRaw = generator.plannerConfig?.planExecuteConfig?.executionModel ?? chat?.plannerConfig?.planExecuteConfig?.executionModel ?? null;
+    if (typeof genExecRaw === 'string' && genExecRaw.trim()) {
+      const fmtExec = formatModelName(genExecRaw, { stripBuiltInExecutorTag: isSwarmOrSubagent && !hasPlanModeTransition && !hasBuiltInPlanner }) || genExecRaw.trim();
+      if (fmtExec) trajectoryExecutionModel = fmtExec;
+    }
     if (chatMax > 0 && chatSettled !== null) {
       lastSettledContext = {
         usedTokens: chatSettled,
         maxTokens: chatMax,
         cwmEst: tokenCount(chatCwm?.estimatedTokensUsed),
-        model: formatModelName(chat.modelDisplayName || chat.responseModel || String(chat.model || chat.usage?.model || '')) || '',
+        model: formatModelName(chat.modelDisplayName || chat.responseModel || String(chat.model || chat.usage?.model || ''), { stripBuiltInExecutorTag: isSwarmOrSubagent && !hasPlanModeTransition && !hasBuiltInPlanner }) || '',
       };
     }
     if (!chat?.usage) continue;
@@ -291,7 +366,11 @@ export function trajectoryMetrics(response, storage = null, options = null) {
       !String(step.plannerResponse?.response || '').trim());
     const basis = output !== null || combinedOutput !== null ? 'all-output' : visible !== null ? 'response' : 'all-output';
     const rawModel = chat.modelDisplayName || chat.responseModel || String(chat.model || usage.model || '');
-    const formattedModel = formatModelName(rawModel) || '';
+    const preliminaryBuiltInPlanner = isBuiltInPlannerModel(rawModel, formatModelName(rawModel) || '');
+    if (preliminaryBuiltInPlanner) hasBuiltInPlanner = true;
+    const allowBuiltInExecutor = !isSwarmOrSubagent || hasPlanModeTransition || hasBuiltInPlanner;
+    const formattedModel = formatModelName(rawModel, { stripBuiltInExecutorTag: isSwarmOrSubagent && !allowBuiltInExecutor }) || '';
+    if (formattedModel) seenModels.add(formattedModel);
     const modelKey = formattedModel || 'Unknown';
     const pool = quotaPoolForModel(rawModel || modelKey, usage.apiProvider || '');
     const bucketKey = `${pool}\0${modelKey}`;
@@ -302,7 +381,7 @@ export function trajectoryMetrics(response, storage = null, options = null) {
         cacheMissSurges: 0, cacheMissSurgeTokens: 0 };
       byModel.set(bucketKey, row);
     }
-    const reqUncached = input ?? 0, reqRead = read ?? 0, reqWrite = write ?? 0, reqInput = reqUncached + reqRead + reqWrite, reqOutput = output ?? 0;
+    const reqUncached = input ?? 0, reqRead = read ?? 0, reqWrite = write ?? 0, reqInput = reqUncached + reqRead + reqWrite, reqOutput = output ?? 0, reqThinking = thinking ?? 0;
     row.requests++;
     row.uncachedTokens += reqUncached;
     row.cachedTokens += reqRead;
@@ -310,7 +389,7 @@ export function trajectoryMetrics(response, storage = null, options = null) {
     row.inputTokens += reqInput;
     row.outputTokens += reqOutput;
     row.responseTokens += responseTokens ?? 0;
-    row.thinkingTokens += thinking ?? 0;
+    row.thinkingTokens += reqThinking;
     row.totalTokens += reqInput + reqOutput;
     if (reqRead === 0 && reqUncached >= 100000) {
       row.cacheMissSurges++;
@@ -318,11 +397,24 @@ export function trajectoryMetrics(response, storage = null, options = null) {
       cacheMissSurges++;
       cacheMissSurgeTokens += reqUncached;
     }
-    const builtInPlanner = isBuiltInPlannerModel(rawModel, formattedModel);
-    const builtInExecutor = isBuiltInExecutorModel(rawModel, formattedModel);
-    if (builtInPlanner) hasBuiltInPlanner = true;
+    const builtInPlanner = preliminaryBuiltInPlanner;
+    const builtInExecutor = allowBuiltInExecutor && isBuiltInExecutorModel(rawModel, formattedModel);
     if (builtInExecutor) hasBuiltInExecutor = true;
     const gStepIndices = Array.isArray(generator.stepIndices) ? generator.stepIndices : [];
+    const chatStartMs = parseIsoMs(chat.chatStartMetadata?.createdAt);
+    const genElapsedMs = (ttft !== null || duration !== null) ? ((ttft ?? 0) + (duration ?? 0)) * 1000 : NaN;
+    if (Number.isFinite(genElapsedMs) && genElapsedMs > 0) {
+      for (const si of gStepIndices) {
+        if (Number.isInteger(si) && si >= 0 && si < steps.length && /PLANNER_RESPONSE/.test(String(steps[si]?.type || ''))) {
+          const sMeta = steps[si]?.metadata;
+          const baseMs = Number.isFinite(chatStartMs) ? chatStartMs : parseIsoMs(sMeta?.createdAt ?? sMeta?.startedAt);
+          if (Number.isFinite(baseMs)) {
+            const estEnd = baseMs + genElapsedMs;
+            if (!Number.isFinite(stepGenEndMs[si]) || estEnd > stepGenEndMs[si]) stepGenEndMs[si] = estEnd;
+          }
+        }
+      }
+    }
     let inExecutorPhase = false, inPlannerPhase = false, inOrchTurn = false;
     for (const si of gStepIndices) {
       if (Number.isInteger(si) && si >= 0 && si < stepPhases.length) {
@@ -337,26 +429,29 @@ export function trajectoryMetrics(response, storage = null, options = null) {
     else if (builtInExecutor) orchRole = 'executor';
     else if (inExecutorPhase) orchRole = 'executor';
     else if (inPlannerPhase && inOrchTurn) orchRole = 'planner';
-    else if (!hasExitPlanMode && hasConfiguredPair) {
+    else if (!hasPlanModeTransition && hasConfiguredPair) {
       if (formattedModel === configuredPlanner) orchRole = 'planner';
       else if (formattedModel === configuredExecutor) orchRole = 'executor';
     }
     if (orchRole === 'planner') {
       plannerBucket ||= createOrchBucket();
-      addToOrchBucket(plannerBucket, modelKey, pool, reqUncached, reqRead, reqInput, reqOutput);
+      addToOrchBucket(plannerBucket, modelKey, pool, reqUncached, reqRead, reqWrite, reqInput, reqOutput, reqThinking, chatCtxUsed, chatMax);
       inActiveExecutorSegment = false;
       prevOrchRole = 'planner';
     } else if (orchRole === 'executor') {
       executorBucket ||= createOrchBucket();
-      addToOrchBucket(executorBucket, modelKey, pool, reqUncached, reqRead, reqInput, reqOutput);
-      if (!inActiveExecutorSegment && (hasExitPlanMode || prevOrchRole === 'planner' || inExecutorPhase)) {
+      addToOrchBucket(executorBucket, modelKey, pool, reqUncached, reqRead, reqWrite, reqInput, reqOutput, reqThinking, chatCtxUsed, chatMax);
+      if (!inActiveExecutorSegment && (hasPlanModeTransition || prevOrchRole === 'planner' || inExecutorPhase)) {
         inActiveExecutorSegment = true;
         if (reqRead === 0 && reqInput > 0) coldStartSwitches++;
       }
       prevOrchRole = 'executor';
-    } else if (inPlannerPhase) {
+    } else if (trajectoryExecutionModel && formattedModel && formattedModel === trajectoryExecutionModel) {
+      pendingExecModelBucket ||= createOrchBucket();
+      addToOrchBucket(pendingExecModelBucket, modelKey, pool, reqUncached, reqRead, reqWrite, reqInput, reqOutput, reqThinking, chatCtxUsed, chatMax);
+    } else if (inPlannerPhase || !gStepIndices.length) {
       pendingPlannerBucket ||= createOrchBucket();
-      addToOrchBucket(pendingPlannerBucket, modelKey, pool, reqUncached, reqRead, reqInput, reqOutput);
+      addToOrchBucket(pendingPlannerBucket, modelKey, pool, reqUncached, reqRead, reqWrite, reqInput, reqOutput, reqThinking, chatCtxUsed, chatMax);
       inActiveExecutorSegment = false;
     }
     let turnSegIdx = -1;
@@ -368,8 +463,16 @@ export function trajectoryMetrics(response, storage = null, options = null) {
         if (formattedModel) { acc.model = formattedModel; acc.models.add(formattedModel); }
         acc.requests++;
         acc.inputTokens += reqInput;
+        acc.uncachedTokens += reqUncached;
         acc.cachedTokens += reqRead;
+        acc.cacheWriteTokens += reqWrite;
         acc.outputTokens += reqOutput;
+        acc.responseTokens += responseTokens ?? 0;
+        acc.thinkingTokens += reqThinking;
+        if (ttft !== null || duration !== null) {
+          acc.modelSeconds += (ttft ?? 0) + (duration ?? 0);
+          acc.timedRequests++;
+        }
       }
     }
     const sample = { outputTokens: streamTokens, responseTokens, duration, ttft, reasons, toolOnly,
@@ -428,6 +531,7 @@ export function trajectoryMetrics(response, storage = null, options = null) {
   const stepBreakdown = { user: 0, planner: 0, tool: 0, compaction: 0, other: 0 };
   const toolIntervals = storage ? null : [];
   const toolMap = new Map();
+  let segCursor = 0;
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
     const typeText = String(s?.type || '');
@@ -440,9 +544,70 @@ export function trajectoryMetrics(response, storage = null, options = null) {
     }
     const tc = s?.metadata?.toolCall;
     const isTool = TOOL_STEP_RE.test(typeText) || Boolean(tc);
+    const isPlanner = /PLANNER_RESPONSE/.test(typeText);
+    while (segCursor < turnSegments.length && i > turnSegments[segCursor].end) segCursor++;
+    const activeTurn = segCursor < turnSegments.length && i >= turnSegments[segCursor].start ? turnAcc[segCursor] : null;
+    if (activeTurn) {
+      const isSystem = /SYSTEM_MESSAGE/.test(typeText);
+      const meta = s?.metadata;
+      const stepCreate = parseIsoMs(meta?.createdAt);
+      const stepStart = parseIsoMs(meta?.startedAt);
+      const rawEnd = parseIsoMs(meta?.completedAt);
+      const finEnd = parseIsoMs(meta?.finishedGeneratingAt);
+      const stepEnd = Number.isFinite(rawEnd) ? rawEnd : (Number.isFinite(finEnd) ? finEnd : (isPlanner ? stepGenEndMs[i] : NaN));
+      if (i === turnSegments[segCursor].start) {
+        // Queued USER_INPUT records execution dequeue in startedAt/completedAt while idle USER_INPUT only sets createdAt.
+        activeTurn.startMs = Number.isFinite(stepStart) ? stepStart : (isUser && Number.isFinite(stepEnd) ? stepEnd : stepCreate);
+      }
+      if (!isSystem || i === turnSegments[segCursor].start) {
+        const earliest = Number.isFinite(stepCreate) && Number.isFinite(stepStart)
+          ? Math.min(stepCreate, stepStart)
+          : (Number.isFinite(stepCreate) ? stepCreate : stepStart);
+        if (Number.isFinite(earliest) && (!Number.isFinite(activeTurn.firstStepMs) || earliest < activeTurn.firstStepMs)) {
+          activeTurn.firstStepMs = earliest;
+        }
+        const latestTs = Number.isFinite(stepEnd) ? stepEnd : stepCreate;
+        if (Number.isFinite(latestTs) && (!Number.isFinite(activeTurn.lastStepMs) || latestTs > activeTurn.lastStepMs)) {
+          activeTurn.lastStepMs = latestTs;
+        }
+      }
+      if (isPlanner) {
+        if (activeTurn.plannerIntervals) {
+          const pStart = Number.isFinite(stepCreate) ? stepCreate : stepStart;
+          if (Number.isFinite(pStart) && Number.isFinite(stepEnd) && stepEnd >= pStart) {
+            activeTurn.plannerIntervals.push([pStart, stepEnd]);
+          }
+        }
+        const hasVisibleReply = Boolean(String(s?.plannerResponse?.response || '').trim());
+        const hasTools = Array.isArray(s?.plannerResponse?.toolCalls) && s.plannerResponse.toolCalls.length > 0;
+        const plannerEnd = Number.isFinite(stepEnd) ? stepEnd : stepCreate;
+        const normStatus = String(s?.status || '').replace(/^CORTEX_STEP_STATUS_/, '').trim();
+        if (hasVisibleReply) {
+          if (Number.isFinite(plannerEnd)) activeTurn.endMs = plannerEnd;
+          activeTurn.endFromTerminalReply = !hasTools;
+          activeTurn.postReplyEndMs = NaN;
+          if (normStatus) activeTurn.status = normStatus;
+        } else {
+          activeTurn.endFromTerminalReply = false;
+          if (Number.isFinite(plannerEnd)) activeTurn.postReplyEndMs = plannerEnd;
+          if (normStatus) activeTurn.status = normStatus;
+        }
+      }
+      if (isTool) {
+        activeTurn.toolCalls++;
+        const tStart = Number.isFinite(stepStart) ? stepStart : stepCreate;
+        if (activeTurn.toolIntervals && Number.isFinite(tStart) && Number.isFinite(stepEnd) && stepEnd >= tStart) {
+          activeTurn.toolIntervals.push([tStart, stepEnd]);
+        }
+        const toolEnd = Number.isFinite(stepEnd) ? stepEnd : tStart;
+        if (!activeTurn.endFromTerminalReply && Number.isFinite(toolEnd) && (!Number.isFinite(activeTurn.postReplyEndMs) || toolEnd > activeTurn.postReplyEndMs)) {
+          activeTurn.postReplyEndMs = toolEnd;
+        }
+      }
+    }
     if (isUser) stepBreakdown.user++;
     else if (isTool) stepBreakdown.tool++;
-    else if (/PLANNER_RESPONSE/.test(typeText)) stepBreakdown.planner++;
+    else if (isPlanner) stepBreakdown.planner++;
     else if (/COMPACTION|CHECKPOINT/.test(typeText)) stepBreakdown.compaction++;
     else stepBreakdown.other++;
     if (!isTool) continue;
@@ -491,48 +656,52 @@ export function trajectoryMetrics(response, storage = null, options = null) {
   tokens.inputTokens = tokenCount(inputParts.reduce((sum,value)=>sum+(value??0),0));
   const totalTokens=tokenCount((tokens.inputTokens??0)+(tokens.outputTokens??0));
   const hasBuiltIn = hasBuiltInPlanner || hasBuiltInExecutor;
-  if (hasBuiltIn && !plannerBucket && pendingPlannerBucket) plannerBucket = pendingPlannerBucket;
+  const crossModelExecMatch = Boolean(trajectoryExecutionModel && seenModels.size >= 2 && seenModels.has(trajectoryExecutionModel));
+  if (crossModelExecMatch && !executorBucket && pendingExecModelBucket) executorBucket = pendingExecModelBucket;
+  if ((hasBuiltIn || crossModelExecMatch) && !plannerBucket && pendingPlannerBucket) plannerBucket = pendingPlannerBucket;
   const latestModel = latest?.model || null;
   const settingsMatch = hasConfiguredPair && Boolean(latestModel) && (latestModel === configuredPlanner || latestModel === configuredExecutor);
-  const detected = hasExitPlanMode || hasBuiltIn || settingsMatch;
-  const source = hasExitPlanMode ? 'trajectory' : hasBuiltIn ? 'model-id' : 'settings';
+  const detected = hasPlanModeTransition || hasBuiltIn || crossModelExecMatch || settingsMatch;
+  const source = (hasPlanModeTransition || crossModelExecMatch) ? 'trajectory' : hasBuiltIn ? 'model-id' : 'settings';
   const finalPlanner = finalizeOrchBucket(plannerBucket);
   const finalExecutor = finalizeOrchBucket(executorBucket);
+  const effectiveConfiguredExecutor = configuredExecutor || (detected && trajectoryExecutionModel ? trajectoryExecutionModel : null);
   const orchestrator = detected ? {
     detected: true,
     source,
     configuredPlanner,
-    configuredExecutor,
-    switched: hasExitPlanMode || Boolean(finalPlanner && finalExecutor),
-    phaseSwitchCount,
+    configuredExecutor: effectiveConfiguredExecutor,
+    switched: hasPlanModeTransition || Boolean(finalPlanner && finalExecutor),
+    phaseSwitchCount: phaseSwitchCount || (crossModelExecMatch && finalPlanner && finalExecutor ? 1 : 0),
     coldStartSwitches,
     planner: finalPlanner,
     executor: finalExecutor,
   } : null;
-  const responseRunning = /RUNNING/.test(String(response.status || ''));
   const compactionState = compactingInProgress || (responseRunning && lastCompactCmdIdx >= 0 && lastCompactCmdIdx >= lastCompactionIdx && lastCompactCmdIdx > lastChatStepIdx)
     ? 'compacting'
     : (lastCompactionIdx >= 0 && lastCompactionIdx > lastChatStepIdx ? 'compacted' : 'idle');
+  const stripBuiltInExecTagFinal = isSwarmOrSubagent && !(hasPlanModeTransition || hasBuiltInPlanner);
   const contextValue = (() => {
     const lastCwm = lastChat?.chatStartMetadata?.contextWindowMetadata;
     if (!lastCwm || typeof lastCwm !== 'object' || Array.isArray(lastCwm)) return null;
     const lastMax = tokenCount(lastCwm.maxContextTokens);
     const lastEst = tokenCount(lastCwm.estimatedTokensUsed);
     const lastModelRaw = lastChat?.modelDisplayName || lastChat?.responseModel || String(lastChat?.model || '');
+    const lastModelFmt = formatModelName(lastModelRaw, { stripBuiltInExecutorTag: stripBuiltInExecTagFinal }) || lastModelRaw;
     const lastSettled = settledUsageTokens(lastChat?.usage);
     const sampledAt = lastChat?.chatStartMetadata?.createdAt;
     if (lastMax > 0 && lastSettled !== null) {
-      return contextMetrics({ estimatedTokensUsed: lastSettled, maxContextTokens: lastMax }, { model: lastModelRaw, sampledAt, estimated: false });
+      return contextMetrics({ estimatedTokensUsed: lastSettled, maxContextTokens: lastMax }, { model: lastModelFmt, sampledAt, estimated: false });
     }
-    const lastModelNorm = formatModelName(lastModelRaw) || '';
+    const lastModelNorm = formatModelName(lastModelRaw, { stripBuiltInExecutorTag: stripBuiltInExecTagFinal }) || '';
     if (lastMax > 0 && lastSettled === null && lastEst !== null && lastSettledContext &&
         lastSettledContext.maxTokens === lastMax && lastSettledContext.cwmEst !== null &&
         lastEst >= lastSettledContext.cwmEst * 0.5 &&
         (!lastSettledContext.model || !lastModelNorm || lastModelNorm === lastSettledContext.model)) {
       const carried = tokenCount(lastSettledContext.usedTokens + Math.max(0, lastEst - lastSettledContext.cwmEst));
-      return contextMetrics({ estimatedTokensUsed: carried ?? lastEst, maxContextTokens: lastMax }, { model: lastModelRaw, sampledAt, estimated: true });
+      return contextMetrics({ estimatedTokensUsed: carried ?? lastEst, maxContextTokens: lastMax }, { model: lastModelFmt, sampledAt, estimated: true });
     }
-    return contextMetrics(lastCwm, { model: lastModelRaw, sampledAt, estimated: true });
+    return contextMetrics(lastCwm, { model: lastModelFmt, sampledAt, estimated: true });
   })();
   const totalStepsCount = Number(response.numTotalSteps ?? steps.length);
   return {
@@ -554,16 +723,47 @@ export function trajectoryMetrics(response, storage = null, options = null) {
     latestOutputTokens, latestDurationSeconds, latestE2eTps, prevQualifiedTps, prevQualifiedSameModel,
     model: latest?.model || null,
     context: contextValue,
-    turns: turnAcc.slice(-64).map(item => ({
-      model: item.model || null,
-      multiModel: item.models.size > 1,
-      requests: item.requests,
-      inputTokens: item.inputTokens,
-      cachedTokens: item.cachedTokens,
-      outputTokens: item.outputTokens,
-      hitRate: item.inputTokens > 0 ? item.cachedTokens / item.inputTokens : null,
-      tps: item.streamSeconds > 0 && item.streamTokens > 0 ? item.streamTokens / item.streamSeconds : null,
-    })),
+    turns: turnAcc.slice(-64).map(item => {
+      const startMs = Number.isFinite(item.startMs) ? item.startMs : item.firstStepMs;
+      const settledEndMs = !item.endFromTerminalReply && Number.isFinite(item.postReplyEndMs)
+        ? (Number.isFinite(item.endMs) ? Math.max(item.endMs, item.postReplyEndMs) : item.postReplyEndMs)
+        : item.endMs;
+      const endMs = Number.isFinite(settledEndMs) ? settledEndMs : item.lastStepMs;
+      const durationSeconds = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
+        ? (endMs - startMs) / 1000 : null;
+      const clampedTools = clampIntervals(item.toolIntervals, startMs, endMs);
+      const clampedPlanners = clampIntervals(item.plannerIntervals, startMs, endMs);
+      const toolSeconds = clampedTools.length ? unionSeconds(clampedTools) : 0;
+      const modelSeconds = item.timedRequests > 0 ? item.modelSeconds : null;
+      let otherSeconds = null;
+      if (durationSeconds !== null) {
+        const activeUnion = unionSeconds([...clampedPlanners, ...clampedTools]);
+        const activeEstimate = clampedPlanners.length ? activeUnion : Math.min(durationSeconds, (modelSeconds ?? 0) + toolSeconds);
+        otherSeconds = Math.max(0, durationSeconds - activeEstimate);
+      }
+      return {
+        turnIndex: item.turnIndex,
+        model: item.model || null,
+        multiModel: item.models.size > 1,
+        requests: item.requests,
+        toolCalls: item.toolCalls,
+        inputTokens: item.inputTokens,
+        uncachedTokens: item.uncachedTokens,
+        cachedTokens: item.cachedTokens,
+        cacheWriteTokens: item.cacheWriteTokens,
+        outputTokens: item.outputTokens,
+        responseTokens: item.responseTokens,
+        thinkingTokens: item.thinkingTokens,
+        hitRate: item.inputTokens > 0 ? item.cachedTokens / item.inputTokens : null,
+        tps: item.streamSeconds > 0 && item.streamTokens > 0 ? item.streamTokens / item.streamSeconds : null,
+        durationSeconds,
+        modelSeconds,
+        toolSeconds,
+        otherSeconds,
+        completedAt: Number.isFinite(endMs) ? new Date(endMs).toISOString() : null,
+        status: item.status,
+      };
+    }),
     totalCompletedTurns: turnSegments.length,
     complete: Number(response.numTotalGeneratorMetadata ?? generators.length) === generators.length,
   };

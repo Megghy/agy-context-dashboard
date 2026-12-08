@@ -148,6 +148,11 @@ try{
  assert.equal(stackGeometry.gap,0);assert.ok(stackGeometry.height<=227.1);assert.ok(stackGeometry.segments.every(s=>s.radius===0));
  const barProportions=await multistack.evaluate(n=>{const h=n.getBoundingClientRect().height;return {h,sum:[...n.children].reduce((s,b)=>s+parseFloat(b.style.height),0),radius:getComputedStyle(n).borderTopLeftRadius};});assert.ok(Math.abs(barProportions.h-barProportions.sum)<.2);assert.equal(barProportions.radius,'4px');
  await multistack.locator('.bar-segment').first().hover();assert.ok(await page.locator('#tip .tip-model.active').isVisible());assert.ok((await page.locator('#tip .model-share').first().textContent()).includes('%'));
+ const standaloneTipClear=await multistack.evaluate(stack=>{
+  const col=stack.closest('.bar-column'),tip=col.getRootNode().getElementById('tip'),cr=col.getBoundingClientRect(),tr=tip.getBoundingClientRect();
+  return {noOverlap:tr.right<=cr.left+1||tr.left>=cr.right-1||tr.bottom<=cr.top+1||tr.top>=cr.bottom-1,cr:{l:cr.left,r:cr.right,t:cr.top,b:cr.bottom},tr:{l:tr.left,r:tr.right,t:tr.top,b:tr.bottom}};
+ });
+ assert.equal(standaloneTipClear.noOverlap,true,'Standalone tooltip must not cover the hovered bar: '+JSON.stringify(standaloneTipClear));
  await page.locator('#legend button').first().click();assert.equal(await page.locator('#legend button').first().getAttribute('aria-pressed'),'false');assert.equal(await page.locator('#table-body tr').count(),4);
  await page.screenshot({path:join(repo,'.data/usage/fixture-details.png')});
  await page.locator('#legend button').first().click();await page.mouse.move(80,80);await page.waitForTimeout(180);await page.screenshot({path:join(repo,'.data/usage/fixture-details-all-models.png')});
@@ -177,10 +182,13 @@ try{
  await page.locator('#locale').click();await page.locator('[data-language-menu] [data-language="zh-CN"]').click();await page.waitForTimeout(150);assert.equal(await page.locator('#usage-intro').isVisible(),true,'Local replay: changing language resets the introduction');
  await page.locator('#usage-intro-done').click();await page.evaluate(()=>document.documentElement.style.setProperty('--primary','#46895e'));await page.waitForTimeout(400);assert.equal(await page.locator('#usage-intro').isVisible(),true,'Local replay: changing theme resets the introduction');
  await page.waitForTimeout(3500);assert.equal(await page.locator('#usage-intro').isVisible(),true,'Polling must not dismiss a replayed introduction');
- const embedPage=await browser.newPage({viewport:{width:640,height:760}});embedPage.on('pageerror',e=>errors.push(e.message));
+  const embedPage=await browser.newPage({viewport:{width:660,height:280}});embedPage.on('pageerror',e=>errors.push(e.message));
  await embedPage.goto(`http://127.0.0.1:${server.address().port}`);
  await embedPage.evaluate(()=>{
-  const host=document.createElement('div');host.id='embed-period-check';host.style.cssText='width:460px;height:620px;background:#fff;position:relative;';document.body.replaceChildren(host);
+   const host=document.createElement('div');host.id='embed-period-check';host.style.cssText='width:460px;background:#fff;';
+   const stickyHead=document.createElement('header');stickyHead.id='embed-sticky-head';stickyHead.textContent='Usage';stickyHead.style.cssText='position:sticky;top:0;height:40px;z-index:20;background:#fff;color:#17181a;';
+   document.body.style.padding='0';document.body.replaceChildren(stickyHead,host);
+   document.documentElement.style.setProperty('--panel-sticky-height','40px');document.documentElement.style.scrollPaddingTop='var(--panel-sticky-height)';
   const lang=window.__agPulseI18nFactory('zh-CN'),theme=window.__agPulseThemeFactory();
   const s=document.createElement('style');s.textContent=theme.css('#embed-period-check');document.head.append(s);host.dataset.pulseTheme='light';
   const ud=window.__agPulseUsageFactory({root:host,language:lang,embedded:true,showHeaderTabs:false,themeHost:host,...(window.__agPulseSurface?{setMarkup:window.__agPulseSurface.setMarkup}:{})});
@@ -211,7 +219,88 @@ try{
    assert.equal(r.firstLegend,r.firstRow,`embed ${w}px ${per} legend order`);
   }
  }
+  const embed=embedPage.locator('#usage-embed');
+  const assertMenuVisible=async menu=>{
+   await menu.waitFor();
+   const bounds=await menu.evaluate(e=>{
+    const box=e.getBoundingClientRect();
+    return {top:box.top,bottom:box.bottom,stickyBottom:document.getElementById('embed-sticky-head').getBoundingClientRect().bottom,viewportBottom:document.documentElement.clientHeight};
+   });
+   assert.ok(bounds.top>=bounds.stickyBottom&&bounds.bottom<=bounds.viewportBottom,JSON.stringify(bounds));
+  };
+  const docScroll=()=>embedPage.evaluate(()=>{
+   const doc=document.scrollingElement,before=doc.scrollTop,max=doc.scrollHeight-doc.clientHeight;
+   doc.scrollTop=before+24<=max?before+24:before-24;
+   return {before,after:doc.scrollTop};
+  });
+  await embedPage.evaluate(()=>window.__embedHost.style.width='100%');
+  await embedPage.setViewportSize({width:660,height:180});
+  const table=embed.locator('.table-wrap');
+  await embed.locator('#table-head th').first().waitFor();
+  await embed.locator('.table-wrap.has-x-overflow').waitFor({state:'detached'});
+  const wideTable=await table.evaluate(wrap=>{
+   const doc=document.scrollingElement,head=document.querySelector('#embed-sticky-head'),th=wrap.querySelector('th');
+   const body=wrap.getRootNode().querySelector('.page-body'),tableTop=wrap.getBoundingClientRect().top+doc.scrollTop;
+   doc.scrollTop=tableTop-head.offsetHeight+12;
+   return {flow:getComputedStyle(body).overflowY,bodyExcess:body.scrollHeight-body.clientHeight,documentTop:doc.scrollTop,documentWidth:doc.scrollWidth-doc.clientWidth,tableOverflow:getComputedStyle(wrap).overflowX,tableTop:wrap.getBoundingClientRect().top,headerTop:th.getBoundingClientRect().top,stickyBottom:head.getBoundingClientRect().bottom};
+  });
+  assert.equal(wideTable.flow,'visible');
+  assert.equal(wideTable.tableOverflow,'visible');
+  assert.ok(wideTable.bodyExcess<=1&&wideTable.documentWidth<=1&&wideTable.documentTop>0,JSON.stringify(wideTable));
+  assert.ok(wideTable.tableTop<wideTable.stickyBottom&&Math.abs(wideTable.headerTop-wideTable.stickyBottom)<=1,JSON.stringify(wideTable));
+  await embedPage.screenshot({path:join(repo,`.data/usage/${ide?'ide-':''}fixture-embedded-sticky-table.png`)});
+  await embedPage.setViewportSize({width:280,height:280});
+  await embed.locator('.table-wrap.has-x-overflow').waitFor();
+  const narrowTable=await table.evaluate(wrap=>{
+   wrap.scrollLeft=40;
+   const doc=document.scrollingElement;
+   return {left:wrap.scrollLeft,overflowX:getComputedStyle(wrap).overflowX,verticalExcess:wrap.scrollHeight-wrap.clientHeight,documentExcess:doc.scrollWidth-doc.clientWidth,headerPosition:getComputedStyle(wrap.querySelector('th')).position};
+  });
+  assert.equal(narrowTable.overflowX,'auto');
+  assert.equal(narrowTable.headerPosition,'static');
+  assert.ok(narrowTable.left>0&&narrowTable.verticalExcess<=1&&narrowTable.documentExcess<=1,JSON.stringify(narrowTable));
+  await embedPage.setViewportSize({width:660,height:280});
+  await embed.locator('.table-wrap.has-x-overflow').waitFor({state:'detached'});
+  const rangeTrigger=embed.locator('#range-preset');
+  await rangeTrigger.evaluate(e=>e.scrollIntoView({block:'center'}));
+  await rangeTrigger.click();
+  await assertMenuVisible(embed.locator('#range-menu:popover-open'));
+  let offset=await docScroll();assert.notEqual(offset.after,offset.before);
+  await embed.locator('#range-menu:popover-open').waitFor({state:'detached'});
+  assert.equal(await rangeTrigger.getAttribute('aria-expanded'),'false');
+  const bar=embed.locator('#plot .bar-column:has(.bar-segment)').last();
+  await bar.evaluate(e=>e.scrollIntoView({block:'center'}));
+  await embedPage.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  const tipBeforeScroll=await bar.evaluate(e=>{
+   e.focus({preventScroll:true});
+   const tip=e.getRootNode().getElementById('tip'),box=tip.getBoundingClientRect();
+   return {visible:!tip.hidden,top:box.top,bottom:box.bottom,stickyBottom:document.getElementById('embed-sticky-head').getBoundingClientRect().bottom,viewportBottom:document.documentElement.clientHeight,barTop:e.getBoundingClientRect().top,barBottom:e.getBoundingClientRect().bottom,tipText:tip.textContent};
+  });
+  assert.ok(tipBeforeScroll.visible&&tipBeforeScroll.top>=tipBeforeScroll.stickyBottom&&tipBeforeScroll.bottom<=tipBeforeScroll.viewportBottom,JSON.stringify(tipBeforeScroll));
+  await embed.locator('#tip').waitFor({state:'visible'});
+  offset=await docScroll();assert.notEqual(offset.after,offset.before);
+  await embed.locator('#tip').waitFor({state:'hidden'});
+  // Short viewport + multi-model tooltip must stay bounded and visible rather than disappearing
+  await embedPage.setViewportSize({width:660,height:240});
+  await bar.evaluate(e=>{e.blur();e.scrollIntoView({block:'end'});});
+  await embedPage.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  const shortTip=await bar.evaluate(e=>{
+   e.focus({preventScroll:true});
+   const tip=e.getRootNode().getElementById('tip'),box=tip.getBoundingClientRect(),stickyBottom=document.getElementById('embed-sticky-head').getBoundingClientRect().bottom;
+   return {visible:!tip.hidden,top:box.top,bottom:box.bottom,stickyBottom,viewportBottom:document.documentElement.clientHeight,overflowY:getComputedStyle(tip).overflowY};
+  });
+  assert.ok(shortTip.visible&&shortTip.top>=shortTip.stickyBottom&&shortTip.bottom<=shortTip.viewportBottom&&shortTip.overflowY==='auto',JSON.stringify(shortTip));
+  await embedPage.setViewportSize({width:660,height:280});
  await embedPage.evaluate(()=>{window.__embedUd.setTab('overview');});
+  const yearTrigger=embed.locator('#year');
+  await yearTrigger.evaluate(e=>e.scrollIntoView({block:'center'}));
+  await yearTrigger.click();
+  await assertMenuVisible(embed.locator('#year-menu:popover-open'));
+  offset=await docScroll();assert.notEqual(offset.after,offset.before);
+  await embed.locator('#year-menu:popover-open').waitFor({state:'detached'});
+  assert.equal(await yearTrigger.getAttribute('aria-expanded'),'false');
+  await embedPage.evaluate(()=>{window.__embedHost.style.width='280px';window.__embedUd.renderIfVisible();});
+  await embedPage.setViewportSize({width:660,height:760});
  const embedHeatCols=[];
  for(const w of [420,280]){
   const prevCols=await embedPage.evaluate(()=>window.__embedHost.querySelector('#usage-embed > div').shadowRoot.querySelectorAll('#heat button').length/7);
@@ -284,6 +373,88 @@ try{
  });
  assert.equal(foldAfter.folded,false);
  assert.equal(foldAfter.expanded,'true');
+ // 8-model tooltip in a short viewport must become pointer-scrollable and survive moving pointer into #tip
+ await embedPage.setViewportSize({width:660,height:240});
+ const bar8=embed.locator('#plot .bar-column:has(.bar-segment)').last();
+ await bar8.evaluate(e=>e.scrollIntoView({block:'end'}));
+ await embedPage.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+ const barBox=await bar8.boundingBox();
+ await embedPage.mouse.move(barBox.x+barBox.width/2,barBox.y+barBox.height/2);
+ await embed.locator('#tip').waitFor({state:'visible'});
+ const tipBox=await embed.locator('#tip').evaluate(tip=>{const r=tip.getBoundingClientRect();return {left:r.left,top:r.top,width:r.width,height:r.height,scrollH:tip.scrollHeight,clientH:tip.clientHeight,pointerEvents:getComputedStyle(tip).pointerEvents};});
+ assert.ok(tipBox.scrollH>tipBox.clientH+1&&tipBox.pointerEvents==='auto',JSON.stringify(tipBox));
+ await embedPage.mouse.move(tipBox.left+tipBox.width/2,tipBox.top+tipBox.height/2);
+ await embedPage.mouse.wheel(0,120);
+ await embedPage.waitForFunction(()=>{const tip=document.querySelector('#usage-embed > div')?.shadowRoot?.getElementById('tip');return Boolean(tip&&!tip.hidden&&tip.scrollTop>0);},{timeout:3000});
+ const tipScroll=await embed.locator('#tip').evaluate(tip=>({visible:!tip.hidden,scrollTop:tip.scrollTop}));
+ assert.ok(tipScroll.visible&&tipScroll.scrollTop>0,JSON.stringify(tipScroll));
+ await embedPage.mouse.move(4,4);
+ await embed.locator('#tip').waitFor({state:'hidden'});
+ // Issue #180: 17-model monthly bucket must cap rows (Top 6 + Other 11), pin hovered tail model, and never cover hovered bar across wide & narrow embedded widths.
+ await embedPage.evaluate(()=>{
+  const models17=Array.from({length:17},(_,i)=>`Model ${String(i+1).padStart(2,'0')}`);
+  const dayModels=Object.fromEntries(models17.map((m,i)=>[m,{uncached:(17-i)*10000,cacheRead:(17-i)*20000,cacheWrite:0,output:(17-i)*5000,total:(17-i)*35000,requests:17-i}]));
+  const clone={...testData,accountKey:'acct-17-models',models:models17,days:testData.days.map(d=>({...d,models:dayModels}))};
+  window.__embedUd.open(clone);
+  const sr=window.__embedHost.querySelector('#usage-embed > div').shadowRoot;
+  sr.querySelector('[data-period="month"]').click();
+ });
+ for(const [w,h,colIndex] of [[820,700,4],[400,700,2]]){
+  await embedPage.setViewportSize({width:Math.max(w,840),height:h});
+  await embedPage.evaluate(width=>{window.__embedHost.style.width=width+'px';window.__embedUd.renderIfVisible();},w);
+  const col=embed.locator('#plot .bar-column:has(.bar-segment)').nth(colIndex);
+  await col.evaluate(e=>e.scrollIntoView({block:'center'}));
+  await embedPage.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  const geom=await col.evaluate(e=>{
+   e.focus({preventScroll:true});
+   const sr=e.getRootNode(),tip=sr.getElementById('tip'),cr=e.getBoundingClientRect(),tr=tip.getBoundingClientRect(),stickyBottom=document.getElementById('embed-sticky-head').getBoundingClientRect().bottom;
+   const noOverlap=tr.right<=cr.left+1||tr.left>=cr.right-1||tr.bottom<=cr.top+1||tr.top>=cr.bottom-1;
+   return {visible:!tip.hidden,rows:tip.querySelectorAll('.tip-model').length,otherText:tip.querySelector('.tip-other')?.textContent||'',noOverlap,inBounds:tr.top>=stickyBottom&&tr.bottom<=document.documentElement.clientHeight&&tr.left>=0&&tr.right<=window.__embedHost.getBoundingClientRect().right+1,cr:{l:cr.left,r:cr.right,t:cr.top,b:cr.bottom},tr:{l:tr.left,r:tr.right,t:tr.top,b:tr.bottom}};
+  });
+  assert.equal(geom.visible,true,`17-model ${w}px tooltip visible`);
+  assert.equal(geom.rows,6,`17-model ${w}px tooltip should cap at 6 models: ${JSON.stringify(geom)}`);
+  assert.match(geom.otherText,/11/,`17-model ${w}px tooltip should summarize remaining 11 models: ${JSON.stringify(geom)}`);
+  assert.equal(geom.noOverlap,true,`17-model ${w}px tooltip must not overlap hovered bar: ${JSON.stringify(geom)}`);
+  assert.equal(geom.inBounds,true,`17-model ${w}px tooltip must stay inside host bounds: ${JSON.stringify(geom)}`);
+  // Hovering a tail model (Model 14) outside Top 6 must still surface it as active without expanding past 6 + Other.
+  const tailSeg=col.locator('.bar-segment[data-model="Model 14"]');
+  const tailCheck=await tailSeg.evaluate(seg=>{
+   const colEl=seg.closest('.bar-column');
+   seg.dispatchEvent(new PointerEvent('pointermove',{bubbles:true}));
+   const tip=colEl.getRootNode().getElementById('tip');
+   return {rows:tip.querySelectorAll('.tip-model').length,activeText:tip.querySelector('.tip-model.active')?.textContent||'',otherText:tip.querySelector('.tip-other')?.textContent||''};
+  });
+  assert.equal(tailCheck.rows,6,`tail hover ${w}px keeps 6 model rows`);
+  assert.match(tailCheck.activeText,/Model 14/,`tail hover ${w}px pins Model 14 as active`);
+  assert.match(tailCheck.otherText,/11/,`tail hover ${w}px keeps remaining count at 11`);
+  await col.evaluate(e=>e.blur());
+ }
+ // Issue #207: keyed DOM patching preserves nodes across sort/refresh, smooth Bezier curve mode renders SVG area & peak badge, and 3-color ratio bar updates.
+ const smoothCheck=await embedPage.evaluate(()=>{
+  const sr=window.__embedHost.querySelector('#usage-embed > div').shadowRoot;
+  const firstMetric=sr.querySelector('#totals .metric');
+  const firstRow=sr.querySelector('#table-body tr');
+  const firstLegend=sr.querySelector('#legend button');
+  sr.querySelector('[data-table-sort="output"]').click();
+  const sameMetric=sr.querySelector('#totals .metric')===firstMetric;
+  const sameLegend=sr.querySelector('#legend button')===firstLegend;
+  const preservedRow=[...sr.querySelectorAll('#table-body tr')].includes(firstRow);
+  const ratioVisible=!sr.getElementById('ratio-strip').hidden&&sr.querySelectorAll('#ratio-meta .ratio-item').length===3;
+  sr.querySelector('[data-chart-mode="curve"]').click();
+  const curveLine=sr.querySelector('.curve-line')?.getAttribute('d')||'';
+  const curveArea=sr.querySelector('.curve-area')?.getAttribute('d')||'';
+  const peakText=sr.querySelector('.curve-peak-badge')?.textContent||'';
+  const hitCount=sr.querySelectorAll('.curve-hit').length;
+  sr.querySelector('[data-chart-mode="bars"]').click();
+  return {sameMetric,sameLegend,preservedRow,ratioVisible,curveLine,curveArea,peakText,hitCount};
+ });
+ assert.equal(smoothCheck.sameMetric,true,'#totals metric DOM nodes must be reused in place');
+ assert.equal(smoothCheck.sameLegend,true,'#legend button DOM nodes must be reused in place');
+ assert.equal(smoothCheck.preservedRow,true,'#table-body tr DOM nodes must be reused in place across sort');
+ assert.equal(smoothCheck.ratioVisible,true,'3-color token ratio bar must render 3 breakdown items');
+ assert.match(smoothCheck.curveLine,/C /,'Curve mode must render cubic Bezier path');
+ assert.match(smoothCheck.curveArea,/Z$/,'Curve mode must render closed area path');
+ assert.ok(smoothCheck.peakText.length>0&&smoothCheck.hitCount>0,JSON.stringify(smoothCheck));
  await embedPage.close();
  assert.deepEqual(errors,[]);console.log(JSON.stringify({host:ide?'ide':'desktop',trustedTypes:ide,checks:'Usage entry and onboarding persistence/retry/local replay; hover dismissal and keyboard return; themed year menu; stable frame; heatmap and model chart/filter; polling; language/theme; narrow layout; account isolation; missing snapshots and composer replacement',passed:true}));
 }finally{await browser.close();await new Promise(r=>server.close(r));}

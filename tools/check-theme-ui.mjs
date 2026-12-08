@@ -17,13 +17,13 @@ const id='11111111-1111-1111-1111-111111111111';
 let previewHostTheme={};
 const sample=()=>({ connection:'live',theme:previewHostTheme,quotaUpdatedAt:new Date().toISOString(), groups:['gemini','3p'].map((id,index)=>({id,name:index?'Claude / GPT':'Gemini',windows:{'5h':{available:true,remaining:index?.417:.834,resetAt:new Date(Date.now()+3600000).toISOString()},weekly:{available:true,remaining:index?.308:.617,resetAt:new Date(Date.now()+86400000).toISOString()}}})), speed:trajectoryMetrics({trajectory:{cascadeId:id,generatorMetadata:[{chatModel:{modelDisplayName:'Gemini 3.8 Flash High',chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:112000,maxContextTokens:256000}},usage:{inputTokens:2236,cacheReadTokens:102505,responseOutputTokens:5230,outputTokens:7259,thinkingOutputTokens:2029,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},streamingDuration:'50s'}}]}}) });
 const staticFiles={'/':'index.html','/app.js':'app.js','/styles.css':'styles.css','/format.mjs':'format.mjs'};
-let previewPreferences={language:null,languageGuideDismissed:true,revision:0};
+let previewPreferences={language:null,languageGuideDismissed:true,quotaForecast:true,revision:0};
 const fixtureCss=`body[data-theme=light]{background:#f6f7f9;color:#505867}body[data-theme=light] .rounded-composer{background:#fff;border-color:#cdd3dc}body[data-theme=light] button{color:#4e5969}body[data-theme=light] .send{background:#e7ebf2}body[data-theme=dark]{background:#111;color:#aaa}body[data-theme=dark] .rounded-composer{background:#202020;border-color:#303030}body[data-theme=dark] button{color:#bbb}body[data-theme=dark] .send{background:#303030}`;
 const server=createServer(async(req,res)=>{
   try {
     const path=new URL(req.url,'http://127.0.0.1').pathname;let content,type='text/javascript';
     if(path==='/api/preferences'){
-      if(req.method==='POST'){let body='';for await(const chunk of req)body+=chunk;previewPreferences={language:JSON.parse(body).language,languageGuideDismissed:true,revision:previewPreferences.revision+1};}
+      if(req.method==='POST'){let body='';for await(const chunk of req)body+=chunk;previewPreferences={...previewPreferences,language:JSON.parse(body).language,languageGuideDismissed:true,revision:previewPreferences.revision+1};}
       content=JSON.stringify(previewPreferences);type='application/json';
     }
     else if(path==='/api/metrics'){content=JSON.stringify(sample());type='application/json';}
@@ -67,8 +67,9 @@ async function checkSurfaces(page,scope,inline){
     for(const text of ['foreground','chip','muted','subtle','label','control-text','emphasis'])for(const surface of ['card','background','control']){
       result.ratios.push({text,surface,ratio:ratio(luminance(rgb(text)),luminance(rgb(surface)))});
     }
-    result.cardBackground=getComputedStyle(root.querySelector('#context-card')).backgroundColor;
-    result.backgroundImage=getComputedStyle(root.querySelector('#context-card')).backgroundImage;
+    const surface=node=>{const css=getComputedStyle(node);return {color:css.backgroundColor,image:css.backgroundImage};};
+    result.context=surface(root.querySelector('#context-card'));
+    if(!element.shadowRoot){result.widget=surface(element);result.sticky=surface(root.querySelector('.panel-sticky-head'));}
     return result;
   });
   const wait=async expected=>{
@@ -87,8 +88,22 @@ async function checkSurfaces(page,scope,inline){
       ['light','#e8efff','oklch(95% 0.02 260)','#dce8ff','rgb(232, 239, 255)']
     ]){
       await set(...fixture.slice(0,4));const state=await wait(fixture[4]);
-      assert.equal(state.cardBackground,state.card,'Actual hover-card background must use the host surface');
-      assert.equal(state.backgroundImage,'none','Hover card uses flat surface token without decorative gradient');
+      if(inline){
+        assert.deepEqual(state.context,{color:state.card,image:'none'},'Inline hover card uses the flat host card surface');
+      }else{
+        const surface={color:state.background,image:'none'};
+        const wideBento=await scope.evaluate(el=>el.getBoundingClientRect().width>=720);
+        assert.deepEqual(state.widget,surface,'Sidebar uses the flat host background');
+        assert.deepEqual(state.sticky,surface,'Sticky header uses the flat host background');
+        assert.deepEqual(state.context,{color:state.card,image:'none'},'Sidebar stacked context card uses the flat host card surface');
+        if(wideBento){
+          const prevVp=page.viewportSize();
+          await page.setViewportSize({width:420,height:prevVp?.height||800});
+          const narrow=await inspect();
+          assert.deepEqual(narrow.context,{color:narrow.card,image:'none'},'Narrow sidebar stacked context card uses the flat host card surface');
+          if(prevVp)await page.setViewportSize(prevVp);
+        }
+      }
       assert.equal(state.menu,state.card,'Quota menu must follow the card surface');
       assert.ok(state.ratios.every(item=>item.ratio>=4.5),JSON.stringify(state));
       assert.equal(await scope.locator('#context-summary').textContent(),before);

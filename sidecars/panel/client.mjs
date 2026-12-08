@@ -6,8 +6,19 @@ import { platformPaths } from '../../compat/platform.mjs';
 import { discoverProcesses,httpLogPorts,readLogTail,probeLoopbackPort,isProcessAlive,resolveDaemonCredential,isRemoteHubCommand } from './discovery.mjs';
 import { TrajectoryJson } from './trajectory-json.mjs';
 import { TrajectoryReader } from './trajectory-reader.mjs';
+import { normalizeConversationId } from './delegation.mjs';
 
 const SERVICE = '/exa.language_server_pb.LanguageServerService/';
+const CONVERSATION_SERVICE = '/jetski.product.v1.ConversationService/';
+const LIST_CONVERSATIONS_PROJECTION = {
+  conversations: {
+    '*': {
+      id: 'conversationId',
+      conversationId: 'conversationId',
+      metadata: { parentConversationId: 'conversationId', rootConversationId: 'conversationId' },
+    },
+  },
+};
 const STREAM_STATE_PROJECTION = {
   update: {
     conversationId: 'scalar',
@@ -142,18 +153,24 @@ export class AntigravityClient {
     return this.server;
   }
 
-  async call(method, body = {}, retry = true) {
+  async call(method, body = {}, retry = true, options = null) {
     const server = await this.discover();
     try {
       return await new Promise((resolve, reject) => {
         const data = JSON.stringify(body);
-        const projection=['GetCascadeTrajectory','GetCascadeTrajectorySteps','GetCascadeTrajectoryGeneratorMetadata','GetAllCascadeTrajectories'].includes(method);
+        const customProjection = options?.projection || null;
+        const projection = Boolean(customProjection) || ['GetCascadeTrajectory','GetCascadeTrajectorySteps','GetCascadeTrajectoryGeneratorMetadata','GetAllCascadeTrajectories'].includes(method);
         const started=this.now();
         // A rejected stream destroys its socket. Do not leave that socket in
         // the shared agent where an immediate quota refresh could reuse it.
         const req = request({ hostname: '127.0.0.1', port: server.port, method: 'POST', path: SERVICE + method, ...(projection?{agent:false}:{}),
           headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-codeium-csrf-token': server.csrf, 'Content-Length': Buffer.byteLength(data) } }, res => {
-          const projected=projection?new TrajectoryJson():null;
+          const projected = projection
+            ? new TrajectoryJson({
+                ...(customProjection ? { projection: customProjection } : {}),
+                ...(Number.isSafeInteger(options?.maxRetainedBytes) ? { maxRetainedBytes: options.maxRetainedBytes } : {}),
+              })
+            : null;
           let text = '',bytes=0,failed=false;
           // Parsing can fail after the request has finished sending. Destroying
           // that request does not always emit another request error, and the
@@ -199,7 +216,7 @@ export class AntigravityClient {
         this.server=null;this.discoveryError=error;
         this.retryAt=Math.max(this.retryAt,this.lastScanAt+3000);
       }
-      if(retry){await this.discover();return this.call(method,body,false);}
+      if(retry){await this.discover();return this.call(method,body,false,options);}
       throw error;
     }
   }
@@ -377,6 +394,119 @@ export class AntigravityClient {
       }
       throw error;
     }
+  }
+
+  /**
+   * Call a Connect HTTP+JSON method on /product.v1.ConversationService/<Method>.
+   */
+  async callConversation(method, body = {}, { timeoutMs = 15000 } = {}) {
+    if (typeof method !== 'string' || !/^[A-Za-z][A-Za-z0-9]{1,64}$/.test(method)) {
+      throw new Error('Invalid ConversationService method');
+    }
+    const server = await this.discover();
+    const data = JSON.stringify(body || {});
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        if (err) reject(err);
+        else resolve(value);
+      };
+      const req = request({
+        hostname: '127.0.0.1',
+        port: server.port,
+        method: 'POST',
+        path: '/product.v1.ConversationService/' + method,
+        agent: false,
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': server.csrf,
+          'x-codeium-csrf-token': server.csrf,
+          'Content-Length': Buffer.byteLength(data),
+        },
+      }, res => {
+        let text = '', bytes = 0;
+        res.setEncoding('utf8');
+        res.on('error', err => done(err));
+        res.on('data', chunk => {
+          bytes += Buffer.byteLength(chunk);
+          if (bytes > 4 * 1024 * 1024) { req.destroy(new Error('ConversationService response too large')); return; }
+          text += chunk;
+        });
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            done(Object.assign(new Error(`Antigravity ConversationService/${method} 返回 ${res.statusCode}`), { status: res.statusCode }));
+            return;
+          }
+          try { done(null, text ? JSON.parse(text) : {}); }
+          catch { done(new Error('Antigravity ConversationService 返回了无法解析的数据')); }
+        });
+      });
+      const deadline = setTimeout(() => { try { req.destroy(); } catch {} done(new Error('Antigravity ConversationService 请求超时')); }, timeoutMs);
+      deadline.unref();
+      req.on('error', err => done(err));
+      req.end(data);
+    });
+  }
+
+  /**
+   * Bounded fallback for Remote SSH or unindexed child discovery via
+   * /jetski.product.v1.ConversationService/ListConversations({ parentConversationId }).
+   */
+  async listChildConversations(parentConversationId, { timeoutMs = 4000, pageSize = 128 } = {}) {
+    const parent = normalizeConversationId(parentConversationId);
+    if (!parent) return [];
+    let server;
+    try { server = await this.discover(); } catch { return []; }
+    const data = JSON.stringify({ parentConversationId: parent, pageSize: Math.max(1, Math.min(128, pageSize)) });
+    return await new Promise(resolve => {
+      let settled = false;
+      const done = ids => { if (!settled) { settled = true; clearTimeout(deadline); resolve(ids); } };
+      const req = request({
+        hostname: '127.0.0.1',
+        port: server.port,
+        method: 'POST',
+        path: CONVERSATION_SERVICE + 'ListConversations',
+        agent: false,
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-codeium-csrf-token': server.csrf,
+          'Content-Length': Buffer.byteLength(data),
+        },
+      }, res => {
+        if (res.statusCode !== 200) { res.resume(); done([]); return; }
+        const parser = new TrajectoryJson({ projection: LIST_CONVERSATIONS_PROJECTION, maxRetainedBytes: 256 * 1024 });
+        res.setEncoding('utf8');
+        res.on('error', () => done([]));
+        res.on('data', chunk => {
+          if (settled) return;
+          try { parser.write(chunk); } catch { try { req.destroy(); } catch {} done([]); }
+        });
+        res.on('end', () => {
+          if (settled) return;
+          try {
+            const parsed = parser.end();
+            const list = Array.isArray(parsed?.conversations) ? parsed.conversations : [];
+            const ids = [];
+            for (const item of list) {
+              const cid = normalizeConversationId(item?.id || item?.conversationId);
+              if (cid && cid !== parent && !ids.includes(cid)) ids.push(cid);
+              if (ids.length >= 128) break;
+            }
+            done(ids);
+          } catch { done([]); }
+        });
+      });
+      const deadline = setTimeout(() => { try { req.destroy(); } catch {} done([]); }, timeoutMs);
+      deadline.unref();
+      req.on('error', () => done([]));
+      req.setTimeout(timeoutMs, () => { try { req.destroy(); } catch {} done([]); });
+      req.end(data);
+    });
   }
 
   resetTrajectories(){this.reader.reset();}

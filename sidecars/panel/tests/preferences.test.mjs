@@ -4,7 +4,7 @@ import {mkdtemp,readFile,writeFile,mkdir,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createRequire} from 'node:module';
-import {PreferencesStore} from '../../../compat/preferences.mjs';
+import {PreferencesStore,syncBundledHandoffSkill} from '../../../compat/preferences.mjs';
 const create=createRequire(import.meta.url)('../../../compat/i18n.cjs');
 async function fixture(t) {
   const directory=await mkdtemp(join(tmpdir(),'pulse-preferences-'));t.after(()=>rm(directory,{recursive:true,force:true}));
@@ -58,25 +58,25 @@ test('speed card style persists independently, defaults to minimal and rejects u
   const {file,store}=await fixture(t);
   await writeFile(file,JSON.stringify({schema:1,language:'zh-CN',languageGuideDismissed:true,revision:1}));
   const legacy=await store.get();assert.equal(legacy.speedStyle,null,'Older files have no style; renderers treat that as minimal');
-  const language=create(null);assert.equal(language.normalizeSpeedStyle(legacy.speedStyle),'minimal');assert.equal(language.normalizeSpeedStyle('neon'),'minimal');
-  await store.set({speedStyle:'cat'});await store.set({language:'en'});
-  let saved=await new PreferencesStore({file}).get();assert.equal(saved.speedStyle,'cat');assert.equal(saved.language,'en');assert.equal(saved.languageGuideDismissed,true);
+  const language=create(null);assert.equal(language.normalizeSpeedStyle(legacy.speedStyle),'minimal');assert.equal(language.normalizeSpeedStyle('neon'),'minimal');assert.equal(language.normalizeSpeedStyle('cat'),'minimal');
+  await store.set({speedStyle:'bolt'});await store.set({language:'en'});
+  let saved=await new PreferencesStore({file}).get();assert.equal(saved.speedStyle,'bolt');assert.equal(saved.language,'en');assert.equal(saved.languageGuideDismissed,true);
   await store.set({speedStyle:'minimal'});saved=await store.get();assert.equal(saved.speedStyle,'minimal');assert.equal(saved.language,'en');
-  for(const input of [{speedStyle:'neon'},{speedStyle:null},{speedStyle:''},{speedStyle:'cat',theme:'x'}])await assert.rejects(store.set(input));
+  for(const input of [{speedStyle:'neon'},{speedStyle:'cat'},{speedStyle:null},{speedStyle:''},{speedStyle:'bolt',theme:'x'}])await assert.rejects(store.set(input));
   await writeFile(file,JSON.stringify({schema:1,language:'en',speedStyle:'<script>',revision:3}));assert.equal((await store.get()).speedStyle,null,'Unknown stored styles are ignored, not trusted');
 });
 
 test('speed style controller saves choices, ignores stale polls and keeps a failed choice visible',async()=>{
   let fail=false,revision=1;const cached=[],changes=[];const language=create(null);
-  const controller=language.connectSpeedStyle({initial:'cat',cache:value=>cached.push(value),changed:value=>changes.push(value),write:async input=>{
+  const controller=language.connectSpeedStyle({initial:'bolt',cache:value=>cached.push(value),changed:value=>changes.push(value),write:async input=>{
     await new Promise(resolve=>setTimeout(resolve,2));if(fail)throw new Error('Disk unavailable');return {language:null,speedStyle:input.speedStyle,revision:++revision};
   }});
-  assert.equal(controller.style,'cat','A cached choice paints before the first preference read');
+  assert.equal(controller.style,'bolt','A cached choice paints before the first preference read');
   controller.sync({language:null,speedStyle:null,revision:1});assert.equal(controller.style,'minimal');
-  await controller.choose('cat');assert.equal(controller.style,'cat');assert.equal(controller.error,false);
-  controller.sync({language:null,speedStyle:'minimal',revision:1});assert.equal(controller.style,'cat','A stale poll cannot undo a newer choice');
+  await controller.choose('bolt');assert.equal(controller.style,'bolt');assert.equal(controller.error,false);
+  controller.sync({language:null,speedStyle:'minimal',revision:1});assert.equal(controller.style,'bolt','A stale poll cannot undo a newer choice');
   fail=true;await controller.choose('minimal');assert.equal(controller.style,'minimal');assert.equal(controller.error,true);
-  controller.sync({language:null,speedStyle:'cat',revision:99});assert.equal(controller.style,'minimal','An unsaved choice stays visible with its warning');
+  controller.sync({language:null,speedStyle:'bolt',revision:99});assert.equal(controller.style,'minimal','An unsaved choice stays visible with its warning');
   fail=false;await controller.choose('minimal');assert.equal(controller.error,false);
   await controller.choose('neon');assert.equal(controller.style,'minimal');
   assert.deepEqual(cached.at(-1),'minimal');assert.ok(changes.length>=4);controller.dispose();
@@ -196,15 +196,37 @@ test('barPlacement persists independently, defaults to inline and validates choi
   assert.equal(Object.hasOwn(initial,'barPlacement'),false);
   await store.set({barPlacement:'footer'});
   let saved=await new PreferencesStore({file}).get();assert.equal(saved.barPlacement,'footer');assert.equal(saved.language,null);
+  await store.set({barPlacement:'topbar'});
+  saved=await new PreferencesStore({file}).get();assert.equal(saved.barPlacement,'topbar');
   await store.set({language:'zh-CN'});await store.set({barPlacement:'inline'});
   saved=await new PreferencesStore({file}).get();assert.equal(saved.barPlacement,'inline');assert.equal(saved.language,'zh-CN');
   for(const bad of [{barPlacement:'top'},{barPlacement:null},{barPlacement:''},{barPlacement:'footer',extra:'x'}])await assert.rejects(store.set(bad));
   let revision=1,fail=false;
   const ctrl=language.connectBarPlacement({initial:'footer',write:async input=>{if(fail)throw Error('io');return {language:null,barPlacement:input.barPlacement,revision:++revision};}});
   assert.equal(ctrl.placement,'footer');
+  await ctrl.choose('topbar');assert.equal(ctrl.placement,'topbar');assert.equal(ctrl.error,false);
   await ctrl.choose('inline');assert.equal(ctrl.placement,'inline');assert.equal(ctrl.error,false);
   ctrl.sync({language:null,barPlacement:'footer',revision:1});assert.equal(ctrl.placement,'inline');
   fail=true;await ctrl.choose('footer');assert.equal(ctrl.placement,'footer');assert.equal(ctrl.error,true);
+  ctrl.dispose();
+});
+
+test('barVisualStyle persists independently, defaults to pill and validates choices',async t=>{
+  const {file,store}=await fixture(t);
+  const language=create(null);assert.equal(language.normalizeBarVisualStyle(undefined),'pill');assert.equal(language.normalizeBarVisualStyle('classic'),'classic');assert.equal(language.normalizeBarVisualStyle('flat'),'pill');
+  const initial=await store.get();
+  assert.equal(Object.hasOwn(initial,'barVisualStyle'),false);
+  await store.set({barVisualStyle:'classic'});
+  let saved=await new PreferencesStore({file}).get();assert.equal(saved.barVisualStyle,'classic');assert.equal(saved.language,null);
+  await store.set({language:'zh-CN'});await store.set({barVisualStyle:'pill'});
+  saved=await new PreferencesStore({file}).get();assert.equal(saved.barVisualStyle,'pill');assert.equal(saved.language,'zh-CN');
+  for(const bad of [{barVisualStyle:'flat'},{barVisualStyle:null},{barVisualStyle:''},{barVisualStyle:'pill',extra:'x'}])await assert.rejects(store.set(bad));
+  let revision=1,fail=false;
+  const ctrl=language.connectBarVisualStyle({initial:'classic',write:async input=>{if(fail)throw Error('io');return {language:null,barVisualStyle:input.barVisualStyle,revision:++revision};}});
+  assert.equal(ctrl.style,'classic');
+  await ctrl.choose('pill');assert.equal(ctrl.style,'pill');assert.equal(ctrl.error,false);
+  ctrl.sync({language:null,barVisualStyle:'classic',revision:1});assert.equal(ctrl.style,'pill');
+  fail=true;await ctrl.choose('classic');assert.equal(ctrl.style,'classic');assert.equal(ctrl.error,true);
   ctrl.dispose();
 });
 
@@ -276,4 +298,113 @@ test('PreferencesStore ignores legacy compactAdvisor field on disk and preserves
   assert.equal(Object.hasOwn(updated,'compactAdvisor'),false);
   const savedOnDisk=JSON.parse(await readFile(file,'utf8'));
   assert.equal(Object.hasOwn(savedOnDisk,'compactAdvisor'),false);
+});
+
+test('removed thinkingStatus, thinkingLoader, and activityMiniGame keys are rejected on write and ignored in legacy files',async t=>{
+  const {file,store}=await fixture(t);
+  await writeFile(file,JSON.stringify({schema:1,language:'zh-CN',thinkingStatus:true,thinkingLoader:'fish',activityMiniGame:'blocks',revision:1}));
+  const loaded=await new PreferencesStore({file}).get();
+  assert.equal(loaded.language,'zh-CN');
+  for(const key of ['thinkingStatus','thinkingLoader','activityMiniGame']){
+    assert.equal(Object.hasOwn(loaded,key),false);
+  }
+  for(const bad of [
+    {thinkingStatus:true},
+    {thinkingLoader:'fish'},
+    {activityMiniGame:'blocks'},
+  ])await assert.rejects(store.set(bad));
+  for(const rel of ['../../../compat/ipc-host.cjs','../../../compat/runtime-ui.mjs','../../../compat/preferences.mjs']){
+    const src=await readFile(new URL(rel,import.meta.url),'utf8');
+    for(const key of ['thinkingStatus','thinkingLoader','activityMiniGame']){
+      assert.equal(src.includes(`'${key}'`),false,`${rel} should not whitelist removed key ${key}`);
+    }
+  }
+});
+
+test('Issue 214 handoff and handoffSkill both default off (opt-in), validate strictly, whitelist across bridges, and toggle SKILL.md safely',async t=>{
+  const {directory,file}=await fixture(t);
+  const pluginRoot=join(directory,'installed-plugin');
+  const skillDir=join(pluginRoot,'skills','agy-handoff');
+  const activeSkill=join(skillDir,'SKILL.md');
+  const disabledSkill=join(skillDir,'SKILL.md.disabled');
+  await mkdir(skillDir,{recursive:true});
+  await writeFile(activeSkill,'# v1 skill\n','utf8');
+
+  const store=new PreferencesStore({file,pluginRoot});
+  const language=create('zh-CN');
+  const initial=await store.get();
+  assert.equal(Object.hasOwn(initial,'handoff'),false);
+  assert.equal(Object.hasOwn(initial,'handoffSkill'),false);
+  assert.equal(Object.hasOwn(initial,'accountSwitcher'),false);
+  assert.equal(language.normalizeHandoff(undefined),false);
+  assert.equal(language.normalizeHandoff(true),true);
+  assert.equal(language.normalizeHandoff(false),false);
+  assert.equal(language.normalizeHandoffSkill(undefined),false);
+  assert.equal(language.normalizeHandoffSkill(true),true);
+  assert.equal(language.normalizeHandoffSkill(false),false);
+  assert.equal(language.normalizeAccountSwitcher(undefined),false);
+  assert.equal(language.normalizeAccountSwitcher(true),true);
+  assert.equal(language.normalizeAccountSwitcher(false),false);
+  const handoffCtrl=language.connectHandoff({initial:null,write:async input=>({...input,revision:1})});
+  const handoffSkillCtrl=language.connectHandoffSkill({initial:null,write:async input=>({...input,revision:1})});
+  assert.equal(handoffCtrl.enabled,false);
+  assert.equal(handoffSkillCtrl.enabled,false);
+  await handoffCtrl.choose(null);
+  await handoffSkillCtrl.choose(null);
+  assert.equal(handoffCtrl.enabled,false);
+  assert.equal(handoffSkillCtrl.enabled,false);
+  handoffCtrl.dispose();
+  handoffSkillCtrl.dispose();
+
+  // Default sync disables SKILL.md so fresh installs add 0 unsolicited skills
+  assert.deepEqual(await store.syncBundledHandoffSkill(),{changed:true,enabled:false});
+  assert.deepEqual((await readdir(skillDir)).sort(),['SKILL.md.disabled']);
+
+  for(const bad of [{handoff:'false'},{handoff:0},{handoffSkill:'off'},{handoffSkill:null},{accountSwitcher:'on'},{accountSwitcher:1}]){
+    await assert.rejects(store.set(bad));
+  }
+
+  await store.set({handoff:false,handoffSkill:false,accountSwitcher:true});
+  const saved=await new PreferencesStore({file,pluginRoot}).get();
+  assert.equal(saved.handoff,false);
+  assert.equal(saved.handoffSkill,false);
+  assert.equal(saved.accountSwitcher,true);
+  assert.deepEqual((await readdir(skillDir)).sort(),['SKILL.md.disabled']);
+  assert.equal(await readFile(disabledSkill,'utf8'),'# v1 skill\n');
+
+  // Idempotent when already disabled
+  assert.deepEqual(await syncBundledHandoffSkill(false,{pluginRoot}),{changed:false,enabled:false});
+
+  // Upgrade drops fresh SKILL.md next to SKILL.md.disabled while user keeps skill disabled
+  await writeFile(activeSkill,'# v2 skill\n','utf8');
+  assert.deepEqual(await syncBundledHandoffSkill(false,{pluginRoot}),{changed:true,enabled:false});
+  assert.deepEqual((await readdir(skillDir)).sort(),['SKILL.md.disabled']);
+  assert.equal(await readFile(disabledSkill,'utf8'),'# v2 skill\n');
+
+  // Re-enabling restores SKILL.md cleanly
+  await store.set({handoffSkill:true});
+  assert.deepEqual((await readdir(skillDir)).sort(),['SKILL.md']);
+  assert.equal(await readFile(activeSkill,'utf8'),'# v2 skill\n');
+
+  // If both exist when re-enabled, keep fresh SKILL.md and clean stale .disabled
+  await writeFile(disabledSkill,'# stale\n','utf8');
+  assert.deepEqual(await syncBundledHandoffSkill(true,{pluginRoot}),{changed:true,enabled:true});
+  assert.deepEqual((await readdir(skillDir)).sort(),['SKILL.md']);
+  assert.equal(await readFile(activeSkill,'utf8'),'# v2 skill\n');
+
+  // Source checkout guard: never rename inside a git repository/worktree
+  const gitRoot=join(directory,'source-checkout');
+  const gitSkillDir=join(gitRoot,'skills','agy-handoff');
+  await mkdir(gitSkillDir,{recursive:true});
+  await writeFile(join(gitRoot,'.git'),'gitdir: /tmp/fake\n','utf8');
+  await writeFile(join(gitSkillDir,'SKILL.md'),'# repo skill\n','utf8');
+  assert.deepEqual(await syncBundledHandoffSkill(false,{pluginRoot:gitRoot}),{changed:false,skipped:'source-repo'});
+  assert.deepEqual((await readdir(gitSkillDir)).sort(),['SKILL.md']);
+
+  for(const rel of ['../../../compat/ipc-host.cjs','../../../compat/runtime-ui.mjs','../../../compat/preferences.mjs']){
+    const src=await readFile(new URL(rel,import.meta.url),'utf8');
+    for(const key of ['handoff','handoffSkill','accountSwitcher']){
+      assert.ok(src.includes(`'${key}'`),`${rel} should whitelist ${key}`);
+    }
+  }
 });

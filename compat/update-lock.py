@@ -5,12 +5,33 @@ from pathlib import Path
 import stat
 
 
+# Win32 IsReparseTagNameSurrogate(tag) bit (0x20000000) distinguishes path-
+# redirecting reparse points (symlinks 0xA000000C, junctions/mount points
+# 0xA0000003) from transparent storage/sync filters (WOF/CompactOS 0x80000017,
+# OneDrive Cloud Files 0x9000xxxx, deduplication 0x80000013).
+_REPARSE_ATTR = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+_REPARSE_NAME_SURROGATE = 0x20000000
+_LINK_REPARSE_TAGS = frozenset((
+    getattr(stat, 'IO_REPARSE_TAG_SYMLINK', 0xA000000C),
+    getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', 0xA0000003),
+))
+
+
 def linked(path):
     try:
         info = path.lstat()
     except FileNotFoundError:
         return False
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & 0x400)
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, 'st_file_attributes', 0)
+    if not (attrs & _REPARSE_ATTR):
+        return False
+    tag = getattr(info, 'st_reparse_tag', 0)
+    if not tag:
+        # Fail closed when st_reparse_tag is unavailable on a reparse point.
+        return True
+    return bool(tag & _REPARSE_NAME_SURROGATE) or tag in _LINK_REPARSE_TAGS
 
 
 @contextmanager

@@ -179,4 +179,15 @@ test('theme avoids outer skin presets and inline widget keeps transparent defaul
   assert.equal(widgetSrc.includes('quota-settings-toggle'), false);
   assert.ok(widgetSrc.includes("settingsToggleBtn.id='pulse-settings-toggle'"));
   assert.ok(widgetSrc.includes(':host([data-pulse-theme="light"]) .settings-dialog'));
+  assert.ok(widgetSrc.includes(':host([data-visual-style=pill]) .bar{'));
+  assert.ok(widgetSrc.includes(':host([data-visual-style=pill]) .bar{width:auto;min-height:26px;height:26px;padding:0 7px;gap:0;border-radius:999px;border:0;background:transparent;box-shadow:none;'));
+  assert.ok(widgetSrc.includes(':host([data-visual-style=pill]) .bar:hover,:host([data-visual-style=pill]) .bar:has(:focus-visible){background:color-mix(in srgb,var(--pulse-foreground) 6.5%,transparent)}'));
+  assert.ok(widgetSrc.includes(':host([data-visual-style=pill]) .bar:has(.chip[aria-expanded=true]){background:color-mix(in srgb,var(--pulse-foreground) 9.5%,transparent)}'));
+  assert.equal(widgetSrc.includes(':host([data-visual-style=pill][data-placement=inline]:not(.icons-only)) .context-rounds'), false, 'pill style must not force-hide user-configurable context/quota text');
+  assert.equal(widgetSrc.includes('if(sameMount){applyPlacementStyle('), false, 'sameMount must not rewrite cssText and wipe --pulse-native-room');
+  assert.ok(widgetSrc.includes('function updateBoltBadge(') && widgetSrc.includes('function updateBoltTrail('), 'inline widget must render bolt speed card style');
+  assert.ok(widgetSrc.includes('data-speed-style-choice="bolt"'), 'inline widget speed card toggle must include bolt choice');
+  assert.equal(widgetSrc.includes('id="composition-value-btn"'), false, 'composition value mode should use explicit segmented buttons instead of a single cycling button');
+  assert.ok(widgetSrc.includes('id="composition-value-toggle"') && widgetSrc.includes('data-composition-value-mode="tokens"'), 'inline widget must expose explicit pct/tokens/both composition value buttons');
+  assert.ok(widgetSrc.includes('.composition-legend{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))'), 'bar view legend must use a clean 2-column aligned grid');
 });

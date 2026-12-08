@@ -86,6 +86,7 @@ export function validatedInput(value) {
   if (value.quotaRefresh === true) result.quotaRefresh = true;
   // Context-card expansion lazily requests the customization token base.
   if (value.contextDetail === true) result.contextDetail = true;
+  if (value.includeLiveSessions === true) result.includeLiveSessions = true;
   if (typeof value.composerModel === 'string') {
     const composerModel = value.composerModel.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
     if (composerModel) result.composerModel = composerModel;
@@ -169,7 +170,7 @@ function rendererBridge(binding, allowNested = false) {
   if (window.__agPulseRuntimeBridge && window.agPulseHost) return;
   window.__agPulseRuntimeBridge?.dispose();
   const pending = new Map(); let sequence = 0;
-  const unavailable = () => ({ connection: 'offline', error: '等待 Antigrative Dashboard 重新连接', speed: null, groups: [] });
+  const unavailable = () => ({ connection: 'offline', error: '等待 Antigravity Dashboard 重新连接', speed: null, groups: [] });
   const disabled = () => ({ ...unavailable(), enabled: false });
   const call = (type, input) => new Promise(resolve => {
     if (pending.size >= 8) { resolve(unavailable()); return; }
@@ -191,6 +192,10 @@ function rendererBridge(binding, allowNested = false) {
     setPreferences: input => call('preferences', input),
     getHostI18nOverrides: () => call('host-i18n', {}),
     compactChat: () => call('compact-chat', {}),
+    handoffModels: input => call('handoff-models', input),
+    handoffChat: input => call('handoff-chat', input),
+    getSessionAudit: input => call('session-audit', input),
+    accounts: input => call('accounts', input),
     report: input => { void call('diagnostic', input); },
   };
 }
@@ -217,9 +222,9 @@ const frameHref = frame => typeof frame?.url === 'string'
 
 export class RuntimeUi {
   constructor({ snapshot, source, profile = platformPaths().profile,
-    dataDir, preferences, overrideFiles = null, updater=null, owner=null, owns=async()=>true, enabled = async () => true, discover = discoverTargets, diagnoseError = null, onTargets = null, targetOrigin = target => new URL(target.url).origin, sourceForTarget = () => source, connect = (url, options) => new CdpConnection(url, options), interval = 3000, onMissingDebugPort = null } = {}) {
-    this.snapshot = snapshot; this.source = source; this.profile = profile; this.dataDir = dataDir; this.enabled = enabled;
-    this.discover = discover; this.diagnoseError = diagnoseError; this.onTargets = onTargets; this.connect = connect; this.interval = interval; this.sessions = new Map(); this.running = false;
+    dataDir, preferences, overrideFiles = null, updater=null, sessionAudit=null, handoffModels=null, handoffSpawn=null, accounts=null, owner=null, owns=async()=>true, enabled = async () => true, discover = discoverTargets, diagnoseError = null, onTargets = null, onTargetInvalidated = null, targetOrigin = target => new URL(target.url).origin, sourceForTarget = () => source, connect = (url, options) => new CdpConnection(url, options), interval = 3000, onMissingDebugPort = null } = {}) {
+    this.snapshot = snapshot; this.source = source; this.profile = profile; this.dataDir = dataDir; this.enabled = enabled; this.sessionAudit = sessionAudit; this.handoffModels = handoffModels; this.handoffSpawn = handoffSpawn; this.accounts = accounts;
+    this.discover = discover; this.diagnoseError = diagnoseError; this.onTargets = onTargets; this.onTargetInvalidated = onTargetInvalidated; this.connect = connect; this.interval = interval; this.sessions = new Map(); this.running = false;
     this.targetOrigin=targetOrigin;
     this.sourceForTarget=sourceForTarget;
     this.health = { state: 'waiting', mode: 'runtime', message: 'Waiting for the app renderer', windows: 0 };
@@ -230,6 +235,9 @@ export class RuntimeUi {
     this.onMissingDebugPort=onMissingDebugPort;
     this.binding=owner?BINDING+'_'+owner.replaceAll('-',''):BINDING;
     this.rendererTheme={};
+    this._lastHealthKey='';
+    this._lastHealthWriteAt=0;
+    this.missingPortStreak=0;
   }
   defaultOverrideFiles() {
     const files = [join(homedir(), '.antigravity-pulse', 'host-i18n-override.json')];
@@ -253,7 +261,15 @@ export class RuntimeUi {
     const allowed = {};
     for (const key of ['reason', 'hostVersion', 'launchConfigured']) if (extra && extra[key] !== undefined) allowed[key] = extra[key];
     this.health = { state, mode: 'runtime', ...allowed, message, windows: this.sessions.size, checkedAt: new Date().toISOString() };
-    if (this.dataDir&&await this.owns()) { try { await mkdir(this.dataDir, { recursive: true }); await writeFile(join(this.dataDir, 'integration-state.json'), JSON.stringify(this.health)); } catch { /* Read-only state reporting must not crash collection. */ } }
+    if (this.dataDir&&await this.owns()) {
+      const healthKey = JSON.stringify({ state, mode: 'runtime', ...allowed, message, windows: this.sessions.size });
+      const now = Date.now();
+      if (healthKey !== this._lastHealthKey || now - this._lastHealthWriteAt >= 10000) {
+        this._lastHealthKey = healthKey;
+        this._lastHealthWriteAt = now;
+        try { await mkdir(this.dataDir, { recursive: true }); await writeFile(join(this.dataDir, 'integration-state.json'), JSON.stringify(this.health)); } catch { /* Read-only state reporting must not crash collection. */ }
+      }
+    }
   }
   async event(connection, message) {
     if(this.stopping)return;
@@ -303,7 +319,9 @@ export class RuntimeUi {
         ? {}
         : input.type === 'preferences'
           ? { error: 'Language preference could not be saved or read' }
-          : offline('等待 Antigrative Dashboard 重新连接');
+          : input.type === 'accounts'
+            ? { ok: false, code: 'BUSY', error: 'Account service busy' }
+            : offline('等待 Antigravity Dashboard 重新连接');
       try { await connection.command('Runtime.evaluate', { expression: this.rendererGuard('window.__agPulseRuntimeBridge?.resolve(' + input.id + ',' + JSON.stringify(busy) + ')'), contextId: p.executionContextId }); } catch { /* The next poll reconnects. */ }
       return;
     }
@@ -324,7 +342,7 @@ export class RuntimeUi {
           }
           result = await this.snapshot(metricsInput);
         } else {
-          result = { ...offline('Antigrative Dashboard 已停用'), enabled: false };
+          result = { ...offline('Antigravity Dashboard 已停用'), enabled: false };
         }
       }
       else if(input.type==='update'&&this.updater){
@@ -333,7 +351,7 @@ export class RuntimeUi {
       }
       else if (input.type === 'preferences' && this.preferences) {
         const value=input.input;
-        if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['language','languageGuideDismissed','usageGuideDismissed','speedStyle','quotaDisplay','usageScope','autoRelaunchDebug','hostUiLocalization','inlineCacheHit','cacheChipMode','barColors','themeMode','cacheHitTone','cacheHitTiers','barOrder','barHidden','contextChipMode','stripMode','barPlacement','turnFooter','sidebarDashboard','quotaFetch','contextLimitTokens','contextLimitOverrides'].includes(key)))throw new Error('Invalid preferences request');
+        if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['language','languageGuideDismissed','usageGuideDismissed','speedStyle','quotaDisplay','usageScope','autoRelaunchDebug','hostUiLocalization','inlineCacheHit','cacheChipMode','barColors','themeMode','panelTheme','panelWallpaper','cacheHitTone','cacheHitTiers','barOrder','barHidden','contextChipMode','stripMode','barPlacement','barVisualStyle','turnFooter','sidebarDashboard','quotaFetch','liveSessions','quotaForecast','handoff','handoffSkill','accountSwitcher','contextLimitTokens','contextLimitOverrides'].includes(key)))throw new Error('Invalid preferences request');
         result=Object.keys(value).length?await this.preferences.set(value):await this.preferences.get();
         if(Object.keys(value).length&&result&&!result.error)void this.pushPreferences(result,{exclude:connection});
       }
@@ -341,6 +359,36 @@ export class RuntimeUi {
         result = await this.enabled()
           ? await readHostI18nOverrides(this.overrideFiles ?? this.defaultOverrideFiles())
           : { overrides: {}, hash: 'disabled' };
+      }
+      else if (input.type === 'session-audit') {
+        const cid = typeof input.input?.conversationId === 'string' && GUID.test(input.input.conversationId) ? input.input.conversationId : null;
+        result = await this.enabled() && typeof this.sessionAudit === 'function'
+          ? await this.sessionAudit({ conversationId: cid, force: input.input?.force === true })
+          : null;
+      }
+      else if (input.type === 'handoff-models') {
+        const cid = typeof input.input?.conversationId === 'string' && GUID.test(input.input.conversationId) ? input.input.conversationId : null;
+        let ideHubPort;
+        if (connection.ideWebview && connection.origin) {
+          try { const hp = Number(new URL(connection.origin).port); if (Number.isInteger(hp) && hp >= 1 && hp <= 65535) ideHubPort = hp; } catch {}
+        }
+        result = await this.enabled() && typeof this.handoffModels === 'function'
+          ? await this.handoffModels({ conversationId: cid, ...(ideHubPort ? { ideHubPort } : {}) })
+          : { ok: false, models: [], defaultModelId: '', currentModelId: '' };
+      }
+      else if (input.type === 'handoff-chat') {
+        const payload = input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input : {};
+        const cid = typeof payload.conversationId === 'string' && GUID.test(payload.conversationId) ? payload.conversationId : null;
+        const goal = typeof payload.goal === 'string' ? payload.goal.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim().slice(0, 320) : '';
+        const model = typeof payload.model === 'string' ? payload.model.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 120) : '';
+        const locale = ['en', 'zh-CN', 'zh-TW'].includes(payload.locale) ? payload.locale : 'en';
+        let ideHubPort;
+        if (connection.ideWebview && connection.origin) {
+          try { const hp = Number(new URL(connection.origin).port); if (Number.isInteger(hp) && hp >= 1 && hp <= 65535) ideHubPort = hp; } catch {}
+        }
+        result = await this.enabled() && typeof this.handoffSpawn === 'function'
+          ? await this.handoffSpawn({ sourceConversationId: cid, goal, model, locale, ...(ideHubPort ? { ideHubPort } : {}) })
+          : { ok: false, error: 'handoff-unavailable' };
       }
       else if (input.type === 'compact-chat') {
         await connection.command('Input.insertText', { text: '/compact' });
@@ -362,14 +410,28 @@ export class RuntimeUi {
         }
         result = { ok: true };
       }
+      else if (input.type === 'accounts' && typeof this.accounts === 'function') {
+        const payload = input.input && typeof input.input === 'object' && !Array.isArray(input.input) ? input.input : {};
+        result = await this.enabled()
+          ? await this.accounts(payload)
+          : { ok: false, code: 'PLUGIN_DISABLED', error: 'Plugin disabled' };
+      }
       else if (input.type === 'diagnostic' && ['boot', 'mounted', 'mount-error'].includes(input.input?.stage)) {
         if (input.input.stage === 'mounted' && input.input.editorFound && input.input.composerFound) connection.mounted = true;
       } else return;
-      if (JSON.stringify(result).length > 1048576) result = offline('Metrics response too large');
+      let payloadJson = JSON.stringify(result);
+      if (payloadJson.length > 1048576) {
+        result = offline('Metrics response too large');
+        payloadJson = JSON.stringify(result);
+      }
       if(this.stopping||!await this.owns()||!current())return;
-      await connection.command('Runtime.evaluate', { expression: this.rendererGuard('window.__agPulseRuntimeBridge?.resolve(' + input.id + ',' + JSON.stringify(result) + ')'), contextId: p.executionContextId });
+      await connection.command('Runtime.evaluate', { expression: this.rendererGuard('window.__agPulseRuntimeBridge?.resolve(' + input.id + ',' + payloadJson + ')'), contextId: p.executionContextId });
     } catch {
-      const failure=input.type==='preferences'?{error:'Language preference could not be saved or read'}:offline('等待 Antigrative Dashboard 重新连接');
+      const failure = input.type === 'preferences'
+        ? { error: 'Language preference could not be saved or read' }
+        : input.type === 'accounts'
+          ? { ok: false, code: 'BRIDGE_ERROR', error: 'Account service temporarily unavailable' }
+          : offline('等待 Antigravity Dashboard 重新连接');
       if(this.stopping||!await this.owns()||!current())return;
       try { await connection.command('Runtime.evaluate', { expression: this.rendererGuard('window.__agPulseRuntimeBridge?.resolve(' + input.id + ',' + JSON.stringify(failure) + ')'), contextId: p.executionContextId }); } catch { /* The next poll reconnects. */ }
     } finally { connection.inflight--; }
@@ -442,6 +504,11 @@ export class RuntimeUi {
     try {
       if(!await this.owns()){await this.detachAll();return;}
       if (!await this.enabled()) { await this.detachAll(); await this.setHealth('disabled', 'Dashboard is disabled'); return; }
+      for (const connection of this.sessions.values()) {
+        if (connection.ideWebview && (connection.closed || connection.revoked)) {
+          this.onTargetInvalidated?.(connection.target ? { ...connection.target, ideWebview: true } : { ideWebview: true });
+        }
+      }
       const targets = await this.discover(this.profile), active = new Set(targets.map(t => t.webSocketDebuggerUrl));
       this.onTargets?.(targets);
       if (this.stopping||!await this.owns()) return;
@@ -513,6 +580,7 @@ export class RuntimeUi {
         if(v&&v.length<=240&&!/[;{}<>\\/\n\r\0]|url\s*\(|var\s*\(|expression\s*\(|javascript:|@import/i.test(v))this.rendererTheme[k]=v;
       }
       const mounted=[...this.sessions.values()].some(c=>c.mounted);
+      this.missingPortStreak = 0;
       this.nextTickAt=0;
       await this.setHealth(mounted ? 'mounted' : this.sessions.size ? 'waiting-for-composer' : 'waiting',
         mounted ? 'Dashboard attached to the conversation composer' : this.sessions.size ? 'Renderer connected; waiting for a conversation composer if needed' : 'Waiting for the app renderer');
@@ -533,15 +601,30 @@ export class RuntimeUi {
           }
         } catch {}
       }
-      this.nextTickAt = state === 'unavailable' ? Date.now() + Math.max(this.interval, 60000) : 0;
+      const isMissingPort = missingDebugPort || extra?.reason === 'missing-debug-port' || extra?.reason === 'debug-port-disabled';
+      if (state === 'unavailable') {
+        this.missingPortStreak = 0;
+        this.nextTickAt = Date.now() + Math.max(this.interval, 60000);
+      } else if (isMissingPort) {
+        this.missingPortStreak++;
+        this.nextTickAt = this.missingPortStreak >= 3
+          ? Date.now() + Math.min(30000, this.interval * 2 ** Math.min(4, this.missingPortStreak - 2))
+          : 0;
+      } else {
+        this.missingPortStreak = 0;
+        this.nextTickAt = 0;
+      }
       await this.setHealth(state, message, extra);
-      if ((missingDebugPort || extra?.reason === 'missing-debug-port' || extra?.reason === 'debug-port-disabled') && state !== 'unavailable' && !this.stopping && await this.owns()) {
+      if (isMissingPort && state !== 'unavailable' && !this.stopping && await this.owns()) {
         try { await this.onMissingDebugPort?.(extra); } catch { /* Missing-port callback must not crash collection. */ }
       }
     }
     finally { this.busy = false; }
   }
   async detach(connection, { preserveUi = false } = {}) {
+    if (connection?.ideWebview) {
+      this.onTargetInvalidated?.(connection.target ? { ...connection.target, ideWebview: true } : { ideWebview: true });
+    }
     // Retired contexts remain cleanup-only: a same-document route change can
     // leave timers and pending bridge calls alive after authorization is revoked.
     const owned=await this.owns();

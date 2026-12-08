@@ -121,14 +121,18 @@ try{
       await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.dataset.layout==='blocked');
       await page.locator('#floating-host-action').click();
       await page.evaluate(()=>{document.getElementById('floating-host-action').remove();document.getElementById('scroll-messages').remove();document.querySelector('.composer').removeAttribute('style')});
-      await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.dataset.layout==='ready');
+      await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.dataset.layout==='ready'&&document.getElementById('ag-pulse-status-bar')?.dataset.density==='full');
+      // Overlay removal can leave the pointer on the chip before layout recovers.
+      await page.mouse.move(0,0);
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
       // New absolutely positioned host controls must dismiss a currently open card.
-      await strip.locator('[data-card=context]').hover();await strip.locator('#context-card').waitFor({state:'visible'});
+      await strip.locator('[data-card=context]').hover();
+      await strip.locator('#context-card').waitFor({state:'visible'});
       await page.evaluate(()=>{const controls=document.querySelector('.controls'),strip=document.getElementById('ag-pulse-status-bar');const r=strip.getBoundingClientRect(),row=strip.parentElement.getBoundingClientRect();controls.style.cssText=`position:absolute;left:${r.x-row.x+8}px;top:0`;});
       await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.dataset.layout==='blocked');
       assert.equal(await strip.locator('#context-card').isVisible(),false);await clickable(page);
       await page.evaluate(()=>document.querySelector('.controls').removeAttribute('style'));
-      await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.dataset.layout==='ready');
+      await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.dataset.layout==='ready'&&document.getElementById('ag-pulse-status-bar')?.dataset.density==='full');
       assert.equal(await page.locator('.model-branch').getAttribute('style'),original,'Never mutate host model branch styles');
       // Reparent into a header, then recover in a valid composer without duplicates.
       await page.evaluate(()=>{const section=document.querySelector('.composer');section.className='agent-shell';section.querySelector('.editor').style.marginTop='360px';});

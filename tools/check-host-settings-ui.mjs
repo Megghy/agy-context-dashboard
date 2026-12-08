@@ -1,4 +1,4 @@
-// Browser E2E verification for Antigrative Dashboard settings integrated
+// Browser E2E verification for Antigravity Dashboard settings integrated
 // into Antigravity's main left sidebar below Customizations,
 // syncing live with the inline status bar without disturbing native workspace nodes.
 import { createServer } from 'node:http';
@@ -21,6 +21,34 @@ const dict = JSON.parse(await readFile(join(repo, 'compat', 'host-i18n-dict.json
 
 const cid = '11111111-1111-1111-1111-111111111111';
 let prefs = { language: 'zh-CN', languageGuideDismissed: true, revision: 1 };
+let accountApiCalls = 0;
+let scanLocalCount = 0;
+let refreshQuotaCount = 0;
+let mockAccounts = {
+  ok: true,
+  supported: true,
+  platform: 'darwin',
+  cliAvailable: true,
+  currentAccountId: null,
+  restartRequired: false,
+  switchIncomplete: false,
+  accounts: [
+    {
+      id: 'bbbbbbbbbbbbbbbb',
+      maskedLabel: 'b***@corp.dev',
+      active: false,
+      addedAt: '2026-12-03T08:00:00Z',
+      planTag: 'Ultra',
+      quotaLive: false,
+      quotaUpdatedAt: '2026-12-07T10:00:00Z',
+      groups: [{ id: 'gemini', name: 'Gemini Models', windows: { '5h': { available: true, remaining: 0.92, resetAt: '2026-12-08T04:00:00Z' }, weekly: { available: true, remaining: 0.96, resetAt: '2026-12-13T00:00:00Z' } } }],
+    },
+  ],
+  uncollectedLogin: { id: 'aaaaaaaaaaaaaaaa', maskedLabel: 'a***@gmail.com', planTag: 'Pro' },
+  stashedLogin: null,
+  activeLogin: null,
+  lastLoginOutcome: null,
+};
 const snapshot = () => ({
   connection: 'live',
   serverTime: new Date().toISOString(),
@@ -83,6 +111,7 @@ window.agPulseHost = {
   getPreferences: async () => await (await fetch('/api/preferences')).json(),
   setPreferences: async input => await (await fetch('/api/preferences', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) })).json(),
   getHostI18nOverrides: async () => ({ overrides: {} }),
+  accounts: async input => await (await fetch('/api/accounts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input || { action: 'status' }) })).json(),
 };
 window.__agPulseVersion = '1.0.3';
 window.__agPulsePanelUrl = location.origin + '/mock-panel';
@@ -101,6 +130,93 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/api/preferences') {
     if (req.method === 'POST') { let b = ''; for await (const c of req) b += c; prefs = { ...prefs, ...JSON.parse(b), revision: prefs.revision + 1 }; }
     res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(prefs)); return;
+  }
+  if (url.pathname === '/api/accounts') {
+    accountApiCalls++;
+    let payload = { action: 'status' };
+    if (req.method === 'POST') { let b = ''; for await (const c of req) b += c; payload = JSON.parse(b || '{}'); }
+    if (prefs.accountSwitcher !== true) {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(
+        payload.action === 'status'
+          ? { ok: true, enabled: false, supported: true, accounts: [] }
+          : { ok: false, code: 'ACCOUNT_SWITCHER_DISABLED', error: 'Disabled' },
+      ));
+      return;
+    }
+    if (payload.action === 'import-current') {
+      mockAccounts = {
+        ...mockAccounts,
+        currentAccountId: 'aaaaaaaaaaaaaaaa',
+        uncollectedLogin: null,
+        accounts: [
+          {
+            id: 'aaaaaaaaaaaaaaaa',
+            maskedLabel: 'a***@gmail.com',
+            active: true,
+            planTag: 'Pro',
+            groups: [{ id: 'gemini', name: 'Gemini', windows: { '5h': { available: true, remaining: 0.74 }, weekly: { available: true, remaining: 0.89 } } }],
+          },
+          ...mockAccounts.accounts.filter(a => a.id !== 'aaaaaaaaaaaaaaaa'),
+        ],
+      };
+      res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: true, accountId: 'aaaaaaaaaaaaaaaa', status: mockAccounts })); return;
+    }
+    if (payload.action === 'switch') {
+      mockAccounts = {
+        ...mockAccounts,
+        currentAccountId: payload.accountId,
+        restartRequired: true,
+        accounts: mockAccounts.accounts.map(a => ({ ...a, active: a.id === payload.accountId })),
+      };
+      res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: true, restartRequired: true, status: mockAccounts })); return;
+    }
+    if (payload.action === 'remove') {
+      mockAccounts = {
+        ...mockAccounts,
+        accounts: mockAccounts.accounts.filter(a => a.id !== payload.accountId),
+      };
+      res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: true, removedId: payload.accountId, status: mockAccounts })); return;
+    }
+    if (payload.action === 'scan-local') {
+      scanLocalCount++;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        ok: true,
+        mode: payload.path ? 'path' : 'native',
+        displayPath: payload.path || '~/.gemini',
+        totalFound: 2,
+        newCount: 1,
+        candidates: [
+          { id: 'cccccccccccccccc', maskedLabel: 'c***@gmail.com', planTag: 'Pro', alreadySaved: false, requiresReauth: false, hasRefreshToken: true, sourceName: 'accounts.json' },
+          { id: 'bbbbbbbbbbbbbbbb', maskedLabel: 'b***@corp.dev', planTag: 'Ultra', alreadySaved: true, requiresReauth: false, hasRefreshToken: true, sourceName: 'accounts.json' },
+        ],
+      }));
+      return;
+    }
+    if (payload.action === 'refresh-quota') {
+      refreshQuotaCount++;
+      mockAccounts = {
+        ...mockAccounts,
+        accounts: mockAccounts.accounts.map(a => a.active ? { ...a, quotaLive: true, quotaUpdatedAt: new Date().toISOString() } : a),
+      };
+      res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: true, status: mockAccounts })); return;
+    }
+    if (payload.action === 'import-local') {
+      if (!mockAccounts.accounts.some(a => a.id === 'cccccccccccccccc')) {
+        mockAccounts = {
+          ...mockAccounts,
+          accounts: [
+            ...mockAccounts.accounts,
+            { id: 'cccccccccccccccc', maskedLabel: 'c***@gmail.com', active: false, planTag: 'Pro', groups: [] },
+          ],
+        };
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true, importedCount: 1, skippedCount: 1, importedLabels: ['c***@gmail.com'], status: mockAccounts }));
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(mockAccounts)); return;
   }
   if (url.pathname === '/mock-panel') {
     res.setHeader('Content-Type', 'text/html;charset=utf-8');
@@ -128,7 +244,7 @@ try {
 
   const navBtn = page.locator('[data-testid="sidebar-nav-item-antigravity-pulse"]');
   await navBtn.waitFor({ state: 'visible' });
-  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'AGY 仪表盘');
+  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'agy 仪表盘');
   assert.equal(await page.evaluate(() => {
     const group = document.querySelector('[data-testid="sidebar-navigation-items"]');
     const children = [...group.children];
@@ -138,7 +254,7 @@ try {
   }), true);
   assert.equal(await page.locator('#native-workspace-pane').isVisible(), true);
 
-  // Open Antigrative Dashboard from left sidebar -> defaults to unified Dashboard tab
+  // Open Antigravity Dashboard from left sidebar -> defaults to unified Dashboard tab
   await navBtn.click();
   const panel = page.locator('[data-ag-pulse-settings-panel="true"]');
   await panel.waitFor({ state: 'visible' });
@@ -162,6 +278,68 @@ try {
   assert.equal(await settingsTab.getAttribute('aria-selected'), 'true');
   assert.equal(await dashFrame.isVisible(), false);
 
+  // Accounts section (#229): default OFF with zero /api/accounts calls and official Chinese Google policy links; explicit On enables collect/switch/remove
+  const accountsSec = panel.locator('[data-accounts-section="true"]');
+  await accountsSec.waitFor({ state: 'visible' });
+  await accountsSec.locator('[data-accounts-disabled-note="true"]').waitFor({ state: 'visible' });
+  assert.equal(accountApiCalls, 0, 'disabled-by-default account switcher must make zero /api/accounts requests');
+  assert.equal(await accountsSec.locator('[data-account-switcher-choice="false"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await accountsSec.locator('[data-account-switcher-choice="true"]').getAttribute('aria-pressed'), 'false');
+  assert.equal(await accountsSec.locator('[data-accounts-policy-google="true"]').getAttribute('href'), 'https://policies.google.com/terms?hl=zh-CN');
+  assert.equal(await accountsSec.locator('[data-accounts-policy-agy="true"]').getAttribute('href'), 'https://antigravity.google/terms/');
+
+  await accountsSec.locator('[data-account-switcher-choice="true"]').click();
+  await accountsSec.locator('[data-account-uncollected-banner="true"]').waitFor({ state: 'visible' });
+  assert.equal(prefs.accountSwitcher, true);
+  assert.ok(accountApiCalls >= 1);
+  await accountsSec.locator('[data-account-action="collect-banner"]').click();
+  await accountsSec.locator('[data-account-row="aaaaaaaaaaaaaaaa"][data-account-active="true"]').waitFor({ state: 'visible' });
+  await accountsSec.locator('[data-account-switch="bbbbbbbbbbbbbbbb"]').click();
+  await accountsSec.locator('[data-account-row="bbbbbbbbbbbbbbbb"][data-account-active="true"]').waitFor({ state: 'visible' });
+  const quotaBarGeometry = await page.evaluate(() => {
+    const sr = document.querySelector('[data-ag-pulse-settings-panel="true"]')?.shadowRoot;
+    const rows = [...(sr?.querySelectorAll('[data-account-row="bbbbbbbbbbbbbbbb"] .hs-acc-qrow') || [])];
+    return rows.map(row => {
+      const name = row.querySelector('.hs-acc-qname');
+      const track = row.querySelector('.hs-acc-track');
+      const val = row.querySelector('.hs-acc-qval');
+      const nr = name.getBoundingClientRect();
+      const tr = track.getBoundingClientRect();
+      const vr = val.getBoundingClientRect();
+      return {
+        label: name.textContent,
+        noNameTrackOverlap: nr.right <= tr.left + 0.5,
+        noTrackValOverlap: tr.right <= vr.left + 0.5,
+        noNameOverflow: name.scrollWidth <= name.clientWidth + 1,
+        trackLeft: Math.round(tr.left),
+      };
+    });
+  });
+  assert.equal(quotaBarGeometry.length, 2);
+  assert.equal(quotaBarGeometry[0].label, 'Gemini 5 小时');
+  assert.equal(quotaBarGeometry[1].label, 'Gemini 每周');
+  assert.ok(quotaBarGeometry.every(g => g.noNameTrackOverlap && g.noTrackValOverlap && g.noNameOverflow), JSON.stringify(quotaBarGeometry));
+  assert.ok(Math.abs(quotaBarGeometry[0].trackLeft - quotaBarGeometry[1].trackLeft) <= 1, '5h and weekly progress tracks must align vertically');
+  await accountsSec.locator('[data-account-restart-banner="true"]').waitFor({ state: 'visible' });
+  await accountsSec.locator('[data-account-remove="aaaaaaaaaaaaaaaa"]').click();
+  await accountsSec.locator('[data-account-remove-confirm="aaaaaaaaaaaaaaaa"]').click();
+  await page.waitForFunction(() => !document.querySelector('[data-ag-pulse-settings-panel="true"]')?.shadowRoot?.querySelector('[data-account-row="aaaaaaaaaaaaaaaa"]'));
+
+  // Local import drawer: opening MUST NOT auto-scan; clicking "Scan ~/.gemini" explicitly scans -> preview -> import -> inactive card shows switch-to-check-quota hint
+  await accountsSec.locator('[data-account-action="import-local-toggle"]').click();
+  await accountsSec.locator('[data-account-import-box="true"]').waitFor({ state: 'visible' });
+  assert.equal(scanLocalCount, 0, 'opening import drawer must never auto-scan local files');
+  await accountsSec.locator('[data-account-import-native="true"]').click();
+  await accountsSec.locator('[data-account-import-row="cccccccccccccccc"]').waitFor({ state: 'visible' });
+  assert.equal(scanLocalCount, 1);
+  await accountsSec.locator('[data-account-import-all="true"]').click();
+  await accountsSec.locator('[data-account-row="cccccccccccccccc"]').waitFor({ state: 'visible' });
+  await accountsSec.locator('[data-account-row="cccccccccccccccc"] [data-account-quota-empty="true"]').waitFor({ state: 'visible' });
+  await accountsSec.locator('[data-account-refresh-quota="bbbbbbbbbbbbbbbb"]').click();
+  await page.waitForTimeout(100);
+  assert.equal(refreshQuotaCount, 1);
+  await accountsSec.locator('[data-account-import-close="true"]').click();
+
   // Toggle sidebarDashboard -> false and back to true
   await panel.locator('[data-sidebar-dashboard-choice="false"]').click();
   assert.equal(prefs.sidebarDashboard, false);
@@ -183,7 +361,7 @@ try {
   // Toggle host UI localization -> true
   await panel.locator('[data-host-i18n-choice="true"]').click();
   assert.equal(prefs.hostUiLocalization, true);
-  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'AGY 仪表盘');
+  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'agy 仪表盘');
 
   // Hide speed chip from sidebar settings -> inline bar hides speed chip
   await panel.locator('[data-bar-switch="speed"]').click();
@@ -191,13 +369,41 @@ try {
   assert.deepEqual(prefs.barHidden, ['speed']);
 
   assert.equal(await panel.locator('.hs-title').textContent(), 'Antigravity Dashboard 设置');
+  assert.equal(await accountsSec.locator('[data-accounts-experimental="true"]').textContent(), '实验功能版');
   assert.equal(await panel.locator('.hs-row-title', { hasText: '仪表盘语言' }).count(), 1);
   await panel.locator('[data-language-choice="en"]').click();
   await page.waitForFunction(() => document.querySelector('[data-ag-pulse-settings-panel="true"]')?.getAttribute('lang') === 'en');
   assert.equal(prefs.language, 'en');
-  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'AGY Dashboard');
+  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'agy dashboard');
   assert.equal(await panel.locator('.hs-title').textContent(), 'Antigravity Dashboard Settings');
+  assert.equal(await accountsSec.locator('[data-accounts-experimental="true"]').textContent(), 'Experimental');
+  assert.equal(await accountsSec.locator('[data-accounts-policy-google="true"]').getAttribute('href'), 'https://policies.google.com/terms?hl=en');
   assert.equal(await panel.locator('.hs-row-title', { hasText: 'Dashboard language' }).count(), 1);
+
+  // Turning account switcher back Off hides account list and shows disabled compliance notice
+  await accountsSec.locator('[data-account-switcher-choice="false"]').click();
+  await accountsSec.locator('[data-accounts-disabled-note="true"]').waitFor({ state: 'visible' });
+  assert.equal(prefs.accountSwitcher, false);
+
+  // Handoff & bundled Handoff Skill both default off (opt-in) and toggle independently from sidebar settings (#214)
+  // while verifying scrolling down before toggling does not jump back to the top
+  assert.equal(await panel.locator('[data-handoff-choice="false"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await panel.locator('[data-handoff-skill-choice="false"]').getAttribute('aria-pressed'), 'true');
+  const beforeScrollTop = await panel.locator('.hs-settings-scroll').evaluate(el => {
+    el.scrollTop = 260;
+    return el.scrollTop;
+  });
+  assert.ok(beforeScrollTop > 100, `expected settings scroll container to scroll (${beforeScrollTop})`);
+  await panel.locator('[data-handoff-choice="true"]').click();
+  assert.equal(prefs.handoff, true);
+  const afterScrollTop = await panel.locator('.hs-settings-scroll').evaluate(el => el.scrollTop);
+  assert.ok(afterScrollTop > 100, `expected settings scrollTop to stay near ${beforeScrollTop}, got ${afterScrollTop}`);
+  await panel.locator('[data-handoff-skill-choice="true"]').click();
+  assert.equal(prefs.handoffSkill, true);
+  await panel.locator('[data-handoff-choice="false"]').click();
+  assert.equal(prefs.handoff, false);
+  await panel.locator('[data-handoff-skill-choice="false"]').click();
+  assert.equal(prefs.handoffSkill, false);
 
   // Switch back to Customizations link -> native workspace restores cleanly, our panel hides
   await page.locator('a[href="/customizations"]').click();
@@ -205,8 +411,47 @@ try {
   assert.equal(await panel.isVisible(), false);
   assert.equal(await navBtn.getAttribute('data-active'), null);
 
+  // Antigravity 2.38.0 regression (#192): when a[href="/customizations"] sits inside a horizontal
+  // row wrapper inside sidebar-navigation-items, navBtn must still mount on the vertical list
+  // directly below the row at full sidebar width (not side-by-side to the right of Plugins).
+  await page.evaluate(() => {
+    const group = document.querySelector('[data-testid="sidebar-navigation-items"]');
+    const oldLink = group.querySelector('a[href="/customizations"]');
+    const row = document.createElement('div');
+    row.className = 'flex items-center';
+    row.style.cssText = 'display:flex;flex-direction:row;align-items:center;gap:4px;width:100%';
+    row.setAttribute('data-testid', 'plugins-horizontal-row');
+    const link = document.createElement('a');
+    link.href = '/customizations';
+    link.textContent = 'Plugins';
+    link.style.flex = '1';
+    link.onclick = e => e.preventDefault();
+    const aux = document.createElement('button');
+    aux.type = 'button';
+    aux.textContent = '+';
+    row.append(link, aux);
+    oldLink.replaceWith(row);
+  });
+  await page.waitForFunction(() => {
+    const group = document.querySelector('[data-testid="sidebar-navigation-items"]');
+    const row = group?.querySelector('[data-testid="plugins-horizontal-row"]');
+    const btn = document.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]');
+    return Boolean(group && row && btn && btn.parentElement === group && row.nextSibling === btn);
+  });
+  const nestedGeometry = await page.evaluate(() => {
+    const group = document.querySelector('[data-testid="sidebar-navigation-items"]').getBoundingClientRect();
+    const row = document.querySelector('[data-testid="plugins-horizontal-row"]').getBoundingClientRect();
+    const btn = document.querySelector('[data-testid="sidebar-nav-item-antigravity-pulse"]').getBoundingClientRect();
+    return {
+      belowRow: btn.top >= row.bottom - 1,
+      sameLeft: Math.abs(btn.left - group.left) <= 2,
+      fullWidth: Math.abs(btn.width - group.width) <= 2,
+    };
+  });
+  assert.deepEqual(nestedGeometry, { belowRow: true, sameLeft: true, fullWidth: true });
+
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ hostSettingsUi: true, themeSync: true, colorSync: true, hostI18nSync: true, chipToggle: true, tabSwitchClean: true, pageErrors: [] }));
+  console.log(JSON.stringify({ hostSettingsUi: true, accountsSectionUi: true, nested238Layout: true, themeSync: true, colorSync: true, hostI18nSync: true, chipToggle: true, tabSwitchClean: true, pageErrors: [] }));
 } finally {
   await browser.close();
   server.closeAllConnections?.();

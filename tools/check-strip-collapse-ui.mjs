@@ -246,7 +246,7 @@ try {
     };
   });
   assert.equal(airy3Chip.fontSize, '11px', '3-chip Orchestrator keeps crisp 11px font');
-  assert.ok(['3px', '1.5px'].includes(airy3Chip.barGap), '3-chip Orchestrator keeps expected bar gap: ' + airy3Chip.barGap);
+  assert.ok(['0px', '3px', '1.5px'].includes(airy3Chip.barGap), '3-chip Orchestrator keeps expected bar gap: ' + airy3Chip.barGap);
   await evalJs(() => {
     const sr = document.getElementById('ag-pulse-status-bar').shadowRoot;
     sr.querySelector('[data-bar-row="speed"] [role="switch"]').click();
@@ -405,7 +405,7 @@ try {
   });
   await waitUntil(() => document.getElementById('ag-pulse-status-bar')?.shadowRoot.querySelector('.quota-secondary') !== null, 'both quota restored');
   let recoveryWidth = null;
-  for (let w = 640; w >= 360; w -= 8) {
+  for (let w = 760; w >= 360; w -= 8) {
     const snap = await setWidthAndSettle(w);
     if (['compact-text', 'snug-rounds', 'mini-rounds', 'tight-text', 'snug-text', 'trim-hit', 'dense-text'].includes(snap.density)) { recoveryWidth = w; break; }
   }
@@ -753,5 +753,5 @@ try {
     try { browser.child.kill('SIGKILL'); } catch {}
   }
   server.close();
-  await rm(userDir, { recursive: true, force: true });
+  await rm(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

@@ -752,16 +752,25 @@ test('font sync, scope switching and quota window reference render end-to-end in
   assert.deepEqual(compactCheck.before, { visible: true, text: '压缩', disabled: false });
   assert.deepEqual(compactCheck.after, { editorText: '/compact', chipText: '压缩中', ringCompacting: 'true', btnDisabled: true });
 
-  // 2. Navigate to Sidecar Panel and verify Fira Code font sync + compact quota height + toks cache card
+  // 2. Verify the sidecar's document flow, Fira Code, quota details and token units.
   signedIn = true;
   await cdp.command('Page.navigate', { url: `${baseUrl}/` });
   await waitUntil(`() => document.getElementById('strip-tps')?.textContent && document.getElementById('strip-tps').textContent !== '—'`, 'panel hydrated');
-  await evalJs(`() => {
-    document.querySelector('.widget').style.height = '580px';
-    document.getElementById('quota-tab').click();
-  }`);
+  await cdp.command('Emulation.setDeviceMetricsOverride', { width: 320, height: 250, deviceScaleFactor: 1, mobile: false });
+  await evalJs(`() => document.getElementById('quota-tab').click()`);
   const panelCheck = await evalJs(`() => {
-    const quotaCard = document.getElementById('quota-card');
+    const flow = card => {
+      const doc = document.scrollingElement;
+      doc.scrollTop = 20;
+      const result = {
+        overflowY: getComputedStyle(card).overflowY,
+        cardExcess: card.scrollHeight - card.clientHeight,
+        documentScroll: doc.scrollTop,
+        stickyTop: document.getElementById('panel-sticky-head').getBoundingClientRect().top,
+      };
+      doc.scrollTop = 0;
+      return result;
+    };
     const fiveUsage = document.getElementById('five-usage');
     const weekUsage = document.getElementById('week-usage');
     const fiveForecast = document.getElementById('five-forecast-text');
@@ -776,9 +785,7 @@ test('font sync, scope switching and quota window reference render end-to-end in
       weekTitle: weekUsage.getAttribute('title'),
       sameRow: Math.abs(uRect.top - fRect.top) < 6 && uRect.left >= fRect.right - 1,
       fiveFillBg: getComputedStyle(document.getElementById('five-fill')).backgroundColor,
-      quotaFits: quotaCard.scrollHeight <= quotaCard.clientHeight + 1,
-      quotaScrollH: quotaCard.scrollHeight,
-      quotaClientH: quotaCard.clientHeight,
+      quotaFlow: flow(document.getElementById('quota-card')),
     };
     document.getElementById('context-tab').click();
     const card = document.getElementById('context-card');
@@ -789,9 +796,7 @@ test('font sync, scope switching and quota window reference render end-to-end in
       roundsPillTitle: document.getElementById('context-rounds-pill')?.getAttribute('title'),
       contextTabTitle: document.getElementById('context-tab')?.getAttribute('title'),
       contextHasQuota: Boolean(card.querySelector('.quota-details,#panel-active-group,#panel-quota-siblings,#host-i18n-row')),
-      fits: card.scrollHeight <= card.clientHeight + 1,
-      scrollH: card.scrollHeight,
-      clientH: card.clientHeight,
+      contextFlow: flow(card),
     };
     document.getElementById('cache-tab').click();
     return {
@@ -804,6 +809,7 @@ test('font sync, scope switching and quota window reference render end-to-end in
       cacheReadTitle: document.getElementById('cache-read-cell').getAttribute('title'),
     };
   }`);
+  await cdp.command('Emulation.clearDeviceMetricsOverride');
   assert.ok(panelCheck.rootFont.includes('Fira Code'), 'panel font should adopt theme.fontFamily: ' + panelCheck.rootFont);
   assert.equal(panelCheck.fiveHidden, false);
   assert.equal(panelCheck.fiveVal, '81.1M');
@@ -817,8 +823,11 @@ test('font sync, scope switching and quota window reference render end-to-end in
   assert.match(panelCheck.roundsPillTitle || '', /1 轮用户输入 · 1 个轨迹步骤/);
   assert.ok((panelCheck.contextTabTitle || '').includes('1 轮'));
   assert.equal(panelCheck.contextHasQuota, false, 'context-card must not embed quota or duplicate host-i18n');
-  assert.equal(panelCheck.quotaFits, true, `quota-card should fit cleanly inside 580px frame: ${panelCheck.quotaScrollH} vs ${panelCheck.quotaClientH}`);
-  assert.equal(panelCheck.fits, true, `context-card should fit cleanly inside 580px frame: ${panelCheck.scrollH} vs ${panelCheck.clientH}`);
+  for (const panel of [panelCheck.quotaFlow, panelCheck.contextFlow]) {
+    assert.equal(panel.overflowY, 'visible');
+    assert.ok(panel.cardExcess <= 1 && panel.documentScroll > 0, JSON.stringify(panel));
+    assert.equal(panel.stickyTop, 0);
+  }
   assert.equal(panelCheck.stripCacheTotal, '61.8M tok', 'panel top strip retains tok');
   assert.equal(panelCheck.cacheCoverage, '61,795,796');
   assert.equal(panelCheck.cacheCoverageUnit, 'toks');

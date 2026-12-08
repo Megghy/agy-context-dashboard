@@ -1,4 +1,5 @@
-// Manual updates only. Public release metadata is fetched by the bounded
+// Updates are applied only on explicit user click; passive checks only light
+// the availability badge. Public release metadata is fetched by the bounded
 // Python worker, which uses the user's existing proxy configuration.
 import {readFile,mkdir,writeFile,unlink} from 'node:fs/promises';
 import {join,dirname,resolve,win32} from 'node:path';
@@ -7,7 +8,7 @@ import {spawn} from 'node:child_process';
 
 const progressPhases=new Set(['check','download','verify','extract','backup','install','recover','complete']);
 const errorCodes=new Set(['python','network','busy','verification','install','rollback','location']);
-const errorDetails=new Set(['timeout','dns','certificate','proxy','http','connection','permission','python-version','python-missing','install-location','plan-expired']);
+const errorDetails=new Set(['timeout','dns','certificate','proxy','http','connection','permission','python-version','python-missing','install-location','plugin-conflict','non-native-location','linked-location','runtime-missing','plan-expired']);
 const safeCode=value=>errorCodes.has(value)?value:'install';
 const safeDetail=value=>errorDetails.has(value)?value:undefined;
 const errorDetail=error=>safeDetail(error.detail)||(['EACCES','EPERM'].includes(error.code)?'permission':undefined);
@@ -23,18 +24,20 @@ export function releaseRuntimeDirectory(pluginDir,{platform=process.platform,cwd
  }
  return false;
 }
-const pythonProbe='import json,sys; print(json.dumps({"pulseUpdatePython":1,"supported":sys.version_info >= (3,10)}))';
-async function probePython(command,prefix,options,spawnImpl){
+const pythonProbe=platform=>platform==='win32'
+ ?'import json,os,sys; print(json.dumps({"pulseUpdatePython":1,"supported":sys.version_info >= (3,10),"native":os.name == "nt" and sys.platform == "win32"}))'
+ :'import json,sys; print(json.dumps({"pulseUpdatePython":1,"supported":sys.version_info >= (3,10)}))';
+async function probePython(command,prefix,options,spawnImpl,platform){
  return new Promise(resolve=>{
   let child,output='',settled=false,timer;
   const finish=value=>{if(settled)return;settled=true;clearTimeout(timer);resolve(value);};
-  try{child=spawnImpl(command,[...prefix,'-c',pythonProbe],options);}catch{finish('missing');return;}
+  try{child=spawnImpl(command,[...prefix,'-c',pythonProbe(platform)],options);}catch{finish('missing');return;}
   timer=setTimeout(()=>{finish('missing');try{child.kill();}catch{}},4000);
   child.stdout.on('data',chunk=>{if(output.length<=4096)output=(output+chunk).slice(0,4097);});
   child.stderr.on('data',()=>{});
   child.on('error',()=>finish('missing'));
   child.on('close',code=>{
-   try{const value=JSON.parse(output);finish(code===0&&value.pulseUpdatePython===1?(value.supported===true?'ready':'version'):'missing');}
+   try{const value=JSON.parse(output);if(code!==0||value.pulseUpdatePython!==1){finish('missing');return;}if(platform==='win32'&&value.native===false){finish('missing');return;}finish(value.supported===true?'ready':'version');}
    catch{finish('missing');}
   });
  });
@@ -62,7 +65,7 @@ export async function runUpdateWorker(worker,args,{spawnImpl=spawn,platform=proc
  const options={stdio:['ignore','pipe','pipe'],windowsHide:true,cwd:resolve(cwd??resolve(dirname(worker),'..'))};
  let unsupported=false,selected;
  for(const [command,prefix] of candidates){
-  const status=await probePython(command,prefix,options,spawnImpl);
+  const status=await probePython(command,prefix,options,spawnImpl,platform);
   if(status==='ready'){selected=[command,prefix];break;}
   if(status==='version')unsupported=true;
  }
@@ -104,7 +107,7 @@ export class AppUpdater{
  publicState(){const {state,host,currentVersion,latestVersion,notes,error,errorDetail,progress}=this.state;return {state,host,currentVersion,latestVersion,notes,error,errorDetail,progress};}
  passiveSummary(){return this.state.state==='available'?{available:true,latestVersion:this.state.latestVersion||null}:{available:false,latestVersion:null};}
  passiveDiagnostics(){return {lastCheckedAt:this.lastPassiveSuccess??this.lastPassiveFailure??null,lastSuccessAt:this.lastPassiveSuccess,failures:this.passiveFailures,lastError:this.lastPassiveError};}
- async current(){const m=JSON.parse(await readFile(join(this.pluginDir,'plugin.json'),'utf8'));if(m.name!=='antigravity-pulse'||!/^\d+\.\d+\.\d+$/.test(m.version))throw Error('verification');return m.version;}
+ async current(){let raw;try{raw=await readFile(join(this.pluginDir,'plugin.json'),'utf8');}catch(e){if(e?.code==='ENOENT')throw updateError('install','runtime-missing');throw e;}const m=JSON.parse(raw);if(m.name!=='antigravity-pulse'||!/^\d+\.\d+\.\d+$/.test(m.version))throw Error('verification');return m.version;}
  async checkPassive({minIntervalMs=2*60*60*1000,retryIntervalMs=5*60*1000}={}){
   if(this.job||this.applyPending||this.checkPending||['checking','installing','installed','reloading'].includes(this.state.state))return this.passiveSummary();
   if(this.passivePending)return this.passivePending;

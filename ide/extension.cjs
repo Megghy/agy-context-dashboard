@@ -5,7 +5,7 @@ const {readFileSync,existsSync}=require('node:fs');
 const supportedIde=require('./host.cjs');
 let child,output;
 exports.activate=function(context){
-  output=vscode.window.createOutputChannel('Antigrative Dashboard IDE');
+  output=vscode.window.createOutputChannel('Antigravity Dashboard IDE');
   if(!supportedIde(vscode.env)){
     output.appendLine('This adapter supports the standalone Antigravity IDE only.');
     context.subscriptions.push(output);return;

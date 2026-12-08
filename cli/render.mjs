@@ -36,7 +36,7 @@ const labels = {
     working: '生成中', tool_use: '工具', initializing: '啟動中', subagents: '子代理' },
 };
 
-export function render(metrics, { language = 'en', width = metrics.width, color = true, details = false, lightBackground = false, now = Date.now() } = {}) {
+export function render(metrics, { language = 'en', width = metrics.width, color = true, details = false, lightBackground = false, now = Date.now(), hideClaude = false, showModel = false } = {}) {
   const l = labels[language] || labels.en;
   width = Math.max(1, Math.min(500, width));
   const part = (text, code = 39, bold = false, dim = false) => ({ text, code, bold, dim });
@@ -79,8 +79,11 @@ export function render(metrics, { language = 'en', width = metrics.width, color 
   if (displayWidth(plain(main)) > width) main = mainRow(false, true);
   if (displayWidth(plain(main)) > width) main = mainRow(false, false);
   if (displayWidth(plain(main)) > width) main = mainRow(false, false, true);
-  const state = [subtle('   ·   '), part(l[metrics.state] || l.unknown, metrics.state === 'idle' ? 32 : 33)];
-  if (displayWidth(plain([...main, ...state])) <= width) main.push(...state);
+  const stateLabel = l[metrics.state] || l.unknown;
+  const stateCode = metrics.state === 'idle' ? 32 : 33;
+  const state = [subtle('   ·   '), part(stateLabel, stateCode)];
+  const stateOnMain = displayWidth(plain([...main, ...state])) <= width;
+  if (stateOnMain) main.push(...state);
 
   // Group only exact contract IDs; unknown future buckets keep their identity.
   const known = {
@@ -105,11 +108,13 @@ export function render(metrics, { language = 'en', width = metrics.width, color 
       ? 'gemini'
       : null;
   const order = { gemini: 0, 'gemini-argon': 1, '3p': 2 };
-  const sorted = [...groups.values()].sort((a, b) =>
-    (b.known && b.id === active ? 1 : 0) - (a.known && a.id === active ? 1 : 0) ||
-    (b.known ? 1 : 0) - (a.known ? 1 : 0) ||
-    (order[a.id] ?? 99) - (order[b.id] ?? 99) ||
-    a.name.localeCompare(b.name));
+  const sorted = [...groups.values()]
+    .filter(group => !(hideClaude && group.known && group.id === '3p'))
+    .sort((a, b) =>
+      (b.known && b.id === active ? 1 : 0) - (a.known && a.id === active ? 1 : 0) ||
+      (b.known ? 1 : 0) - (a.known ? 1 : 0) ||
+      (order[a.id] ?? 99) - (order[b.id] ?? 99) ||
+      a.name.localeCompare(b.name));
   const quotaRow = (group, bars, resets) => {
     const label = group.known ? group.name.padEnd(11) : `${group.name} `;
     const row = [part(label, group.code, true), subtle(`${l.left}  `)];
@@ -127,7 +132,25 @@ export function render(metrics, { language = 'en', width = metrics.width, color 
     }
     return row;
   };
-  const lines = [paint(main)];
+  const lines = [];
+  if (showModel && !details && metrics.model) {
+    const modelLine = [part(metrics.model, 36, true)];
+    if (!stateOnMain) {
+      const stateSuffix = [subtle(' · '), part(stateLabel, stateCode)];
+      const suffixWidth = displayWidth(plain(stateSuffix));
+      if (displayWidth(metrics.model) + suffixWidth <= width) {
+        modelLine.push(...stateSuffix);
+      } else if (width - suffixWidth >= 2) {
+        const truncated = truncate(metrics.model, width - suffixWidth);
+        if (truncated !== '…') {
+          modelLine[0] = part(truncated, 36, true);
+          modelLine.push(...stateSuffix);
+        }
+      }
+    }
+    lines.push(paint(modelLine));
+  }
+  lines.push(paint(main));
   if (!sorted.length) lines.push(paint([subtle(`${l.quota} --`)]));
   const knownCount = sorted.filter(group => group.known).length;
   const visible = sorted.slice(0, Math.min(3, Math.max(2, knownCount)));
