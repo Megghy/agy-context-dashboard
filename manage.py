@@ -44,7 +44,45 @@ RUNTIME_FILES = ('assets', 'compat', 'sidecars', 'skills', 'plugin.json')
 DIST_FILES = ('plugin.json', 'assets', 'sidecars', 'compat', 'skills', 'cli', 'ide', 'manage.py', 'install.ps1',
               'uninstall.ps1', 'install.sh', 'uninstall.sh', 'README.md', 'LICENSE', 'CHANGELOG.md', 'COMPATIBILITY.md', 'docs', 'package.json',
               '.gitignore', '.gitattributes', '.github', 'tests', 'tools', 'GITHUB_RELEASE.md', 'README.en.md')
+DIST_EXCLUDED = ('docs/assets',)
+LEGACY_UPDATE_COMPATIBILITY_ENTRIES = {'skills/agy-handoff/SKILL.md': b''}
 IGNORED = {'__pycache__', '.data', 'node_modules', '.git', 'dist', 'data', 'history-v1', 'usage-v1', 'sdk'}
+INSTALL_PRESERVED = {'.data', 'node_modules', 'data', 'history-v1', 'usage-v1', 'sdk'}
+
+
+def _is_preserved_runtime_entry(name):
+    return name in INSTALL_PRESERVED or name.endswith('.log')
+
+
+def _prune_removed_runtime_dir(target):
+    keep = False
+    for entry in list(target.iterdir()):
+        if _is_preserved_runtime_entry(entry.name):
+            keep = True
+        elif entry.is_symlink() or not entry.is_dir():
+            entry.unlink()
+        elif _prune_removed_runtime_dir(entry):
+            keep = True
+    if not keep:
+        target.rmdir()
+    return keep
+
+
+def _prune_stale_runtime_dir(source, target):
+    if not target.is_dir() or target.is_symlink():
+        return
+    for entry in list(target.iterdir()):
+        name = entry.name
+        if _is_preserved_runtime_entry(name):
+            continue
+        src_entry = source / name
+        if not src_entry.exists():
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+            else:
+                _prune_removed_runtime_dir(entry)
+        elif entry.is_dir() and not entry.is_symlink() and src_entry.is_dir():
+            _prune_stale_runtime_dir(src_entry, entry)
 
 
 MIXED_SOURCE_MARKERS = ('manage.py', '.git', 'install.ps1', 'install.sh')
@@ -395,6 +433,11 @@ def cli_lifecycle():
     return _load_local_module('pulse_cli_lifecycle', SOURCE / 'cli' / 'lifecycle.py')
 
 
+def cli_languages():
+    # Partial source copies carry no CLI module; CLI actions validate the choice later.
+    return cli_lifecycle().LANGUAGES if (SOURCE / 'cli' / 'lifecycle.py').is_file() else None
+
+
 def launch_config():
     return _load_local_module('pulse_launch_config', SOURCE / 'compat' / 'launch_config.py')
 
@@ -466,7 +509,7 @@ def restart_active_sidecar():
         return False
 
 
-def _install_locked(panel_only=False, legacy_loader=False, with_cli=False, node=None, language=None, with_launcher=False, remote_bridge_port=None, hide_claude=False, show_model=False):
+def _install_locked(panel_only=False, legacy_loader=False, with_cli=False, node=None, language=None, with_launcher=False, remote_bridge_port=None, hide_claude=False, show_model=False, reset_time=None):
     own_plugin()
     _ensure_clean_canonical_target('install')
     _reject_conflicting_plugins('install')
@@ -493,22 +536,10 @@ def _install_locked(panel_only=False, legacy_loader=False, with_cli=False, node=
             continue
         if source.is_dir():
             shutil.copytree(source, target, dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.log', '.data', 'node_modules', 'data', 'history-v1', 'sdk'))
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.log', '.data', 'node_modules', 'data', 'history-v1', 'usage-v1', 'sdk'))
+            _prune_stale_runtime_dir(source, target)
         else:
             shutil.copy2(source, target)
-    prefs_file = SETTINGS.parent / 'preferences.json'
-    handoff_skill_enabled = json_read(prefs_file).get('handoffSkill') is True
-    skill_dir = PLUGIN / 'skills' / 'agy-handoff'
-    active_skill = skill_dir / 'SKILL.md'
-    disabled_skill = skill_dir / 'SKILL.md.disabled'
-    if skill_dir.is_dir():
-        if handoff_skill_enabled:
-            if disabled_skill.exists():
-                disabled_skill.unlink(missing_ok=True)
-        elif active_skill.is_file():
-            if disabled_skill.exists():
-                disabled_skill.unlink(missing_ok=True)
-            active_skill.replace(disabled_skill)
     source_sidecar = SOURCE / 'sidecars' / 'panel' / 'sidecar.json'
     sidecar_result = {'patched': False, 'warning': None}
     if installed_sidecar.is_file() and (not source_sidecar.exists() or source_sidecar.resolve() != installed_sidecar.resolve()):
@@ -563,7 +594,7 @@ def _install_locked(panel_only=False, legacy_loader=False, with_cli=False, node=
     else:
         print('Fully quit and reopen Antigravity to start the plugin runtime. App updates no longer overwrite the inline adapter.')
     if with_cli:
-        cli_lifecycle().install(SOURCE, HOME, node, language, hide_claude=hide_claude, show_model=show_model)
+        cli_lifecycle().install(SOURCE, HOME, node, language, hide_claude=hide_claude, show_model=show_model, reset_time=reset_time)
     else:
         try:
             cli_state = cli_lifecycle().inspect_status(HOME, SOURCE)
@@ -581,12 +612,12 @@ def _install_locked(panel_only=False, legacy_loader=False, with_cli=False, node=
         print('Desktop debug launcher installed:', launcher_result['path'])
 
 
-def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, language=None, with_launcher=False, remote_bridge_port=None, hide_claude=False, show_model=False):
+def install(panel_only=False, legacy_loader=False, with_cli=False, node=None, language=None, with_launcher=False, remote_bridge_port=None, hide_claude=False, show_model=False, reset_time=None):
     _validate_source_outside_plugins()
     return lifecycle_operation(_install_locked)(
         panel_only=panel_only, legacy_loader=legacy_loader, with_cli=with_cli, node=node,
         language=language, with_launcher=with_launcher, remote_bridge_port=remote_bridge_port,
-        hide_claude=hide_claude, show_model=show_model,
+        hide_claude=hide_claude, show_model=show_model, reset_time=reset_time,
     )
 
 
@@ -699,6 +730,39 @@ def uninstall_launcher():
     else:
         print('Desktop debug launcher is not installed.')
     return result
+
+
+def menu_patch_module():
+    module = _load_local_module('pulse_menu_patch', SOURCE / 'compat' / 'menu_patch.py')
+    module.APP = APP
+    module.BACKUPS = BACKUPS
+    return module
+
+
+def host_menu_patch(apply=False, restore=None):
+    """Apply, verify, or restore the native context-menu localization patch."""
+    if not APP.is_file():
+        raise RuntimeError('Antigravity desktop app not found. Use --app-path /path/to/resources/app.asar for a custom installation. See COMPATIBILITY.md.')
+    module = menu_patch_module()
+    if restore is not None:
+        module.restore_backup(Path(restore).expanduser().resolve(), app=APP)
+        print('Original Antigravity archive restored. Fully quit and reopen Antigravity.')
+        return
+    menu_map = module.load_menu_map()
+    if not apply:
+        current = APP.read_bytes()
+        original = module.unpatched_original(current, module.BACKUPS)
+        module.build(original, menu_map)
+        print(f'Validated: menu translation injection, offsets, and SHA256 integrity. Entries: {len(menu_map)}')
+        state = 'already applied' if module.is_already_current(current) else 'not applied'
+        print(f'Menu localization patch state: {state}. Dry run only; pass --apply to install.')
+        return
+    state, backup = module.apply_patch(app=APP, backups=module.BACKUPS, menu_map=menu_map)
+    if state == 'current':
+        print('Antigravity menu localization is already current.')
+        return
+    print('Menu localization installed. Fully quit and reopen Antigravity to activate.')
+    print('Original archive backup:', backup)
 
 
 def launch(workspace=None, exe=None, relaunch=False, extra_args=(), spawn=None):
@@ -861,11 +925,20 @@ def status():
         )
     print(json.dumps(payload, indent=2))
 
+def doctor(scope=None, checks=None, as_json=False, strict=False, timeout=60, output=None, quiet=False,
+           no_logs=False, color=None):
+    module = _load_local_module('pulse_doctor', SOURCE / 'compat' / 'doctor.py')
+    return module.doctor_main(platform=sys.platform, home=str(HOME), env=dict(os.environ), source=str(SOURCE),
+                              scope=scope, checks=checks, as_json=as_json, strict=strict, timeout=timeout,
+                              output=output, quiet=quiet, no_logs=no_logs, color=color)
+
+
 def package(output=None):
     version = json_read(SOURCE / 'plugin.json')['version']
     output = Path(output) if output else SOURCE / 'dist' / f'antigrative-dashboard-{version}.zip'
     output.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as bundle:
+        written = set()
         for name in DIST_FILES:
             path = SOURCE / name
             if not path.exists():
@@ -876,7 +949,14 @@ def package(output=None):
                     continue
                 if file.suffix in {'.log', '.pyc'}:
                     continue
-                bundle.write(file, Path('antigrative-dashboard') / file.relative_to(SOURCE))
+                relative = file.relative_to(SOURCE).as_posix()
+                if any(relative == excluded or relative.startswith(excluded + '/') for excluded in DIST_EXCLUDED):
+                    continue
+                written.add(relative)
+                bundle.write(file, 'antigrative-dashboard/' + relative)
+        for name, content in LEGACY_UPDATE_COMPATIBILITY_ENTRIES.items():
+            if name not in written:
+                bundle.writestr('antigrative-dashboard/' + name, content)
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     output.with_suffix('.zip.sha256').write_text(f'{digest}  {output.name}\n', encoding='utf-8')
     print('Package:', output)
@@ -894,9 +974,10 @@ def main():
     p.add_argument('--with-launcher', action='store_true', help='Also install a desktop debug-port launcher shortcut')
     p.add_argument('--remote-bridge-port', type=int, help='Enable optional loopback-only Remote SSH metrics bridge on 127.0.0.1:<port>')
     p.add_argument('--node', help='Node.js 20+ executable when installing the CLI adapter with --with-cli')
-    p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'), help='Override shared desktop language choice when used with --with-cli')
+    p.add_argument('--language', choices=cli_languages(), help='Override shared desktop language choice when used with --with-cli')
     p.add_argument('--hide-claude', action='store_true', help='Hide the known Claude (3p) quota row when used with --with-cli')
     p.add_argument('--show-model', action='store_true', help='Show the active model name on the top line when used with --with-cli')
+    p.add_argument('--reset-time', choices=('countdown', 'exact'), help='Show quota resets as a countdown (default) or an exact time when used with --with-cli')
     for action in ('enable', 'disable', 'uninstall'): sub.add_parser(action)
     p = sub.add_parser('set-remote-bridge', help='Enable or disable the optional 127.0.0.1 Remote SSH metrics bridge port')
     bg = p.add_mutually_exclusive_group(required=True)
@@ -909,9 +990,24 @@ def main():
     p.add_argument('host', help='Remote SSH host label (or "*") to remove')
     p = sub.add_parser('status')
     p.add_argument('--app-path', type=Path, help='Path to the desktop app resources/app.asar for a custom installation')
+    p = sub.add_parser('doctor', help='Read-only health diagnostics with stable JSON output and exit codes')
+    p.add_argument('--json', action='store_true', dest='as_json', help='Print one schema v1 JSON document and nothing else')
+    p.add_argument('--scope', help='Comma separated scopes (core,desktop,cli,update,ide,release,dev) or all')
+    p.add_argument('--check', action='append', help='Run only these check ids; repeatable and accepts commas')
+    p.add_argument('--strict', action='store_true', help='Make warn rows count as failure for the exit code')
+    p.add_argument('--timeout', type=float, default=60, help='Overall seconds budget (default 60)')
+    p.add_argument('--output', help='Also write the JSON document to this path (the only file doctor writes)')
+    p.add_argument('--quiet', action='store_true', help='Print only fail/warn rows and the summary')
+    p.add_argument('--no-color', action='store_true', help='Disable ANSI foreground colors')
+    p.add_argument('--no-logs', action='store_true', help='Skip the host log readability check entirely')
     p = sub.add_parser('install-launcher', help='Install a desktop launcher shortcut that enables the loopback debug port')
     p.add_argument('--app-path', type=Path, help='Path to the desktop app resources/app.asar for a custom installation')
     sub.add_parser('uninstall-launcher', help='Remove the desktop debug-port launcher shortcut')
+    p = sub.add_parser('host-menu-patch', help='Translate the native conversation context menu inside the host app.asar (opt-in)')
+    g = p.add_mutually_exclusive_group()
+    g.add_argument('--apply', action='store_true', help='Write the patched archive after backing up the pristine original')
+    g.add_argument('--restore', type=Path, help='Restore from a backup directory created by --apply')
+    p.add_argument('--app-path', type=Path, help='Path to the desktop app resources/app.asar for a custom installation')
     p = sub.add_parser('launch', help='Launch Antigravity desktop with the loopback debug port enabled')
     p.add_argument('--relaunch', '--restart', action='store_true', help='Quit any running Antigravity instance before launching')
     p.add_argument('--exe', type=Path, help='Path to the Antigravity Desktop executable')
@@ -919,9 +1015,10 @@ def main():
     p.add_argument('--app-path', type=Path, help='Path to the desktop app resources/app.asar for a custom installation')
     p = sub.add_parser('install-cli', help='Install the official CLI statusLine adapter independently of desktop')
     p.add_argument('--node', help='Node.js 20+ executable (defaults to PATH)')
-    p.add_argument('--language', choices=('en', 'zh-CN', 'zh-TW'), help='Override shared desktop language choice')
+    p.add_argument('--language', choices=cli_languages(), help='Override shared desktop language choice')
     p.add_argument('--hide-claude', action='store_true', help='Hide the known Claude (3p) quota row')
     p.add_argument('--show-model', action='store_true', help='Show the active model name on the top line (useful on narrow terminals)')
+    p.add_argument('--reset-time', choices=('countdown', 'exact'), help='Show quota resets as a countdown (default) or an exact time')
     for action in ('uninstall-cli', 'status-cli'): sub.add_parser(action)
     p = sub.add_parser('package'); p.add_argument('--output')
     args = parser.parse_args()
@@ -930,7 +1027,7 @@ def main():
     try:
         if args.action in ('install-cli', 'uninstall-cli', 'status-cli'):
             cli = cli_lifecycle()
-            if args.action == 'install-cli': cli.install(SOURCE, HOME, args.node, args.language, hide_claude=args.hide_claude, show_model=args.show_model)
+            if args.action == 'install-cli': cli.install(SOURCE, HOME, args.node, args.language, hide_claude=args.hide_claude, show_model=args.show_model, reset_time=args.reset_time)
             elif args.action == 'uninstall-cli': cli.uninstall(HOME)
             else: cli.status(HOME, SOURCE)
             return 0
@@ -938,17 +1035,22 @@ def main():
             install(args.panel_only, args.legacy_loader, with_cli=args.with_cli, node=args.node,
                     language=args.language, with_launcher=args.with_launcher,
                     remote_bridge_port=args.remote_bridge_port,
-                    hide_claude=args.hide_claude, show_model=args.show_model)
+                    hide_claude=args.hide_claude, show_model=args.show_model, reset_time=args.reset_time)
         elif args.action == 'set-remote-bridge': set_remote_bridge(None if args.off else args.port)
         elif args.action == 'set-remote-endpoint': set_remote_endpoint(args.host, args.endpoint)
         elif args.action == 'remove-remote-endpoint': remove_remote_endpoint(args.host)
         elif args.action == 'install-launcher': install_launcher()
         elif args.action == 'uninstall-launcher': uninstall_launcher()
+        elif args.action == 'host-menu-patch': host_menu_patch(apply=args.apply, restore=args.restore)
         elif args.action == 'launch': launch(workspace=args.workspace, exe=args.exe, relaunch=args.relaunch)
         elif args.action == 'enable': enable()
         elif args.action == 'disable': disable()
         elif args.action == 'uninstall': uninstall()
         elif args.action == 'status': status()
+        elif args.action == 'doctor':
+            return doctor(scope=args.scope, checks=args.check, as_json=args.as_json, strict=args.strict,
+                          timeout=args.timeout, output=args.output, quiet=args.quiet, no_logs=args.no_logs,
+                          color=False if args.no_color else None)
         elif args.action == 'package': package(args.output)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f'Antigravity Dashboard: {error}', file=sys.stderr)

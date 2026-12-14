@@ -34,8 +34,16 @@ try{
  await page.locator('[data-card=cache]').waitFor({state:'visible'});
  assert.equal(await page.locator('#usage-dashboard').count(),1,'Restored composer must recreate the usage controller');
  assert.equal(await page.evaluate(()=>metricsRequests.some(input=>input.usageSync===true)),false,'Ordinary widget polling must not request historical imports');
- for(const [choice,label,title] of [['en','View token usage','Token usage'],['zh-tw','檢視用量統計','用量統計'],['zh','查看用量统计','用量统计']]){
-  await page.locator('[data-card=context]').click();await page.locator(`#card-language-${choice}`).click();
+ const usagePicker=page.locator('#usage-dashboard [data-language-picker]');
+ const usageMenu=page.locator('#usage-dashboard [data-language-menu]');
+ const chooseUsageLanguage=async code=>{
+  await usagePicker.click();await usageMenu.locator(`[data-language="${code}"]`).click();
+  await page.waitForFunction(code=>testPrefs.language===code,code);
+ };
+ for(const [code,label,title] of [['en','Token usage','Token usage'],['zh-TW','用量統計','用量統計'],['zh-CN','用量统计','用量统计']]){
+  await page.locator('[data-card=context]').click();await page.locator('#context-card [data-language-picker]').click();
+  await page.locator(`[data-language-menu]:popover-open [data-language="${code}"]`).click();
+  await page.waitForFunction(code=>testPrefs.language===code,code);
   await page.waitForFunction(label=>document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-open-label').textContent===label,label);
   await page.locator('[data-card=cache]').click();await page.locator('#open-usage').click();
   await page.waitForFunction(()=>metricsRequests.some(input=>input.usageSync===true));
@@ -51,22 +59,25 @@ try{
  assert.equal(await page.locator('#usage-intro').isVisible(),true,'First use explains local data before acknowledgment');
  assert.ok((await page.locator('#usage-intro-history').textContent()).includes('本地历史对话'));
  const unchangedTotals=await page.locator('#totals').allTextContents();
- await page.locator('#locale').click();
- assert.equal(await page.locator('[data-language-menu] [aria-checked=true]').getAttribute('data-language'),'zh-CN');
- await page.keyboard.press('End');await page.keyboard.press('Enter');
+ await usagePicker.click();
+ assert.equal(await usageMenu.locator('[aria-checked=true]').getAttribute('data-language'),'zh-CN');
+ await page.keyboard.press('End');
+ assert.equal(await usageMenu.locator('[data-language="tr"]').evaluate(item=>item===item.getRootNode().activeElement),true);
+ await page.keyboard.press('Home');await page.keyboard.press('ArrowDown');await page.keyboard.press('Enter');
  await page.waitForFunction(()=>testPrefs.language==='zh-TW');
+ assert.equal(await usagePicker.locator('[data-language-label]').textContent(),'繁體中文');
  assert.equal(await page.locator('#usage-intro-title').textContent(),'先了解您的用量統計');
  assert.equal(await page.locator('#title').textContent(),'用量統計');
  assert.equal(await page.locator('#refresh').getAttribute('aria-label'),'重新整理用量');
  assert.equal(await page.locator('#timezone').textContent(),'Asia/Shanghai · 本機統計');
  assert.equal((await page.locator('#totals').allTextContents()).join().replace(/[\p{Script=Han}\s]/gu,''),unchangedTotals.join().replace(/[\p{Script=Han}\s]/gu,''),'Locale changes never change usage totals');
- await page.locator('#locale').click();await page.keyboard.press('Escape');
+ await usagePicker.click();await page.keyboard.press('Escape');
  assert.equal(await page.locator('#usage-dashboard').evaluate(e=>e.open),true,'Escape dismisses the language menu before the usage window');
- assert.equal(await page.locator('[data-language-menu]').evaluate(e=>e.matches(':popover-open')),false);
+ assert.equal(await usageMenu.evaluate(e=>e.matches(':popover-open')),false);
  await page.screenshot({path:join(repo,'.data/usage/fixture-zh-TW.png')});
- await page.locator('#locale').click();await page.locator('[data-language-menu] [data-language="en"]').click();await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.getElementById('usage-intro-title').textContent==='About your token usage');
+ await chooseUsageLanguage('en');await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.getElementById('usage-intro-title').textContent==='About your token usage');
  await page.screenshot({path:join(repo,'.data/usage/fixture-intro-en.png')});
- await page.locator('#locale').click();await page.locator('[data-language-menu] [data-language="zh-CN"]').click();await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.getElementById('usage-intro-title').textContent==='先了解你的用量统计');
+ await chooseUsageLanguage('zh-CN');await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.getElementById('usage-intro-title').textContent==='先了解你的用量统计');
  await page.screenshot({path:join(repo,'.data/usage/fixture-intro-zh.png')});
  await page.locator('#usage-dashboard #close').click();await page.locator('[data-card=cache]').click();await page.locator('#open-usage').click();assert.equal(await page.locator('#usage-intro').isVisible(),true,'Closing without acknowledgment keeps the introduction');
  await page.evaluate(()=>window.failGuideSave=true);await page.locator('#usage-intro-done').click();await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.getElementById('usage-intro-error').textContent.length>0);
@@ -105,8 +116,20 @@ try{
  await page.evaluate(()=>{const old=document.querySelector('.rounded-composer'),replacement=old.cloneNode(true);replacement.querySelector('#ag-pulse-status-bar')?.remove();window.savedUsageDialog=document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard');old.replaceWith(replacement);});
  await page.waitForFunction(()=>savedUsageDialog.isConnected&&savedUsageDialog.matches(':popover-open'));
  assert.equal(await page.locator('#usage-dashboard').evaluate(n=>n===savedUsageDialog&&n.open&&getComputedStyle(n).visibility==='visible'),true);
- const actionGeometry=await page.locator('#usage-dashboard .actions button').evaluateAll(buttons=>buttons.map(b=>{const r=b.getBoundingClientRect(),i=b.firstElementChild.getBoundingClientRect();return {width:r.width,height:r.height,y:r.y,iconWidth:i.width,iconHeight:i.height,offsetX:(i.left+i.width/2)-(r.left+r.width/2),offsetY:(i.top+i.height/2)-(r.top+r.height/2)};}));
- assert.equal(new Set(actionGeometry.map(b=>b.y)).size,1);for(const b of actionGeometry){assert.equal(b.width,32);assert.equal(b.height,32);assert.equal(b.iconHeight,16);assert.equal(b.offsetX,0);assert.equal(b.offsetY,0);}
+ const actionGeometry=await page.locator('#usage-dashboard .actions button').evaluateAll(buttons=>buttons.map(b=>{const r=b.getBoundingClientRect(),i=b.firstElementChild.getBoundingClientRect(),chev=b.querySelector('[data-language-chevron]'),cr=chev?.getBoundingClientRect()||null,children=[...b.children].map(c=>{const bcr=c.getBoundingClientRect();return {left:bcr.left,right:bcr.right,width:bcr.width,height:bcr.height};});return {id:b.id,left:r.left,right:r.right,width:r.width,height:r.height,clientWidth:b.clientWidth,scrollWidth:b.scrollWidth,y:r.y,iconWidth:i.width,iconHeight:i.height,offsetX:(i.left+i.width/2)-(r.left+r.width/2),offsetY:(i.top+i.height/2)-(r.top+r.height/2),chevronTag:chev?.tagName?.toLowerCase()||null,chevronWidth:cr?Math.round(cr.width):0,chevronHeight:cr?Math.round(cr.height):0,chevronOffsetY:cr?(cr.top+cr.height/2)-(r.top+r.height/2):null,children};}));
+ assert.equal(new Set(actionGeometry.map(b=>Math.round(b.y))).size,1);
+ for(let idx=1;idx<actionGeometry.length;idx++)assert.ok(actionGeometry[idx].left>=actionGeometry[idx-1].right+6,'Header actions must not overlap: '+JSON.stringify(actionGeometry));
+ for(const b of actionGeometry){
+  assert.equal(Math.round(b.height),32);
+  if(b.id==='locale'){
+   assert.ok(b.width>32&&b.scrollWidth<=b.clientWidth+1,'Language picker must size to label without overflow: '+JSON.stringify(b));
+   assert.equal(b.children.length,2);
+   assert.equal(b.chevronTag,'svg');assert.equal(b.chevronWidth,12);assert.equal(b.chevronHeight,12);assert.ok(Math.abs(b.chevronOffsetY)<=1.5,'Language picker chevron must stay vertically centered: '+JSON.stringify(b));
+   assert.ok(b.children[0].left>=b.left&&b.children[1].right<=b.right+0.5&&b.children[1].left>=b.children[0].right+4,'Language picker caption and chevron must stay inside button with gap: '+JSON.stringify(b));
+  }else{
+   assert.equal(b.width,32);assert.equal(b.iconHeight,16);assert.equal(b.offsetX,0);assert.equal(b.offsetY,0);
+  }
+ }
  // Manual refresh must queue behind an automatic poll, then force a fresh
  // request. An instant success must still leave a visible rotation.
  await page.evaluate(()=>{const original=agPulseHost.getMetrics;window.refreshCalls=[];window.holdAuto=true;agPulseHost.getMetrics=async input=>{refreshCalls.push({force:input.force,usageSync:input.usageSync});if(holdAuto&&!input.force){holdAuto=false;await new Promise(resolve=>window.releaseAuto=resolve);}return original(input);};});
@@ -121,8 +144,8 @@ try{
  const frame=()=>page.locator('#usage-dashboard').evaluate(n=>{const r=n.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};});const initialFrame=await frame();
  await page.locator('#year').click();assert.equal(await page.locator('#year').getAttribute('aria-expanded'),'true');assert.equal(await page.locator('#year-menu [role=option]').count(),3);
  await page.waitForTimeout(180);await page.screenshot({path:join(repo,'.data/usage/fixture-year-dark.png')});
- await page.keyboard.press('ArrowDown');await page.keyboard.press('Enter');assert.equal(await page.locator('#year-label').textContent(),'2025');assert.ok((await page.locator('#heat-summary').textContent()).includes('2025'));assert.equal(await page.locator('#year').getAttribute('aria-expanded'),'false');
- await page.locator('#year').focus();await page.keyboard.press('ArrowDown');await page.keyboard.press('Home');await page.keyboard.press('Enter');assert.equal(await page.locator('#year-label').textContent(),'2026');
+ await page.keyboard.press('ArrowDown');await page.keyboard.press('Enter');assert.equal(await page.locator('#year-label').textContent(),'2025年');assert.ok((await page.locator('#heat-summary').textContent()).includes('2025'));assert.equal(await page.locator('#year').getAttribute('aria-expanded'),'false');
+ await page.locator('#year').focus();await page.keyboard.press('ArrowDown');await page.keyboard.press('Home');await page.keyboard.press('Enter');assert.equal(await page.locator('#year-label').textContent(),'2026年');
  await page.locator('#year').click();await page.keyboard.press('Escape');assert.equal(await page.locator('#year').getAttribute('aria-expanded'),'false');assert.equal(await page.locator('#usage-dashboard').evaluate(n=>n.open),true);
  await page.locator('#year').click();await page.locator('#activity-title').click();assert.equal(await page.locator('#year').getAttribute('aria-expanded'),'false');
  await page.locator('#year').click();await page.keyboard.press('Tab');assert.equal(await page.locator('#year').getAttribute('aria-expanded'),'false');assert.equal(await page.locator('#usage-dashboard').evaluate(n=>n.open),true);
@@ -158,7 +181,7 @@ try{
  await page.locator('#legend button').first().click();await page.mouse.move(80,80);await page.waitForTimeout(180);await page.screenshot({path:join(repo,'.data/usage/fixture-details-all-models.png')});
  await page.locator('[data-period=day]').click();await page.screenshot({path:join(repo,'.data/usage/fixture-details-day.png')});
  const stable=await page.evaluate(async()=>{const v=document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot;const bar=v.querySelector('.bar-column');testData.updatedAt=new Date().toISOString();await new Promise(r=>setTimeout(r,3500));return bar===v.querySelector('.bar-column');});assert.equal(stable,true,'Identical poll must preserve chart/focus DOM');
- await page.locator('#locale').click();await page.locator('[data-language-menu] [data-language="en"]').click();await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.getElementById('title').textContent==='Token usage');
+ await chooseUsageLanguage('en');await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('usage-dashboard').firstElementChild.shadowRoot.getElementById('title').textContent==='Token usage');
  await page.evaluate(()=>{document.body.style.background='#f5f5f5';document.body.style.color='#222';document.documentElement.dataset.theme='light';});await page.waitForTimeout(700);
  const lightColors=await page.locator('#legend .dot').evaluateAll(ns=>ns.map(n=>getComputedStyle(n).backgroundColor));assert.notDeepEqual(lightColors,colors,'Theme changes regenerate model colors');assert.equal(new Set(lightColors).size,5);
  await page.screenshot({path:join(repo,'.data/usage/fixture-light.png')});
@@ -171,7 +194,15 @@ try{
  await page.screenshot({path:join(repo,'.data/usage/fixture-warm-dark.png')});
  await page.evaluate(()=>{document.documentElement.style.removeProperty('--primary');document.documentElement.style.removeProperty('--background');});await page.waitForTimeout(300);
  await page.locator('#overview-tab').click();await page.locator('#year').click();assert.ok(await page.locator('#year-menu').evaluate(n=>n.getBoundingClientRect().right<=innerWidth));await page.waitForTimeout(180);await page.screenshot({path:join(repo,'.data/usage/fixture-year-light.png')});await page.keyboard.press('Escape');
- await page.setViewportSize({width:430,height:800});await page.waitForTimeout(500);assert.ok(await page.locator('#usage-dashboard').evaluate(n=>n.getBoundingClientRect().right<=innerWidth));await page.screenshot({path:join(repo,'.data/usage/fixture-narrow.png')});
+ await page.setViewportSize({width:430,height:800});await page.waitForTimeout(500);
+ const narrowHeader=await page.locator('#usage-dashboard').evaluate(n=>{
+  const dr=n.getBoundingClientRect(),bs=[...n.firstElementChild.shadowRoot.querySelectorAll('.actions button')].map(b=>{const r=b.getBoundingClientRect();return {id:b.id,left:r.left,right:r.right,top:r.top,width:r.width,height:r.height};});
+  return {dialogRight:dr.right,viewportRight:innerWidth,bs};
+ });
+ assert.ok(narrowHeader.dialogRight<=narrowHeader.viewportRight);
+ for(let idx=1;idx<narrowHeader.bs.length;idx++)assert.ok(narrowHeader.bs[idx].left>=narrowHeader.bs[idx-1].right+6,'Narrow header actions must not overlap: '+JSON.stringify(narrowHeader));
+ assert.ok(narrowHeader.bs.at(-1).right<=narrowHeader.dialogRight,'Narrow header actions must stay inside dialog: '+JSON.stringify(narrowHeader));
+ await page.screenshot({path:join(repo,'.data/usage/fixture-narrow.png')});
  assert.equal(await page.locator('#usage-intro').isVisible(),false,'Normal language/theme changes do not reset acknowledgment');
  await page.keyboard.press('Escape');assert.equal(await page.locator('#usage-dashboard').evaluate(n=>n.open),false);
  await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.parentElement===document.querySelector('.rounded-composer .actions'));
@@ -179,7 +210,7 @@ try{
  await page.evaluate(()=>{testData={...testData,accountKey:'new-account',days:[],models:[],requests:0,totalTokens:0,todayTokens:0,weekTokens:0,monthTokens:0};});await page.waitForTimeout(3500);assert.equal(await page.locator('#usage-dashboard').evaluate(n=>n.open),true,'Account changes retain the frame with fresh, isolated data');assert.equal(await page.locator('#totals .value').first().textContent(),'0Token');
  await page.evaluate(`window.__agPulseDispose();window.__agPulseUsageGuidePreview=true;(${extract(sources[2])})();`);await page.locator('[data-card=cache]').click();await page.locator('#open-usage').click();assert.equal(await page.locator('#usage-intro').isVisible(),true,'Local acceptance mode replays the introduction without clearing user data');
  await page.locator('#usage-intro-done').click();await page.waitForTimeout(100);assert.equal(await page.locator('#usage-intro').isVisible(),false);
- await page.locator('#locale').click();await page.locator('[data-language-menu] [data-language="zh-CN"]').click();await page.waitForTimeout(150);assert.equal(await page.locator('#usage-intro').isVisible(),true,'Local replay: changing language resets the introduction');
+ await chooseUsageLanguage('zh-CN');await page.waitForTimeout(150);assert.equal(await page.locator('#usage-intro').isVisible(),true,'Local replay: changing language resets the introduction');
  await page.locator('#usage-intro-done').click();await page.evaluate(()=>document.documentElement.style.setProperty('--primary','#46895e'));await page.waitForTimeout(400);assert.equal(await page.locator('#usage-intro').isVisible(),true,'Local replay: changing theme resets the introduction');
  await page.waitForTimeout(3500);assert.equal(await page.locator('#usage-intro').isVisible(),true,'Polling must not dismiss a replayed introduction');
   const embedPage=await browser.newPage({viewport:{width:660,height:280}});embedPage.on('pageerror',e=>errors.push(e.message));

@@ -1,44 +1,14 @@
 // App-independent preferences: no renderer origin, account or conversation data.
-import { existsSync } from 'node:fs';
 import { readFile, mkdir, open, rename, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { platformPaths } from './platform.mjs';
+import createI18n from './i18n.cjs';
+
+const { isLanguage } = createI18n();
 
 const DEFAULT_PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-
-export async function syncBundledHandoffSkill(enabled, { pluginRoot = DEFAULT_PLUGIN_ROOT, allowSourceDir = false } = {}) {
-  if (!pluginRoot) return { changed: false, skipped: 'no-root' };
-  if (!allowSourceDir && existsSync(join(pluginRoot, '.git'))) {
-    return { changed: false, skipped: 'source-repo' };
-  }
-  const dir = join(pluginRoot, 'skills', 'agy-handoff');
-  const active = join(dir, 'SKILL.md');
-  const disabled = join(dir, 'SKILL.md.disabled');
-  const hasActive = existsSync(active);
-  const hasDisabled = existsSync(disabled);
-  if (enabled === false) {
-    if (hasActive) {
-      if (hasDisabled) await rm(disabled, { force: true });
-      await rename(active, disabled);
-      return { changed: true, enabled: false };
-    }
-    return { changed: false, enabled: false, ...(hasDisabled ? {} : { skipped: 'missing' }) };
-  }
-  if (hasActive) {
-    if (hasDisabled) {
-      await rm(disabled, { force: true });
-      return { changed: true, enabled: true };
-    }
-    return { changed: false, enabled: true };
-  }
-  if (hasDisabled) {
-    await rename(disabled, active);
-    return { changed: true, enabled: true };
-  }
-  return { changed: false, enabled: true, skipped: 'missing' };
-}
 
 export function validateUsageScope(value) {
   if(!['local','account'].includes(value))throw new Error('Invalid usage scope preference');
@@ -59,6 +29,7 @@ export const CONTEXT_CHIP_MODES=['rounds','label','compact'];
 export const CACHE_CHIP_MODES=['both','tokens','hit'];
 export const STRIP_MODES=['full','minimal'];
 export const BAR_PLACEMENTS=['inline','footer','topbar'];
+export const QUOTA_MOUNTS=['bar','left'];
 export const BAR_VISUAL_STYLES=['pill','classic'];
 export function validateBarPlacement(value) {
   if(!BAR_PLACEMENTS.includes(value))throw new Error('Invalid bar placement preference');
@@ -66,6 +37,13 @@ export function validateBarPlacement(value) {
 }
 function storedBarPlacement(value) {
   return BAR_PLACEMENTS.includes(value)?value:undefined;
+}
+export function validateQuotaMount(value) {
+  if(!QUOTA_MOUNTS.includes(value))throw new Error('Invalid quota mount preference');
+  return value;
+}
+function storedQuotaMount(value) {
+  return QUOTA_MOUNTS.includes(value)?value:undefined;
 }
 export function validateBarVisualStyle(value) {
   if(!BAR_VISUAL_STYLES.includes(value))throw new Error('Invalid bar visual style preference');
@@ -239,6 +217,13 @@ export function validateTurnFooter(value) {
 function storedTurnFooter(value) {
   return typeof value==='boolean'?value:undefined;
 }
+export function validateBarGithub(value) {
+  if(typeof value!=='boolean')throw new Error('Invalid bar GitHub preference');
+  return value;
+}
+function storedBarGithub(value) {
+  return typeof value==='boolean'?value:undefined;
+}
 export function validateSidebarDashboard(value) {
   if(typeof value!=='boolean')throw new Error('Invalid sidebar dashboard preference');
   return value;
@@ -260,27 +245,6 @@ export function validateLiveSessions(value) {
 function storedLiveSessions(value) {
   return typeof value==='boolean'?value:undefined;
 }
-export function validateQuotaForecast(value) {
-  if(typeof value!=='boolean')throw new Error('Invalid quota forecast preference');
-  return value;
-}
-function storedQuotaForecast(value) {
-  return typeof value==='boolean'?value:undefined;
-}
-export function validateHandoff(value) {
-  if(typeof value!=='boolean')throw new Error('Invalid handoff preference');
-  return value;
-}
-function storedHandoff(value) {
-  return typeof value==='boolean'?value:undefined;
-}
-export function validateHandoffSkill(value) {
-  if(typeof value!=='boolean')throw new Error('Invalid handoff skill preference');
-  return value;
-}
-function storedHandoffSkill(value) {
-  return typeof value==='boolean'?value:undefined;
-}
 export function validateAccountSwitcher(value) {
   if(typeof value!=='boolean')throw new Error('Invalid account switcher preference');
   return value;
@@ -289,7 +253,7 @@ function storedAccountSwitcher(value) {
   return typeof value==='boolean'?value:undefined;
 }
 export function validateLanguage(value) {
-  if (value!=='en'&&value!=='zh-CN'&&value!=='zh-TW') throw new Error('Invalid language preference');
+  if (!isLanguage(value)) throw new Error('Invalid language preference');
   return value;
 }
 
@@ -385,18 +349,17 @@ export class PreferencesStore {
       const cacheChipMode=storedCacheChipMode(value.cacheChipMode);
       const stripMode=storedStripMode(value.stripMode);
       const barPlacement=storedBarPlacement(value.barPlacement);
+      const quotaMount=storedQuotaMount(value.quotaMount);
       const barVisualStyle=storedBarVisualStyle(value.barVisualStyle);
+      const barGithub=storedBarGithub(value.barGithub);
       const turnFooter=storedTurnFooter(value.turnFooter);
       const sidebarDashboard=storedSidebarDashboard(value.sidebarDashboard);
       const quotaFetch=storedQuotaFetch(value.quotaFetch);
       const liveSessions=storedLiveSessions(value.liveSessions);
-      const quotaForecast=storedQuotaForecast(value.quotaForecast);
-      const handoff=storedHandoff(value.handoff);
-      const handoffSkill=storedHandoffSkill(value.handoffSkill);
       const accountSwitcher=storedAccountSwitcher(value.accountSwitcher);
       const contextLimitTokens=storedContextLimitTokens(value.contextLimitTokens);
       const contextLimitOverrides=storedContextLimitOverrides(value.contextLimitOverrides);
-      const parsed={language:value.language===null?null:validateLanguage(value.language),languageGuideDismissed:value.languageGuideDismissed===true,usageGuideDismissed:value.usageGuideDismissed===true,speedStyle:storedSpeedStyle(value.speedStyle),quotaDisplay:storedQuotaDisplay(value.quotaDisplay),...(usageScope?{usageScope}:{}),...(typeof autoRelaunchDebug==='boolean'?{autoRelaunchDebug}:{}),...(typeof hostUiLocalization==='boolean'?{hostUiLocalization}:{}),...(typeof inlineCacheHit==='boolean'?{inlineCacheHit}:{}),...(cacheChipMode?{cacheChipMode}:{}),...(barColors?{barColors}:{}),...(themeMode?{themeMode}:{}),...(panelTheme?{panelTheme}:{}),...(panelWallpaper?{panelWallpaper}:{}),...(cacheHitTone?{cacheHitTone}:{}),...(typeof cacheHitTiers==='boolean'?{cacheHitTiers}:{}),...(barOrder?{barOrder}:{}),...(barHidden?{barHidden}:{}),...(contextChipMode?{contextChipMode}:{}),...(stripMode?{stripMode}:{}),...(barPlacement?{barPlacement}:{}),...(barVisualStyle?{barVisualStyle}:{}),...(typeof turnFooter==='boolean'?{turnFooter}:{}),...(typeof sidebarDashboard==='boolean'?{sidebarDashboard}:{}),...(typeof quotaFetch==='boolean'?{quotaFetch}:{}),...(typeof liveSessions==='boolean'?{liveSessions}:{}),...(typeof quotaForecast==='boolean'?{quotaForecast}:{}),...(typeof handoff==='boolean'?{handoff}:{}),...(typeof handoffSkill==='boolean'?{handoffSkill}:{}),...(typeof accountSwitcher==='boolean'?{accountSwitcher}:{}),...(contextLimitTokens?{contextLimitTokens}:{}),...(contextLimitOverrides?{contextLimitOverrides}:{}),revision:Number.isSafeInteger(value.revision)&&value.revision>=0?value.revision:0};
+      const parsed={language:value.language===null?null:validateLanguage(value.language),languageGuideDismissed:value.languageGuideDismissed===true,usageGuideDismissed:value.usageGuideDismissed===true,speedStyle:storedSpeedStyle(value.speedStyle),quotaDisplay:storedQuotaDisplay(value.quotaDisplay),...(usageScope?{usageScope}:{}),...(typeof autoRelaunchDebug==='boolean'?{autoRelaunchDebug}:{}),...(typeof hostUiLocalization==='boolean'?{hostUiLocalization}:{}),...(typeof inlineCacheHit==='boolean'?{inlineCacheHit}:{}),...(cacheChipMode?{cacheChipMode}:{}),...(barColors?{barColors}:{}),...(themeMode?{themeMode}:{}),...(panelTheme?{panelTheme}:{}),...(panelWallpaper?{panelWallpaper}:{}),...(cacheHitTone?{cacheHitTone}:{}),...(typeof cacheHitTiers==='boolean'?{cacheHitTiers}:{}),...(barOrder?{barOrder}:{}),...(barHidden?{barHidden}:{}),...(contextChipMode?{contextChipMode}:{}),...(stripMode?{stripMode}:{}),...(barPlacement?{barPlacement}:{}),...(quotaMount?{quotaMount}:{}),...(barVisualStyle?{barVisualStyle}:{}),...(typeof barGithub==='boolean'?{barGithub}:{}),...(typeof turnFooter==='boolean'?{turnFooter}:{}),...(typeof sidebarDashboard==='boolean'?{sidebarDashboard}:{}),...(typeof quotaFetch==='boolean'?{quotaFetch}:{}),...(typeof liveSessions==='boolean'?{liveSessions}:{}),...(typeof accountSwitcher==='boolean'?{accountSwitcher}:{}),...(contextLimitTokens?{contextLimitTokens}:{}),...(contextLimitOverrides?{contextLimitOverrides}:{}),revision:Number.isSafeInteger(value.revision)&&value.revision>=0?value.revision:0};
       this._cache={stamp,value:parsed};
       return clonePrefs(parsed);
     } catch(error) {
@@ -406,7 +369,7 @@ export class PreferencesStore {
     }
   }
   async set(input) {
-    if(!input||typeof input!=='object'||Array.isArray(input)||!Object.keys(input).length||Object.keys(input).some(key=>!['language','languageGuideDismissed','usageGuideDismissed','speedStyle','quotaDisplay','usageScope','autoRelaunchDebug','hostUiLocalization','inlineCacheHit','cacheChipMode','barColors','themeMode','panelTheme','panelWallpaper','cacheHitTone','cacheHitTiers','barOrder','barHidden','contextChipMode','stripMode','barPlacement','barVisualStyle','turnFooter','sidebarDashboard','quotaFetch','liveSessions','quotaForecast','handoff','handoffSkill','accountSwitcher','contextLimitTokens','contextLimitOverrides'].includes(key)))throw new Error('Invalid preferences request');
+    if(!input||typeof input!=='object'||Array.isArray(input)||!Object.keys(input).length||Object.keys(input).some(key=>!['language','languageGuideDismissed','usageGuideDismissed','speedStyle','quotaDisplay','usageScope','autoRelaunchDebug','hostUiLocalization','inlineCacheHit','cacheChipMode','barColors','themeMode','panelTheme','panelWallpaper','cacheHitTone','cacheHitTiers','barOrder','barHidden','contextChipMode','stripMode','barPlacement','quotaMount','barVisualStyle','barGithub','turnFooter','sidebarDashboard','quotaFetch','liveSessions','quotaForecast','handoff','handoffSkill','accountSwitcher','contextLimitTokens','contextLimitOverrides'].includes(key))||Object.keys(input).some(key=>['quotaForecast','handoff','handoffSkill'].includes(key)))throw new Error('Invalid preferences request');
     if(Object.hasOwn(input,'language'))validateLanguage(input.language);
     if(Object.hasOwn(input,'speedStyle'))validateSpeedStyle(input.speedStyle);
     if(Object.hasOwn(input,'quotaDisplay'))validateQuotaDisplay(input.quotaDisplay);
@@ -426,14 +389,13 @@ export class PreferencesStore {
     if(Object.hasOwn(input,'contextChipMode'))validateContextChipMode(input.contextChipMode);
     if(Object.hasOwn(input,'stripMode'))validateStripMode(input.stripMode);
     if(Object.hasOwn(input,'barPlacement'))validateBarPlacement(input.barPlacement);
+    if(Object.hasOwn(input,'quotaMount'))validateQuotaMount(input.quotaMount);
     if(Object.hasOwn(input,'barVisualStyle'))validateBarVisualStyle(input.barVisualStyle);
+    if(Object.hasOwn(input,'barGithub'))validateBarGithub(input.barGithub);
     if(Object.hasOwn(input,'turnFooter'))validateTurnFooter(input.turnFooter);
     if(Object.hasOwn(input,'sidebarDashboard'))validateSidebarDashboard(input.sidebarDashboard);
     if(Object.hasOwn(input,'quotaFetch'))validateQuotaFetch(input.quotaFetch);
     if(Object.hasOwn(input,'liveSessions'))validateLiveSessions(input.liveSessions);
-    if(Object.hasOwn(input,'quotaForecast'))validateQuotaForecast(input.quotaForecast);
-    if(Object.hasOwn(input,'handoff'))validateHandoff(input.handoff);
-    if(Object.hasOwn(input,'handoffSkill'))validateHandoffSkill(input.handoffSkill);
     if(Object.hasOwn(input,'accountSwitcher'))validateAccountSwitcher(input.accountSwitcher);
     const validatedContextLimit=Object.hasOwn(input,'contextLimitTokens')?validateContextLimitTokens(input.contextLimitTokens):undefined;
     const validatedContextOverrides=Object.hasOwn(input,'contextLimitOverrides')?validateContextLimitOverrides(input.contextLimitOverrides):undefined;
@@ -441,8 +403,8 @@ export class PreferencesStore {
     if(Object.hasOwn(input,'usageGuideDismissed')&&input.usageGuideDismissed!==true)throw new Error('Invalid usage guide preference');
     const operation=this.queue.then(async()=>{
       await mkdir(dirname(this.file),{recursive:true});
-      let prior=0,previous={language:null,languageGuideDismissed:false,usageGuideDismissed:false,speedStyle:null,quotaDisplay:null,usageScope:undefined,autoRelaunchDebug:undefined,hostUiLocalization:undefined,inlineCacheHit:undefined,cacheChipMode:undefined,barColors:undefined,themeMode:undefined,panelTheme:undefined,panelWallpaper:undefined,cacheHitTone:undefined,cacheHitTiers:undefined,barOrder:undefined,barHidden:undefined,contextChipMode:undefined,stripMode:undefined,barPlacement:undefined,barVisualStyle:undefined,turnFooter:undefined,sidebarDashboard:undefined,quotaFetch:undefined,liveSessions:undefined,quotaForecast:undefined,handoff:undefined,handoffSkill:undefined,accountSwitcher:undefined,contextLimitTokens:undefined,contextLimitOverrides:undefined};
-      try {const value=JSON.parse((await readFile(this.file,'utf8')).replace(/^\uFEFF/,''));if(Number.isSafeInteger(value.revision))prior=value.revision;previous={language:['en','zh-CN','zh-TW'].includes(value.language)?value.language:null,languageGuideDismissed:value.languageGuideDismissed===true,usageGuideDismissed:value.usageGuideDismissed===true,speedStyle:storedSpeedStyle(value.speedStyle),quotaDisplay:storedQuotaDisplay(value.quotaDisplay),usageScope:storedUsageScope(value.usageScope),autoRelaunchDebug:storedAutoRelaunchDebug(value.autoRelaunchDebug),hostUiLocalization:storedHostUiLocalization(value.hostUiLocalization),inlineCacheHit:storedInlineCacheHit(value.inlineCacheHit),cacheChipMode:storedCacheChipMode(value.cacheChipMode),barColors:storedBarColors(value.barColors),themeMode:storedThemeMode(value.themeMode),panelTheme:storedPanelTheme(value.panelTheme),panelWallpaper:storedPanelWallpaper(value.panelWallpaper),cacheHitTone:storedCacheHitTone(value.cacheHitTone),cacheHitTiers:storedCacheHitTiers(value.cacheHitTiers),barOrder:storedBarOrder(value.barOrder),barHidden:storedBarHidden(value.barHidden),contextChipMode:storedContextChipMode(value.contextChipMode),stripMode:storedStripMode(value.stripMode),barPlacement:storedBarPlacement(value.barPlacement),barVisualStyle:storedBarVisualStyle(value.barVisualStyle),turnFooter:storedTurnFooter(value.turnFooter),sidebarDashboard:storedSidebarDashboard(value.sidebarDashboard),quotaFetch:storedQuotaFetch(value.quotaFetch),liveSessions:storedLiveSessions(value.liveSessions),quotaForecast:storedQuotaForecast(value.quotaForecast),handoff:storedHandoff(value.handoff),handoffSkill:storedHandoffSkill(value.handoffSkill),accountSwitcher:storedAccountSwitcher(value.accountSwitcher),contextLimitTokens:storedContextLimitTokens(value.contextLimitTokens),contextLimitOverrides:storedContextLimitOverrides(value.contextLimitOverrides)};}catch{}
+      let prior=0,previous={language:null,languageGuideDismissed:false,usageGuideDismissed:false,speedStyle:null,quotaDisplay:null,usageScope:undefined,autoRelaunchDebug:undefined,hostUiLocalization:undefined,inlineCacheHit:undefined,cacheChipMode:undefined,barColors:undefined,themeMode:undefined,panelTheme:undefined,panelWallpaper:undefined,cacheHitTone:undefined,cacheHitTiers:undefined,barOrder:undefined,barHidden:undefined,contextChipMode:undefined,stripMode:undefined,barPlacement:undefined,quotaMount:undefined,barVisualStyle:undefined,barGithub:undefined,turnFooter:undefined,sidebarDashboard:undefined,quotaFetch:undefined,liveSessions:undefined,accountSwitcher:undefined,contextLimitTokens:undefined,contextLimitOverrides:undefined};
+      try {const value=JSON.parse((await readFile(this.file,'utf8')).replace(/^\uFEFF/,''));if(Number.isSafeInteger(value.revision))prior=value.revision;previous={language:isLanguage(value.language)?value.language:null,languageGuideDismissed:value.languageGuideDismissed===true,usageGuideDismissed:value.usageGuideDismissed===true,speedStyle:storedSpeedStyle(value.speedStyle),quotaDisplay:storedQuotaDisplay(value.quotaDisplay),usageScope:storedUsageScope(value.usageScope),autoRelaunchDebug:storedAutoRelaunchDebug(value.autoRelaunchDebug),hostUiLocalization:storedHostUiLocalization(value.hostUiLocalization),inlineCacheHit:storedInlineCacheHit(value.inlineCacheHit),cacheChipMode:storedCacheChipMode(value.cacheChipMode),barColors:storedBarColors(value.barColors),themeMode:storedThemeMode(value.themeMode),panelTheme:storedPanelTheme(value.panelTheme),panelWallpaper:storedPanelWallpaper(value.panelWallpaper),cacheHitTone:storedCacheHitTone(value.cacheHitTone),cacheHitTiers:storedCacheHitTiers(value.cacheHitTiers),barOrder:storedBarOrder(value.barOrder),barHidden:storedBarHidden(value.barHidden),contextChipMode:storedContextChipMode(value.contextChipMode),stripMode:storedStripMode(value.stripMode),barPlacement:storedBarPlacement(value.barPlacement),quotaMount:storedQuotaMount(value.quotaMount),barVisualStyle:storedBarVisualStyle(value.barVisualStyle),barGithub:storedBarGithub(value.barGithub),turnFooter:storedTurnFooter(value.turnFooter),sidebarDashboard:storedSidebarDashboard(value.sidebarDashboard),quotaFetch:storedQuotaFetch(value.quotaFetch),liveSessions:storedLiveSessions(value.liveSessions),accountSwitcher:storedAccountSwitcher(value.accountSwitcher),contextLimitTokens:storedContextLimitTokens(value.contextLimitTokens),contextLimitOverrides:storedContextLimitOverrides(value.contextLimitOverrides)};}catch{}
       const language=Object.hasOwn(input,'language')?input.language:previous.language;
       const languageGuideDismissed=previous.languageGuideDismissed||Object.hasOwn(input,'language')||input.languageGuideDismissed===true;
       const usageGuideDismissed=previous.usageGuideDismissed||input.usageGuideDismissed===true;
@@ -464,19 +426,18 @@ export class PreferencesStore {
       const contextChipMode=Object.hasOwn(input,'contextChipMode')?validateContextChipMode(input.contextChipMode):previous.contextChipMode;
       const stripMode=Object.hasOwn(input,'stripMode')?input.stripMode:previous.stripMode;
       const barPlacement=Object.hasOwn(input,'barPlacement')?input.barPlacement:previous.barPlacement;
+      const quotaMount=Object.hasOwn(input,'quotaMount')?input.quotaMount:previous.quotaMount;
       const barVisualStyle=Object.hasOwn(input,'barVisualStyle')?input.barVisualStyle:previous.barVisualStyle;
+      const barGithub=Object.hasOwn(input,'barGithub')?input.barGithub:previous.barGithub;
       const turnFooter=Object.hasOwn(input,'turnFooter')?input.turnFooter:previous.turnFooter;
       const sidebarDashboard=Object.hasOwn(input,'sidebarDashboard')?input.sidebarDashboard:previous.sidebarDashboard;
       const quotaFetch=Object.hasOwn(input,'quotaFetch')?input.quotaFetch:previous.quotaFetch;
       const liveSessions=Object.hasOwn(input,'liveSessions')?input.liveSessions:previous.liveSessions;
-      const quotaForecast=Object.hasOwn(input,'quotaForecast')?input.quotaForecast:previous.quotaForecast;
-      const handoff=Object.hasOwn(input,'handoff')?input.handoff:previous.handoff;
-      const handoffSkill=Object.hasOwn(input,'handoffSkill')?input.handoffSkill:previous.handoffSkill;
       const accountSwitcher=Object.hasOwn(input,'accountSwitcher')?input.accountSwitcher:previous.accountSwitcher;
       const contextLimitTokens=Object.hasOwn(input,'contextLimitTokens')?(validatedContextLimit??undefined):previous.contextLimitTokens;
       const contextLimitOverrides=Object.hasOwn(input,'contextLimitOverrides')?(validatedContextOverrides??undefined):previous.contextLimitOverrides;
       const revision=Math.max(Date.now(),prior+1);
-      const extra={...(usageScope?{usageScope}:{}),...(typeof autoRelaunchDebug==='boolean'?{autoRelaunchDebug}:{}),...(typeof hostUiLocalization==='boolean'?{hostUiLocalization}:{}),...(typeof inlineCacheHit==='boolean'?{inlineCacheHit}:{}),...(cacheChipMode?{cacheChipMode}:{}),...(barColors?{barColors}:{}),...(themeMode?{themeMode}:{}),...(panelTheme?{panelTheme}:{}),...(panelWallpaper?{panelWallpaper}:{}),...(cacheHitTone?{cacheHitTone}:{}),...(typeof cacheHitTiers==='boolean'?{cacheHitTiers}:{}),...(barOrder?{barOrder}:{}),...(barHidden?{barHidden}:{}),...(contextChipMode?{contextChipMode}:{}),...(stripMode?{stripMode}:{}),...(barPlacement?{barPlacement}:{}),...(barVisualStyle?{barVisualStyle}:{}),...(typeof turnFooter==='boolean'?{turnFooter}:{}),...(typeof sidebarDashboard==='boolean'?{sidebarDashboard}:{}),...(typeof quotaFetch==='boolean'?{quotaFetch}:{}),...(typeof liveSessions==='boolean'?{liveSessions}:{}),...(typeof quotaForecast==='boolean'?{quotaForecast}:{}),...(typeof handoff==='boolean'?{handoff}:{}),...(typeof handoffSkill==='boolean'?{handoffSkill}:{}),...(typeof accountSwitcher==='boolean'?{accountSwitcher}:{}),...(contextLimitTokens?{contextLimitTokens}:{}),...(contextLimitOverrides?{contextLimitOverrides}:{})};
+      const extra={...(usageScope?{usageScope}:{}),...(typeof autoRelaunchDebug==='boolean'?{autoRelaunchDebug}:{}),...(typeof hostUiLocalization==='boolean'?{hostUiLocalization}:{}),...(typeof inlineCacheHit==='boolean'?{inlineCacheHit}:{}),...(cacheChipMode?{cacheChipMode}:{}),...(barColors?{barColors}:{}),...(themeMode?{themeMode}:{}),...(panelTheme?{panelTheme}:{}),...(panelWallpaper?{panelWallpaper}:{}),...(cacheHitTone?{cacheHitTone}:{}),...(typeof cacheHitTiers==='boolean'?{cacheHitTiers}:{}),...(barOrder?{barOrder}:{}),...(barHidden?{barHidden}:{}),...(contextChipMode?{contextChipMode}:{}),...(stripMode?{stripMode}:{}),...(barPlacement?{barPlacement}:{}),...(quotaMount?{quotaMount}:{}),...(barVisualStyle?{barVisualStyle}:{}),...(typeof barGithub==='boolean'?{barGithub}:{}),...(typeof turnFooter==='boolean'?{turnFooter}:{}),...(typeof sidebarDashboard==='boolean'?{sidebarDashboard}:{}),...(typeof quotaFetch==='boolean'?{quotaFetch}:{}),...(typeof liveSessions==='boolean'?{liveSessions}:{}),...(typeof accountSwitcher==='boolean'?{accountSwitcher}:{}),...(contextLimitTokens?{contextLimitTokens}:{}),...(contextLimitOverrides?{contextLimitOverrides}:{})};
       const temporary=this.file+'.'+process.pid+'.'+randomUUID()+'.tmp';
       try {
         const handle=await open(temporary,'wx',0o600);
@@ -485,9 +446,6 @@ export class PreferencesStore {
         await rename(temporary,this.file);
         this._cache=null;
       } finally {await rm(temporary,{force:true});}
-      if(Object.hasOwn(input,'handoffSkill')){
-        try {await syncBundledHandoffSkill(handoffSkill===true,{pluginRoot:this.pluginRoot,allowSourceDir:this.allowSourceDir});}catch{}
-      }
       return {language,languageGuideDismissed,usageGuideDismissed,speedStyle,quotaDisplay,...extra,revision};
     });
     this.queue=operation.catch(()=>{});
@@ -495,9 +453,5 @@ export class PreferencesStore {
   }
   async snapshot() {
     try {return await this.get();}catch{return {error:'Language preference could not be read'};}
-  }
-  async syncBundledHandoffSkill() {
-    const current=await this.get();
-    return syncBundledHandoffSkill(current.handoffSkill===true,{pluginRoot:this.pluginRoot,allowSourceDir:this.allowSourceDir});
   }
 }

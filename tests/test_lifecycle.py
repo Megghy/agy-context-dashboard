@@ -123,7 +123,25 @@ class LifecycleTests(unittest.TestCase):
             self.assertIn('antigrative-dashboard/LICENSE', names)
             self.assertFalse(any(name.endswith(('.log', '.asar', '.pyc')) for name in names))
             self.assertFalse(any('/.git/' in name or '/__pycache__/' in name for name in names))
+            self.assertFalse(any('/docs/assets/' in name for name in names))
+            self.assertIn('antigrative-dashboard/docs/UPDATES.md', names)
         self.assertTrue(output.with_suffix('.zip.sha256').exists())
+
+    def test_release_package_remains_acceptable_to_legacy_updaters(self):
+        output = self.home / 'legacy-compatible-release.zip'
+        manager.package(output)
+        legacy_required = ('plugin.json', 'compat/inline-widget.cjs', 'compat/runtime-ui.mjs',
+                           'compat/i18n.cjs', 'compat/theme.cjs', 'compat/launch-config.mjs',
+                           'compat/launch_config.py', 'sidecars/panel/main.mjs',
+                           'sidecars/panel/metrics.mjs', 'sidecars/panel/history.mjs', 'assets/logo.svg',
+                           'skills/agy-handoff/SKILL.md', 'skills/agy-dashboard-help/SKILL.md')
+        source_shim = manager.SOURCE / 'skills/agy-handoff/SKILL.md'
+        expected_shim = source_shim.read_bytes() if source_shim.is_file() else b''
+        with zipfile.ZipFile(output) as bundle:
+            names = set(bundle.namelist())
+            for name in legacy_required:
+                self.assertIn('antigrative-dashboard/' + name, names)
+            self.assertEqual(bundle.read('antigrative-dashboard/skills/agy-handoff/SKILL.md'), expected_shim)
 
     def test_history_and_sdk_records_are_excluded_even_if_inside_source(self):
         source = self.home / 'fixture-source'
@@ -137,7 +155,8 @@ class LifecycleTests(unittest.TestCase):
         with patch.multiple(manager, SOURCE=source, DIST_FILES=('plugin.json', 'sidecars')):
             manager.package(output)
         with zipfile.ZipFile(output) as bundle:
-            self.assertEqual(set(bundle.namelist()), {'antigrative-dashboard/plugin.json', 'antigrative-dashboard/sidecars/panel/main.mjs'})
+            self.assertEqual(set(bundle.namelist()), {'antigrative-dashboard/plugin.json', 'antigrative-dashboard/sidecars/panel/main.mjs',
+                                                     'antigrative-dashboard/skills/agy-handoff/SKILL.md'})
 
     def test_desktop_install_keeps_cli_decoupled_and_syncs_when_with_cli_is_requested(self):
         cli_mod = manager.cli_lifecycle()
@@ -429,19 +448,6 @@ class LifecycleTests(unittest.TestCase):
                 fn()
         self.assertEqual((late_checkout / 'local-edit.txt').read_text(encoding='utf-8'), 'preserve deep edit')
 
-    def test_install_disables_bundled_handoff_skill_by_default_and_respects_opt_in(self):
-        manager.install(panel_only=True)
-        skill_dir = self.plugin / 'skills' / 'agy-handoff'
-        self.assertFalse((skill_dir / 'SKILL.md').exists())
-        self.assertTrue((skill_dir / 'SKILL.md.disabled').is_file())
-
-        prefs = self.settings.parent / 'preferences.json'
-        prefs.parent.mkdir(parents=True, exist_ok=True)
-        prefs.write_text(json.dumps({'handoffSkill': True}), encoding='utf-8')
-        manager.install(panel_only=True)
-        self.assertTrue((skill_dir / 'SKILL.md').is_file())
-        self.assertFalse((skill_dir / 'SKILL.md.disabled').exists())
-
     def test_install_ships_help_skill_enabled_with_references(self):
         manager.install(panel_only=True)
         skill_dir = self.plugin / 'skills' / 'agy-dashboard-help'
@@ -450,5 +456,35 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue((self.plugin / 'compat' / 'dashboard-cli.mjs').is_file())
         for name in re.findall(r'`(references/[\w-]+\.md)`', skill):
             self.assertTrue((skill_dir / name).is_file(), name)
+
+    def test_install_prunes_stale_runtime_files_while_preserving_private_data(self):
+        manager.install(panel_only=True)
+        stale_skill_dir = self.plugin / 'skills' / 'agy-sidebar-grouping'
+        stale_handoff_dir = self.plugin / 'skills' / 'agy-handoff'
+        stale_skill_dir.mkdir(parents=True)
+        stale_handoff_dir.mkdir(parents=True)
+        (stale_skill_dir / 'SKILL.md').write_text('stale skill', encoding='utf-8')
+        (stale_handoff_dir / 'SKILL.md.disabled').write_text('stale disabled skill', encoding='utf-8')
+        stale_panel_file = self.plugin / 'sidecars' / 'panel' / 'handoff.mjs'
+        stale_compat_file = self.plugin / 'compat' / 'sidebar-widget.cjs'
+        stale_panel_file.write_text('// stale', encoding='utf-8')
+        stale_compat_file.write_text('// stale', encoding='utf-8')
+        private_history = self.plugin / 'sidecars' / 'panel' / 'data' / 'history-v1' / 'acct' / 'conv.json'
+        private_usage = self.plugin / 'sidecars' / 'panel' / 'usage-v1' / 'cache.json'
+        runtime_log = self.plugin / 'sidecars' / 'panel' / 'runtime.log'
+        manager.atomic_json(private_history, {'kept': True})
+        manager.atomic_json(private_usage, {'kept': True})
+        runtime_log.write_text('log line\n', encoding='utf-8')
+
+        manager.install(panel_only=True)
+
+        self.assertFalse(stale_skill_dir.exists())
+        self.assertFalse(stale_handoff_dir.exists())
+        self.assertFalse(stale_panel_file.exists())
+        self.assertFalse(stale_compat_file.exists())
+        self.assertTrue((self.plugin / 'skills' / 'agy-dashboard-help' / 'SKILL.md').is_file())
+        self.assertEqual(manager.json_read(private_history), {'kept': True})
+        self.assertEqual(manager.json_read(private_usage), {'kept': True})
+        self.assertEqual(runtime_log.read_text(encoding='utf-8'), 'log line\n')
 
 if __name__ == '__main__': unittest.main()

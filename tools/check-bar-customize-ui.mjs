@@ -87,9 +87,16 @@ try {
 
   const chipOrder = () => s.locator('.bar > [data-card]').evaluateAll(els => els.map(e => e.dataset.card));
   const visibleChips = () => s.locator('.bar > [data-card]').evaluateAll(els => els.filter(e => !e.hidden).map(e => e.dataset.card));
+  const waitForPref = async (key, value) => {
+    for (let i = 0; i < 80 && prefs[key] !== value; i++) await page.waitForTimeout(25);
+    assert.equal(prefs[key], value, `preference ${key} should become ${JSON.stringify(value)}`);
+  };
 
   assert.deepEqual(await chipOrder(), ['speed', 'cache', 'quota', 'context']);
   assert.deepEqual(await visibleChips(), ['speed', 'cache', 'quota', 'context']);
+  assert.equal(await s.getAttribute('data-quota-left'), null, 'quota ring stays in the right-side bar by default');
+  assert.equal(await page.locator('[data-ag-pulse-quota-left]').count(), 0, 'default mount does not create the left quota host');
+  assert.equal(await s.locator('.bar > [data-card=quota]').isVisible(), true, 'default quota chip remains visible in the bar');
   assert.equal(await s.locator('#context-rounds').isVisible(), true);
   assert.equal(await s.locator('[data-card=context] .context-label').isVisible(), false);
 
@@ -117,9 +124,9 @@ try {
     return bar && getComputedStyle(bar).backgroundColor === 'rgba(0, 0, 0, 0)';
   });
 
-  // Open Context card: verify pill stays softly revealed while an inline card is expanded, and first-run tip jumps to Settings
+  // Open Context card: verify pill stays softly revealed while an inline card is expanded, and no migration banner exists
   await s.locator('[data-card=context]').click();
-  await s.locator('#pill-style-tip').waitFor({ state: 'visible' });
+  assert.equal(await s.locator('#pill-style-tip').count(), 0, 'the pill-style migration banner is removed');
   await page.mouse.move(4, 4);
   const expandedBar = await s.locator('.bar').evaluate(el => {
     const cs = getComputedStyle(el);
@@ -128,24 +135,28 @@ try {
   assert.notEqual(expandedBar.bg, 'rgba(0, 0, 0, 0)');
   assert.equal(expandedBar.borderTop, '0px');
   assert.equal(expandedBar.shadow, 'none');
-  if (!(await s.locator('#pill-style-tip-btn').isVisible())) {
-    await s.locator('[data-card=context]').click();
-    await s.locator('#pill-style-tip-btn').waitFor({ state: 'visible' });
+  const contextCardBox = await s.locator('#context-card:not([hidden])').boundingBox();
+  if (contextCardBox) await page.mouse.move(contextCardBox.x + contextCardBox.width / 2, contextCardBox.y + contextCardBox.height / 2);
+  try {
+    await s.locator('#pulse-settings-toggle').click({ timeout: 8000 });
+  } catch {
+    await s.locator('#pulse-settings-toggle').evaluate(el => el.click());
   }
-  await s.locator('#pill-style-tip-btn').evaluate(el => el.click());
   await s.locator('#pulse-settings-dialog').waitFor({ state: 'visible' });
-  assert.equal(await s.locator('[data-setting-key="barVisualStyle"]').getAttribute('data-highlighted'), 'true');
-  assert.equal(await s.locator('#pill-style-tip').isVisible(), false);
-  await s.locator('#pulse-settings-close').click();
-  await s.locator('[data-card=context]').click();
-  assert.equal(await s.locator('#pill-style-tip').isVisible(), false);
-  await s.locator('#pulse-settings-toggle').click();
-  await s.locator('#pulse-settings-dialog').waitFor({ state: 'visible' });
+  assert.equal(await s.locator('[data-setting-key="barVisualStyle"]').isVisible(), true, 'Settings still exposes the bar style row');
   assert.equal(await s.locator('#pulse-settings-dialog').getAttribute('data-open'), 'true');
   assert.equal(await s.locator('#pulse-settings-dialog').getAttribute('aria-modal'), 'false');
   const box = await s.locator('#pulse-settings-dialog').boundingBox();
   const barBox = await s.locator('.bar').boundingBox();
   assert.ok(box && barBox && box.y + box.height <= barBox.y + 1, `settings panel (${box?.y}+${box?.height}) must stay above bar (${barBox?.y}) without covering it`);
+
+  // Feature-toggle segments must highlight in the theme accent with a contrast-safe foreground.
+  const segProbe = await s.locator('.language-button[aria-pressed="true"]').first().evaluate(el => {
+    const cs = getComputedStyle(el);
+    return { bg: cs.backgroundColor, fg: cs.color, label: (el.textContent || '').trim() };
+  });
+  assert.equal(segProbe.bg, 'rgb(227, 231, 241)', `active segment "${segProbe.label}" must fill with the soft accent tint, got ${segProbe.bg}`);
+  assert.equal(segProbe.fg, 'rgb(49, 95, 196)', `active segment "${segProbe.label}" must use the readable deep-accent foreground, got ${segProbe.fg}`);
 
   // Verify bar stays transparent once card closes, classic stays transparent on hover, and context ring renders visibly before/during/after customization
   assert.equal(await s.getAttribute('data-visual-style'), 'pill');
@@ -236,12 +247,37 @@ try {
 
   // Test Back button returns directly from Settings to Context card, and click outside closes Settings
   await s.locator('#speed-card #pulse-settings-toggle').click();
+  assert.equal(await s.locator('[data-setting-key="quotaMount"]').isVisible(), true, 'Settings expose the quota mount choice');
+  await s.locator('[data-bar-row=quota] .bar-switch').click();
+  assert.deepEqual(await visibleChips(), ['speed', 'quota']);
+  await s.locator('[data-quota-mount-choice=left]').click();
+  await page.waitForFunction(() => {
+    const bar = document.getElementById('ag-pulse-status-bar');
+    const left = document.querySelector('[data-ag-pulse-quota-left]');
+    const quota = bar?.shadowRoot?.querySelector('.bar > [data-card="quota"]');
+    return bar?.dataset.quotaLeft === 'true' && left && !left.hidden && quota && getComputedStyle(quota).display === 'none';
+  });
+  await waitForPref('quotaMount', 'left');
+
   await s.locator('#bar-customize-reset').click();
+  await page.waitForFunction(() => {
+    const bar = document.getElementById('ag-pulse-status-bar');
+    const quota = bar?.shadowRoot?.querySelector('.bar > [data-card="quota"]');
+    return bar?.dataset.quotaLeft !== 'true' && !document.querySelector('[data-ag-pulse-quota-left]') && quota && getComputedStyle(quota).display !== 'none';
+  });
   assert.deepEqual(await chipOrder(), ['speed', 'cache', 'quota', 'context']);
   assert.deepEqual(await visibleChips(), ['speed', 'cache', 'quota', 'context']);
   assert.deepEqual(prefs.barColors, {});
   assert.equal(prefs.themeMode, 'auto');
   assert.equal(prefs.cacheHitTone, 'accent');
+  await waitForPref('quotaMount', 'bar');
+
+  await s.locator('[data-quota-mount-choice=left]').click();
+  await page.waitForFunction(() => {
+    const bar = document.getElementById('ag-pulse-status-bar');
+    const left = document.querySelector('[data-ag-pulse-quota-left]');
+    return bar?.dataset.quotaLeft === 'true' && left && !left.hidden;
+  });
   assert.match(await s.locator('#context-ring').evaluate(el => getComputedStyle(el).backgroundImage), /^conic-gradient\(/);
   await page.waitForTimeout(280);
   await s.locator('#pulse-settings-back').click();
@@ -250,7 +286,7 @@ try {
   assert.equal(await s.locator('#pulse-settings-dialog').isVisible(), false);
 
   // Verify quota ring card does not render a duplicate Settings button when context is visible
-  await s.locator('[data-card=quota]').click();
+  await page.locator('[data-ag-pulse-quota-left] [data-card=quota]').click();
   await s.locator('#quota-card').waitFor({ state: 'visible' });
   assert.equal(await s.locator('#quota-card #quota-settings-toggle').count(), 0);
   assert.equal(await s.locator('#quota-card #pulse-settings-toggle').count(), 0);
@@ -310,7 +346,7 @@ try {
   assert.equal(await page.evaluate(() => document.getElementById('ag-pulse-status-bar')?.parentElement?.className), 'actions');
 
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ barCustomizeUi: true, reorder: true, labelModes: true, keepOneGuard: true, footerMigration: true, reset: true, cacheHitQuickSync: true, nativeTopbarMount: true, pageErrors: [] }));
+  console.log(JSON.stringify({ barCustomizeUi: true, reorder: true, labelModes: true, keepOneGuard: true, footerMigration: true, reset: true, quotaMountToggle: true, cacheHitQuickSync: true, nativeTopbarMount: true, pageErrors: [] }));
 } finally {
   await browser.close();
   server.closeAllConnections?.();

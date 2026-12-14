@@ -43,7 +43,7 @@ test('an Argon-only payload has one weekly row, including actual zero and unknow
 
 test('disabled Argon remains separate and unavailable rather than showing a spendable balance',()=>{
  const input=payload();input.quota[argonId]={remaining_fraction:1,disabled:true,reset_in_seconds:3600};
- for(const [language,label]of [['en','Unavailable'],['zh-CN','不可用'],['zh-TW','無法使用']]){
+ for(const [language,label]of [['en','Unavailable'],['zh-CN','不可用'],['zh-TW','無法使用'],['tr','Kullanılamıyor']]){
   const row=plain(input,{language}).split('\n')[1];assert.ok(row.includes(label));
   assert.doesNotMatch(row,/100%|5h|↻/);
  }
@@ -94,7 +94,7 @@ test('Argon progress retains quota thresholds and all output stays inside narrow
   const row=render(normalize(input),{width:120,color:true,now}).split('\n')[1];
   assert.ok(row.includes(`\x1b[1;${code}m`));assert.doesNotMatch(row,/5h/);
  }
- for(const language of ['en','zh-CN','zh-TW'])for(const width of [1,2,8,16,25,32,40,55,80,100,120,500]){
+ for(const language of ['en','zh-CN','zh-TW','tr'])for(const width of [1,2,8,16,25,32,40,55,80,100,120,500]){
   const metrics=normalize(payload()),colored=render(metrics,{width,language,details:true,now});
   assert.equal(strip(colored),render(metrics,{width,language,details:true,now,color:false}));
   assert.equal(colored.split('\n').length,5);

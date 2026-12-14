@@ -121,8 +121,10 @@ try {
         }
       };
       const chooseLanguage=async language=>{
-        if(inline){await scope.locator('[data-card=context]').click();await scope.locator(`[data-language-choice="${language}"]`).click();}
-        else {await scope.locator('#language-toggle').click();await page.locator(`[data-language-menu] [data-language="${language}"]`).click();}
+        if(inline)await scope.locator('[data-card=context]').click();
+        await scope.locator(inline?'#context-card [data-language-picker]':'[data-language-picker]').click();
+        await scope.locator(`[data-language-menu]:popover-open [data-language="${language}"]`).click();
+        await page.waitForFunction(async code=>(await (await fetch('/api/preferences')).json()).language===code,language);
         await expectText('task-subagents-label',language==='en'?'Subagents (2)':'子代理（2）');
         await openCache();
       };

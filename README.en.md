@@ -1,3 +1,13 @@
+> **Contact / 问题联系**：quynhgiap381@gmail.com ｜ **中文用户**：无需单独找中文页，访问 [**双语首页（划到下方即中文）**](README.md#readme-zh-cn) 或 [**简体中文独立页**](README.zh-CN.md)
+
+<div align="center">
+
+[![English](https://img.shields.io/badge/Language-English-2563eb?style=for-the-badge)](README.en.md)
+[![简体中文](https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-%E7%AB%8B%E5%8D%B3%E5%88%87%E6%8D%A2-ea580c?style=for-the-badge)](README.zh-CN.md)
+[![Bilingual README](https://img.shields.io/badge/README-English%20%2B%20%E4%B8%AD%E6%96%87-475569?style=for-the-badge)](README.md)
+
+</div>
+
 <div align="center">
 
 <img src="docs/assets/hero.png?v=1.0.1" width="100%" alt="Antigravity Dashboard: speed, cache, quota and context controls beside the input.">
@@ -10,18 +20,18 @@ Keep a minimal pill strip beside the input. Hover for full details, or open the 
 [![Latest Release](https://img.shields.io/github/v/release/wycocoyu/agy-context-dashboard?style=flat-square&labelColor=252936&color=91adff)](https://github.com/wycocoyu/agy-context-dashboard/releases/latest)
 [![Platforms](https://img.shields.io/badge/host-Windows%20%7C%20Linux%20%7C%20macOS-83d8b9?style=flat-square&labelColor=252936)](COMPATIBILITY.md)
 [![Antigravity 2.21.1 / 2.33.0+ – 2.38.0](https://img.shields.io/badge/Antigravity-2.21.1%20%7C%202.33.0%2B%E2%80%932.38.0-c5a0ff?style=flat-square&labelColor=252936)](COMPATIBILITY.md)
-[![Languages](https://img.shields.io/badge/languages-English%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87%20%7C%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-f2b880?style=flat-square&labelColor=252936)](#docs)
+[![Languages](https://img.shields.io/badge/languages-12%20%7C%20English%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87%20%7C%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87%20%7C%20Fran%C3%A7ais%20%7C%20%E6%97%A5%E6%9C%AC%E8%AA%9E%20%7C%20%ED%95%9C%EA%B5%AD%EC%96%B4%20%7C%20Deutsch%20%7C%20Espa%C3%B1ol%20%7C%20%D0%A0%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9%20%7C%20Ti%E1%BA%BFng%20Vi%E1%BB%87t%20%7C%20Portugu%C3%AAs%20%7C%20T%C3%BCrk%C3%A7e-f2b880?style=flat-square&labelColor=252936)](#docs)
 [![MIT](https://img.shields.io/badge/license-MIT-d4d9e6?style=flat-square&labelColor=252936)](LICENSE)
 
-[Preview](#preview) · [Install](#install) · [IDE](#standalone-ide) · [CLI](#antigravity-cli-status-line) · [Usage](#usage--management) · [Docs](#docs) · [Acknowledgements](#host-ui-chinese-and-acknowledgements) · [FAQ](#compatibility--faq) · [中文](README.md)
+[Preview](#preview) · [Install](#install) · [IDE](#standalone-ide) · [CLI](#antigravity-cli-status-line) · [Usage](#usage--management) · [Docs](#docs) · [Acknowledgements](#host-ui-chinese-and-acknowledgements) · [FAQ](#compatibility--faq) · [**简体中文**](README.zh-CN.md)
 
 </div>
 
 > [!NOTE]
-> **Project Scope**: Focused exclusively on Antigravity (`agy`) context management—quota tracking, context composition, and `compact` / `Handoff` workflows—through policy-compliant Context Harness engineering without patching `app.asar`, rather than cosmetic skinning.
+> **Project Scope**: Focused exclusively on Antigravity (`agy`) context management—quota tracking, context composition, and `compact` workflows—through policy-compliant Context Harness engineering without patching `app.asar`, rather than cosmetic skinning.
 
 > [!TIP]
-> **3-Language UI + 1-Click Host UI Chinese**: Supports `English / 简体中文 / 繁體中文`. Click `汉` in the panel header to translate the Antigravity Desktop UI live without patching `app.asar` (turning it off restores exact English). See [CHANGELOG.md](CHANGELOG.md) for all releases.
+> **12-Language UI + 1-Click Host UI Chinese**: The language dropdown supports `English / 简体中文 / 繁體中文 / Français / 日本語 / 한국어 / Deutsch / Español / Русский / Tiếng Việt / Português (Brasil) / Türkçe`. Click `汉` in the panel header to translate the Antigravity Desktop UI live without patching `app.asar` (turning it off restores exact English). See [CHANGELOG.md](CHANGELOG.md) for all releases.
 
 ## Preview
 
@@ -43,7 +53,7 @@ Keep a minimal pill strip beside the input. Hover for full details, or open the 
 <tr><th width="50%">Speed & cache pill (explicit hit rate & quick toggle)</th><th width="50%">Split quota & 8-category context breakdown</th></tr>
 <tr>
 <td width="50%" valign="top"><img src="docs/assets/speed.png?v=1.0.1" width="100%" alt="Generation speed card: session decode, E2E speed, TTFT (P50 / Latest), peak decode"><br><img src="docs/assets/widget.png?v=1.0.1" width="100%" alt="Token usage and cache card with explicit Cache hit rate pill and inline bar toggle"></td>
-<td width="50%" valign="top"><img src="docs/assets/quota.png?v=1.0.1" width="100%" alt="Dedicated quota card: five-hour and weekly balances, countdowns and exhaustion forecast"><br><img src="docs/assets/context.png?v=1.0.1" width="100%" alt="Context window card: host 8-category composition, compaction trend, strip mode, and Settings entry"></td>
+<td width="50%" valign="top"><img src="docs/assets/quota.png?v=1.0.1" width="100%" alt="Dedicated quota card: five-hour and weekly balances, countdowns and elapsed-cycle pace markers"><br><img src="docs/assets/context.png?v=1.0.1" width="100%" alt="Context window card: host 8-category composition, compaction trend, strip mode, and Settings entry"></td>
 </tr>
 </table>
 
@@ -61,7 +71,7 @@ Keep a minimal pill strip beside the input. Hover for full details, or open the 
 
 - **Token usage & cache**: Compact total tokens and an explicit **Cache hit rate** pill, with hover breakdowns for uncached input, cache reads, output, and cache writes plus per-request logs.
 - **Real account quotas**: Reads actual account APIs for `Gemini`, `Argon` weekly, and shared `3p Claude` pools with reset timers and read-only multi-account snapshots.
-- **Context drilldown & Handoff**: 8-category host context breakdown (`Bar` / `List` / `Map` 100-cell grid), dual `20K` customization budgets, and an 80% waterline **Handoff (Beta)** trigger that launches a fresh session via native RPC.
+- **Context drilldown**: 8-category host context breakdown (`Bar` / `List` / `Map` 100-cell grid) and dual `20K` customization budgets.
 - **Subagents & Live Running Sessions**: Separate and rolled-up subagent/Swarm totals plus an auto-hiding Live Running Sessions chip with active steps and waiting blockers.
 - **Adaptive & unobtrusive**: Flexible `inline / footer / topbar` placement with borderless pill style, 4-icon narrow fallback, persistent 3-language UI, and live theme adaptation.
 - **Opt-in manual account switcher (Experimental)**: Disabled by default; when explicitly enabled, switches personal/work accounts locally via the OS keychain + `AES-256-GCM` encrypted vault with zero auto-rotation and zero outbound Google requests.
@@ -126,9 +136,25 @@ Run from the project folder (`python3` on Linux / macOS):
 | Install or update | `python manage.py install` | Deploy or update runtime, keeping settings and history (`--panel-only` for panel only) |
 | Disable / enable | `python manage.py disable` / `enable` | Hide or restore the strip on next poll without restarting the App |
 | Inspect | `python manage.py status` | Check installation, enabled state, `debugPortAvailable`, and conflict diagnostics |
+| Health diagnostics | `python manage.py doctor` | Read-only checks across runtime, installation, sidecar, files, updates, CLI and platform, each with evidence and a fix command |
 | Uninstall | `python manage.py uninstall` | Remove plugin and owned launcher, keeping saved stats and backups (`./uninstall.ps1` supported) |
 
 First install, plugin updates, and uninstall require a full App restart. Manual in-app update check: **Context details → bottom-right Check for updates** (verifies release archive & SHA-256; see [docs/UPDATES.md](docs/UPDATES.md)).
+
+### Health diagnostics (doctor)
+
+`python manage.py doctor` walks the runtime, installation, sidecar, filesystem, update, CLI and platform layers and prints one line per check with its evidence and a runnable fix command. It is read-only end to end: no user data is written, no process is started or stopped, lifecycle locks and backups are only probed non-blockingly (never deleted), only 127.0.0.1 endpoints are contacted, and the output never contains emails, credentials or conversation text.
+
+```sh
+python manage.py doctor                 # human readable, 32 checks by default
+python manage.py doctor --scope all     # add the ide/release/dev scopes, 36 checks
+python manage.py doctor --json          # one schema v1 document for scripts and reports
+python manage.py doctor --strict        # let warn rows count as a failure
+python manage.py doctor --check fs.integration-state,sidecar.http
+python manage.py doctor --output report.json --timeout 20
+```
+
+`--scope` accepts a comma-separated mix of `core,desktop,cli,update,ide,release,dev` or `all`. `--quiet` prints only fail/warn rows plus the summary, `--no-color` (or `NO_COLOR` / `TERM=dumb`) turns off ANSI colors, and `--no-logs` skips the host log readability check. Exit codes: `0` with no failures, `1` when a check fails (with `--strict`, also on warnings), `2` for an unsupported platform, a bad argument, an internal error, or an output write failure. `npm run doctor` runs the same command. A missing tool (such as `lsof` / `netstat`) is recorded as `skip` with a reason instead of a false failure, and an ambiguous multi-instance setup is refused rather than guessed. Field definitions and acceptance criteria: [docs/health-check-diagnostics-requirements.md](docs/health-check-diagnostics-requirements.md).
 
 <details>
 <summary>Remote SSH Window Support (zero-setup by default; expand for optional tunneling)</summary>
@@ -146,12 +172,12 @@ Remote SSH windows read sanitized telemetry directly via the renderer's Connect-
 For developers who separate a **personal account and a work account on the same machine**, **`agy dashboard → Settings`** includes an optional **Accounts (Local Manual Switch) `Experimental`** card at the top:
 
 1. **How to Use (Off by Default, Explicit Opt-In)**:
-   - **Turn on explicitly**: The switcher ships **Off by default** (while off, the plugin never reads the OS keychain or touches credentials). Review the linked official Google Terms on the card first, then toggle the top-right switch to **On** (you can switch it back to **Off** anytime with one click).
+   - **Turn on explicitly**: The switcher ships **Off by default** (while off, the multi-account module is never loaded—zero OS keychain reads, zero `~/.gemini` or CLI path probing, and zero multi-account quota snapshot writes). Review the linked official Google Terms on the card first, then toggle the top-right switch to **On** (switching back to **Off** immediately disposes the in-memory instance and halts all multi-account snapshot reads/writes).
    - **Collect / Add / Import accounts**: Click **Collect current** to enroll the active sign-in; click **+ Add account** to delegate sign-in to your local official `agy acp --login` CLI and paste the callback URL or code; or click **Import local** to manually preview and import a selected local credential JSON file into the encrypted vault (never auto-scans, never auto-imports, and never modifies source files or your active OS login).
    - **Manual switch & quota display**: Click **Switch** on a saved account and then **Relaunch Antigravity** to apply. Only the **currently active account** reads live `Ultra / Pro / Free` tier badges and `5h / weekly` progress bars from the local Antigravity Language Server; inactive accounts display read-only local snapshots from their last active session (or *"Switch to this account to check quota"* until used). If an older backup is flagged `Old token` or opens the sign-in screen, click **Re-auth** once; **Remove** deletes only the plugin's local copy and never signs out your OS session.
 2. **Policy Alignment & Official Google Terms**:
    - Official policy pages: [**Google Terms of Service**](https://policies.google.com/terms?hl=en) ([**中文条款**](https://policies.google.com/terms?hl=zh-CN)) · [**Google Antigravity Additional Terms of Service (Section 6)**](https://antigravity.google/terms/)
-   - Hard technical boundaries enforced in code: **(1) Off by default (Opt-in)**—the sidecar backend physically blocks all keychain access while disabled; **(2) Zero outbound Google requests**—no bundled OAuth client and zero requests to Google OAuth / Cloud Code endpoints (all sign-ins and token refreshes are performed natively by official `agy` / Antigravity Desktop); **(3) Manual single-active switching only**—zero auto-rotation on quota exhaustion or errors, and no multi-account pooling or sharing; **(4) Zero binary patching & local encryption**—never modifies `resources/app.asar`, storing backups locally with an OS-keychain-backed random key + `AES-256-GCM` (`0600`).
+   - Hard technical boundaries enforced in code: **(1) Off by default (true shutoff)**—while disabled, the sidecar does not load the account module, never touches the OS keychain or `quota-snapshots-v1.json`, and never probes local directories; **(2) Zero outbound Google requests**—no bundled OAuth client and zero requests to Google OAuth / Cloud Code endpoints (all sign-ins and token refreshes are performed natively by official `agy` / Antigravity Desktop); **(3) Manual single-active switching only**—zero auto-rotation on quota exhaustion or errors, and no multi-account pooling or sharing; **(4) Zero binary patching & local encryption**—never modifies `resources/app.asar`, storing backups locally with an OS-keychain-backed random key + `AES-256-GCM` (`0600`).
 3. **Experimental Risk & Disclaimer**:
    - This module is **Experimental** and may stop working if future Antigravity updates change OS keychain layouts (click **Re-auth** or toggle the feature **Off** if affected).
    - Users must comply with the [Google Terms of Service](https://policies.google.com/terms?hl=en) and [Google Antigravity Additional Terms of Service](https://antigravity.google/terms/) (account sharing, quota pooling, automated rotation, and unauthorized credential extraction are strictly prohibited). Enabling and using this experimental feature is entirely at your own discretion and risk; the authors and contributors assume no liability for any Antigravity access restrictions, sign-in invalidation, or compliance consequences resulting from misuse or Terms violations.

@@ -70,6 +70,56 @@ class CliLifecycleTests(unittest.TestCase):
         finally:
             terminal.close()
 
+    def test_all_languages_match_shared_registry_and_reach_installed_adapter(self):
+        registry = subprocess.run(
+            [shutil.which('node'), '-e', "process.stdout.write(JSON.stringify(require('./compat/i18n.cjs')().languages.map(x=>x.code)))"],
+            cwd=ROOT, capture_output=True, encoding='utf-8', check=True, timeout=10,
+        )
+        self.assertCountEqual(cli.LANGUAGES, json.loads(registry.stdout))
+        cli.install(ROOT, self.home, language='fr')
+        self.assertTrue((self.runtime / 'compat' / 'i18n.cjs').is_file())
+        for language in cli.LANGUAGES:
+            with self.subTest(language=language):
+                command = cli.command(shutil.which('node'), self.runtime / 'cli' / 'statusline.mjs', language)
+                result = subprocess.run(command, shell=True, input='{}', capture_output=True, encoding='utf-8', timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('--', result.stdout)
+                if language not in ('en', 'zh-CN', 'zh-TW'):
+                    self.assertNotIn('上下文', result.stdout)
+                windows = cli.command('node', 'statusline.mjs', language, platform='win32')
+                decoded = base64.b64decode(windows.split()[-1]).decode('utf-16-le')
+                self.assertIn('--language ' + language, decoded)
+        cli.uninstall(self.home)
+
+    def test_manage_language_options_share_lifecycle_choices_without_installing(self):
+        spec = importlib.util.spec_from_file_location('pulse_manage_languages', ROOT / 'manage.py')
+        manager = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(manager)
+        for language in cli.LANGUAGES:
+            for action in ('install', 'install-cli'):
+                with self.subTest(language=language, action=action), \
+                     patch.object(manager, 'cli_lifecycle', return_value=cli), \
+                     patch.object(manager, 'install') as desktop_install, \
+                     patch.object(cli, 'install') as cli_install, \
+                     patch('sys.argv', ['manage.py', action, '--language', language] + (['--with-cli'] if action == 'install' else [])):
+                    self.assertEqual(manager.main(), 0)
+                    if action == 'install':
+                        self.assertEqual(desktop_install.call_args.kwargs['language'], language)
+                    else:
+                        self.assertEqual(cli_install.call_args.args[3], language)
+        for language in ('zh', 'fr-FR', 'pt', 'TR', '__proto__', '', '../fr'):
+            with self.subTest(invalid=language):
+                with self.assertRaises(RuntimeError):
+                    cli.command('node', 'statusline.mjs', language)
+                with patch.object(manager, 'cli_lifecycle', return_value=cli), \
+                     patch.object(cli, 'install') as install, \
+                     patch('sys.stderr', io.StringIO()), \
+                     patch('sys.argv', ['manage.py', 'install-cli', '--language', language]), \
+                     self.assertRaises(SystemExit) as caught:
+                    manager.main()
+                self.assertEqual(caught.exception.code, 2)
+                install.assert_not_called()
+
     def test_traditional_language_runs_through_installed_shell_command(self):
         cli.install(ROOT, self.home, language='zh-TW')
         command = cli.read(self.settings)['statusLine']['command']
@@ -203,6 +253,16 @@ class CliLifecycleTests(unittest.TestCase):
         self.assertTrue(reported['stale'])
         self.assertIsNone(reported['version'])
         self.assertEqual(reported['sourceVersion'], expected)
+
+    def test_command_forwards_reset_time_only_when_exact(self):
+        self.assertEqual(
+            cli.command('/node', '/home/user/test.mjs', None, 'darwin', reset_time='exact'),
+            "/node /home/user/test.mjs --reset-time exact",
+        )
+        self.assertNotIn('--reset-time', cli.command('/node', '/home/user/test.mjs', None, 'darwin', reset_time='countdown'))
+        self.assertNotIn('--reset-time', cli.command('/node', '/home/user/test.mjs', None, 'darwin'))
+        with self.assertRaises(RuntimeError):
+            cli.command('/node', '/home/user/test.mjs', None, 'darwin', reset_time='soon')
 
     def test_install_and_command_forward_hide_claude_and_show_model_flags(self):
         self.assertEqual(

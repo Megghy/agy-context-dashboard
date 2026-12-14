@@ -1,4 +1,4 @@
-import { compact, percentage, countdown, quotaGroupForModel } from './metrics.mjs';
+import { compact, percentage, countdown, resetClock, quotaGroupForModel } from './metrics.mjs';
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const clusters = text => [...segmenter.segment(text)].map(item => item.segment);
@@ -24,7 +24,7 @@ export function truncate(text, width) {
   return result + (width > 0 ? '…' : '');
 }
 
-const labels = {
+export const labels = {
   en: { context: 'Context', shortContext: 'Ctx', cache: 'Cache', read: 'read', capacity: 'Capacity', created: 'Cache write', input: 'Input', output: 'Output',
     left: 'left', reset: 'reset', quota: 'Quota', week: 'week', disabled: 'Unavailable', unknown: 'Unknown', idle: 'Ready', thinking: 'Thinking',
     working: 'Working', tool_use: 'Tool', initializing: 'Starting', subagents: 'Subagents' },
@@ -34,10 +34,37 @@ const labels = {
   'zh-TW': { context: '上下文', shortContext: '上下文', cache: '快取', read: '讀取', capacity: '容量', created: '快取寫入', input: '輸入', output: '輸出',
     left: '剩餘', reset: '重設', quota: '配額', week: '週', disabled: '無法使用', unknown: '未知', idle: '就緒', thinking: '思考中',
     working: '生成中', tool_use: '工具', initializing: '啟動中', subagents: '子代理' },
+  fr: { context: 'Contexte', shortContext: 'Ctx', cache: 'Cache', read: 'lus', capacity: 'Capacité', created: 'Écriture en cache', input: 'Entrée', output: 'Sortie',
+    left: 'restant', reset: 'réinitialisation', quota: 'Quota', week: 'semaine', disabled: 'Indisponible', unknown: 'Inconnu', idle: 'Prêt', thinking: 'Réflexion',
+    working: 'En cours', tool_use: 'Outil', initializing: 'Démarrage', subagents: 'Sous-agents' },
+  ja: { context: 'コンテキスト', shortContext: '文脈', cache: 'キャッシュ', read: '読込', capacity: '容量', created: 'キャッシュ書込', input: '入力', output: '出力',
+    left: '残り', reset: 'リセット', quota: '割り当て', week: '週', disabled: '利用不可', unknown: '不明', idle: '準備完了', thinking: '思考中',
+    working: '生成中', tool_use: 'ツール', initializing: '起動中', subagents: 'サブエージェント' },
+  ko: { context: '컨텍스트', shortContext: '문맥', cache: '캐시', read: '읽기', capacity: '용량', created: '캐시 쓰기', input: '입력', output: '출력',
+    left: '남음', reset: '초기화', quota: '할당량', week: '주간', disabled: '사용 불가', unknown: '알 수 없음', idle: '준비됨', thinking: '생각 중',
+    working: '생성 중', tool_use: '도구', initializing: '시작 중', subagents: '하위 에이전트' },
+  de: { context: 'Kontext', shortContext: 'Ktx', cache: 'Cache', read: 'gelesen', capacity: 'Kapazität', created: 'Cache-Schreiben', input: 'Eingabe', output: 'Ausgabe',
+    left: 'übrig', reset: 'Zurücksetzung', quota: 'Kontingent', week: 'Woche', disabled: 'Nicht verfügbar', unknown: 'Unbekannt', idle: 'Bereit', thinking: 'Denkt nach',
+    working: 'In Arbeit', tool_use: 'Werkzeug', initializing: 'Startet', subagents: 'Unteragenten' },
+  es: { context: 'Contexto', shortContext: 'Ctx', cache: 'Caché', read: 'leídos', capacity: 'Capacidad', created: 'Escritura en caché', input: 'Entrada', output: 'Salida',
+    left: 'restante', reset: 'reinicio', quota: 'Cuota', week: 'semana', disabled: 'No disponible', unknown: 'Desconocido', idle: 'Listo', thinking: 'Pensando',
+    working: 'En curso', tool_use: 'Herramienta', initializing: 'Iniciando', subagents: 'Subagentes' },
+  ru: { context: 'Контекст', shortContext: 'Конт.', cache: 'Кэш', read: 'прочитано', capacity: 'Ёмкость', created: 'Запись в кэш', input: 'Ввод', output: 'Вывод',
+    left: 'осталось', reset: 'сброс', quota: 'Квота', week: 'неделя', disabled: 'Недоступно', unknown: 'Неизвестно', idle: 'Готов', thinking: 'Размышляет',
+    working: 'В работе', tool_use: 'Инструмент', initializing: 'Запуск', subagents: 'Субагенты' },
+  vi: { context: 'Ngữ cảnh', shortContext: 'Ngữ cảnh', cache: 'Bộ nhớ đệm', read: 'đã đọc', capacity: 'Dung lượng', created: 'Ghi bộ nhớ đệm', input: 'Đầu vào', output: 'Đầu ra',
+    left: 'còn lại', reset: 'đặt lại', quota: 'Hạn mức', week: 'tuần', disabled: 'Không khả dụng', unknown: 'Không rõ', idle: 'Sẵn sàng', thinking: 'Đang suy nghĩ',
+    working: 'Đang xử lý', tool_use: 'Công cụ', initializing: 'Đang khởi động', subagents: 'Tác nhân phụ' },
+  'pt-BR': { context: 'Contexto', shortContext: 'Ctx', cache: 'Cache', read: 'lidos', capacity: 'Capacidade', created: 'Gravação em cache', input: 'Entrada', output: 'Saída',
+    left: 'restante', reset: 'redefinição', quota: 'Cota', week: 'semana', disabled: 'Indisponível', unknown: 'Desconhecido', idle: 'Pronto', thinking: 'Pensando',
+    working: 'Em andamento', tool_use: 'Ferramenta', initializing: 'Iniciando', subagents: 'Subagentes' },
+  tr: { context: 'Bağlam', shortContext: 'Bğl', cache: 'Önbellek', read: 'okunan', capacity: 'Kapasite', created: 'Önbelleğe yazma', input: 'Girdi', output: 'Çıktı',
+    left: 'kalan', reset: 'sıfırlama', quota: 'Kota', week: 'hafta', disabled: 'Kullanılamıyor', unknown: 'Bilinmiyor', idle: 'Hazır', thinking: 'Düşünüyor',
+    working: 'Çalışıyor', tool_use: 'Araç', initializing: 'Başlatılıyor', subagents: 'Alt ajanlar' },
 };
 
-export function render(metrics, { language = 'en', width = metrics.width, color = true, details = false, lightBackground = false, now = Date.now(), hideClaude = false, showModel = false } = {}) {
-  const l = labels[language] || labels.en;
+export function render(metrics, { language = 'en', width = metrics.width, color = true, details = false, lightBackground = false, now = Date.now(), hideClaude = false, showModel = false, resetTime = 'countdown' } = {}) {
+  const l = Object.hasOwn(labels, language) ? labels[language] : labels.en;
   width = Math.max(1, Math.min(500, width));
   const part = (text, code = 39, bold = false, dim = false) => ({ text, code, bold, dim });
   const subtle = text => part(text, 39, false, true);
@@ -127,7 +154,7 @@ export function render(metrics, { language = 'en', width = metrics.width, color 
       row.push(part(quota.disabled ? l.disabled : percentage(quota.remaining), code, true));
       if (alert) row.push(part(' !', code, true));
       if (bars && quota.remaining !== null) row.push(subtle(' '), ...bar(quota.remaining, code, 5));
-      const reset = quota.disabled ? null : countdown(quota, now);
+      const reset = quota.disabled ? null : resetTime === 'exact' ? resetClock(quota, now) ?? countdown(quota, now) : countdown(quota, now);
       if (resets && reset !== null) row.push(subtle(`  ↻ ${reset}`));
     }
     return row;

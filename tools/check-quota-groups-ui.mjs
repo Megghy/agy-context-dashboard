@@ -9,22 +9,24 @@ import {createRequire} from 'node:module';
 import {panelPageSource,panelAppSource} from '../sidecars/panel/panel-source.mjs';
 import {trajectoryMetrics} from '../sidecars/panel/metrics.mjs';
 const repo=join(dirname(fileURLToPath(import.meta.url)),'..');
-const preview=process.argv.includes('--preview'),createTheme=createRequire(import.meta.url)('../compat/theme.cjs');
+const require=createRequire(import.meta.url);
+const preview=process.argv.includes('--preview'),createTheme=require('../compat/theme.cjs');
+const {isLanguage}=require('../compat/i18n.cjs')();
 const sources=await Promise.all(['i18n.cjs','theme.cjs','inline-widget.cjs'].map(name=>readFile(join(repo,'compat',name),'utf8')));
 const extract=s=>s.slice(s.indexOf('module.exports = ')+17).trim().replace(/;$/,'');
 const ideSurface=extract(await readFile(join(repo,'ide/surface.cjs'),'utf8'));
 const bundle=`window.__agPulseI18nFactory=(${extract(sources[0])});window.__agPulseThemeFactory=(${extract(sources[1])});(${extract(sources[2])})();`;
-let prefs={language:'en',languageGuideDismissed:true,quotaForecast:true,revision:1};
+let prefs={language:'en',languageGuideDismissed:true,revision:1};
 const quota=(id,name,value,weeklyOnly=false)=>({id,name,windows:Object.fromEntries(['5h','weekly'].map(key=>[key,weeklyOnly&&key==='5h'?{available:false}:{available:true,remaining:value,resetAt:new Date(Date.now()+(key==='weekly'?604800000:3600000)).toISOString()}]))});
-let groups,model;const reset=()=>{groups=[quota('gemini','Gemini',.8),quota('gemini-argon-wtu','Gemini 4 Argon',.2,true),quota('3p','Claude / GPT',.6)];model='Gemini 4 Argon';};reset();
-const sample=()=>({connection:'live',groups,quotaUpdatedAt:new Date().toISOString(),preferences:prefs,
+let groups,model,degradedError=null;const reset=()=>{groups=[quota('gemini','Gemini',.8),quota('gemini-argon-wtu','Gemini 4 Argon',.2,true),quota('3p','Claude / GPT',.6)];model='Gemini 4 Argon';degradedError=null;};reset();
+const sample=()=>({connection:'live',groups,quotaError:degradedError,quotaUpdatedAt:new Date().toISOString(),preferences:prefs,
  speed:trajectoryMetrics({trajectory:{cascadeId:'11111111-1111-1111-1111-111111111111',steps:[{type:'USER_INPUT'}],generatorMetadata:[{chatModel:{modelDisplayName:model,streamingDuration:'2.4s',timeToFirstToken:'.4s',usage:{messageId:'quota-preview',inputTokens:800,cacheReadTokens:200,outputTokens:100,responseOutputTokens:100,cacheWriteTokens:0,apiProvider:'API_PROVIDER_GOOGLE_GEMINI'},chatStartMetadata:{contextWindowMetadata:{estimatedTokensUsed:20000,maxContextTokens:100000}}}}]}})});
 const server=createServer(async(req,res)=>{
  const path=new URL(req.url,'http://localhost').pathname;
  if(path==='/api/metrics'||path==='/api/preferences'){
   if(path==='/api/preferences'&&req.method==='POST'){
    let body='';for await(const chunk of req){body+=chunk;if(body.length>4096){res.writeHead(413);res.end();return;}}
-   try{const value=JSON.parse(body);if(['en','zh-CN','zh-TW'].includes(value.language))prefs={...prefs,language:value.language,revision:prefs.revision+1};}catch{res.writeHead(400);res.end();return;}
+   try{const value=JSON.parse(body);if(isLanguage(value.language))prefs={...prefs,language:value.language,revision:prefs.revision+1};}catch{res.writeHead(400);res.end();return;}
   }
   res.setHeader('Content-Type','application/json');res.end(JSON.stringify(path==='/api/metrics'?sample():prefs));return;
  }
@@ -55,8 +57,39 @@ try{
   await balance.filter({hasText:'20.0%'}).waitFor();
   assert.equal(await five.isVisible(),false,'A weekly-only group has no invented five-hour card');
   assert.match(await scope.locator(mode==='panel'?'#week-quota-title':'#week-quota-title').textContent(),/Argon/);
-  assert.equal(await scope.locator(mode==='panel'?'#panel-quota-pace':'#quota-pace').isVisible(),true);
+  assert.equal(await scope.locator(mode==='panel'?'#panel-quota-pace':'#quota-pace').count(),0,'predictive pace badge must be removed outside beta');
   assert.equal(await scope.locator('#week-pace-tick').count(),0,'The time-pace tick should not exist');
+  const paceLeft=async id=>parseFloat(await scope.locator(id).evaluate(e=>e.style.left));
+  assert.equal(await scope.locator('#week-pace').isVisible(),true,'The weekly track carries an in-track cycle pace marker');
+  assert.ok(Math.abs(await paceLeft('#week-pace')-100)<1,'A just-reset weekly cycle puts the remaining-mode marker at the right edge');
+  assert.equal(await scope.locator('#week-pace').evaluate(e=>getComputedStyle(e).width),'1.5px','The pace marker is a 1.5px hairline');
+  assert.match(await scope.locator('#week-track').getAttribute('title')||'',/\d/,'The marker explains how much of the cycle has elapsed');
+  if(mode!=='ide'){
+   const countdownBefore=await scope.locator('#week-countdown').textContent();
+   assert.match(countdownBefore,/^\d+d \d+h \d+m$|^\d+h \d+m$/);
+   await scope.locator('[data-quota-reset-mode="exact"]').first().click();
+   await page.waitForFunction(()=>{const root=document.getElementById('ag-pulse-status-bar')?.shadowRoot||document;return !/\d+d \d+h/.test(root.getElementById('week-countdown')?.textContent||'');});
+   const plainExact=await scope.locator('#week-countdown').textContent();
+   assert.match(plainExact,/^\d\d.\d\d.{0,3}\d\d:\d\d$/,'Plain exact reset mode shows the bare reset moment instead of a countdown');
+   assert.doesNotMatch(plainExact,/GMT|UTC/,'Plain exact reset mode carries no zone label');
+   await scope.locator('[data-quota-reset-mode="exact-tz"]').first().click();
+   await page.waitForFunction(()=>{const root=document.getElementById('ag-pulse-status-bar')?.shadowRoot||document;return /UTC[+-]\d/.test(root.getElementById('week-countdown')?.textContent||'');});
+   const labeledExact=await scope.locator('#week-countdown').textContent();
+   assert.match(labeledExact,/UTC[+-]\d{1,2}(:\d\d)?/,'Exact+zone reset mode shows the reset moment with a UTC offset label');
+   assert.doesNotMatch(labeledExact,/GMT/,'Rendered zone labels use UTC terminology');
+   await scope.locator('[data-quota-reset-tz="Asia/Shanghai"]').first().click();
+   await page.waitForFunction(()=>{const root=document.getElementById('ag-pulse-status-bar')?.shadowRoot||document;return /UTC\+8/.test(root.getElementById('week-countdown')?.textContent||'');});
+   assert.match(await scope.locator('#week-countdown').textContent(),/UTC\+8/,'Beijing override pins exact reset times to UTC+8 regardless of system zone');
+   await scope.locator('[data-quota-reset-tz=""]').first().click();
+   await page.waitForFunction(()=>{const root=document.getElementById('ag-pulse-status-bar')?.shadowRoot||document;return !/UTC\+8/.test(root.getElementById('week-countdown')?.textContent||'')||Intl.DateTimeFormat().resolvedOptions().timeZone==='Asia/Shanghai';});
+   await scope.locator('[data-quota-reset-mode="exact"]').first().click();
+   await page.waitForFunction(()=>{const root=document.getElementById('ag-pulse-status-bar')?.shadowRoot||document;return !/UTC[+-]\d/.test(root.getElementById('week-countdown')?.textContent||'')&&!/\d+d \d+h/.test(root.getElementById('week-countdown')?.textContent||'');});
+   await scope.locator('[data-quota-bar-mode="used"]').first().click();
+   await page.waitForFunction(()=>{const root=document.getElementById('ag-pulse-status-bar')?.shadowRoot||document;return parseFloat(root.getElementById('week-pace')?.style.left)<1;});
+   await scope.locator('[data-quota-bar-mode="remaining"]').first().click();
+   await scope.locator('[data-quota-reset-mode="countdown"]').first().click();
+   await page.waitForFunction(()=>{const root=document.getElementById('ag-pulse-status-bar')?.shadowRoot||document;return /\d+d \d+h|\d+h \d+m/.test(root.getElementById('week-countdown')?.textContent||'');});
+  }
   assert.equal(await scope.locator('#five-projected-fill').count(),0,'The hatched five-hour forecast segment was removed');
   assert.equal(await scope.locator('#week-projected-fill').count(),0,'The hatched weekly forecast segment was removed');
   const [contextBg,quotaAccentBg]=await scope.evaluate(el=>{const host=el.shadowRoot||el,read=v=>{const p=document.createElement('span');p.style.color=`var(${v})`;host.append(p);const c=getComputedStyle(p).color;p.remove();return c;};return [read('--pulse-context-accent'),read('--pulse-quota-accent')];});
@@ -95,7 +128,7 @@ try{
   groups.at(-1).windows.weekly={...groups.at(-1).windows.weekly,disabled:true,remaining:1};await refresh();
   await balance.filter({hasText:'Quota unavailable'}).waitFor();
   assert.equal(await scope.locator('#week-track').getAttribute('aria-valuenow'),null);
-  assert.equal(await scope.locator(mode==='panel'?'#panel-quota-pace':'#quota-pace').isVisible(),false);
+  assert.equal(await scope.locator(mode==='panel'?'#panel-quota-pace':'#quota-pace').count(),0,'predictive pace badge must remain absent');
   assert.equal(await scope.locator('#week-projected-fill').count(),0);
   assert.equal(await scope.locator('#week-forecast').isVisible(),false);
   assert.equal(await five.isVisible(),false);
@@ -118,7 +151,9 @@ try{
    assert.match(await scope.locator('#active-group-name').textContent(),/Claude/);
    assert.equal(await scope.locator('#quota-siblings .quota-sibling').count(),2);
   }
-  results.push({mode,weeklyOnly:true,zeroDoesNotFallBack:true,sharedGeminiFallback:true,opaqueIds:true,modelSwitch:true,sameIdLabelRefresh:true,liveModelSwitchOverridesPreview:true});await page.close();
+  groups=[];degradedError='Antigravity 会话缺少账户身份，重启应用即可恢复额度显示';await refresh();
+  assert.equal(await page.locator('[data-card="quota"]').first().isVisible(),true,'A degraded session keeps the quota chip visible instead of hiding it');
+  results.push({mode,weeklyOnly:true,zeroDoesNotFallBack:true,sharedGeminiFallback:true,opaqueIds:true,modelSwitch:true,sameIdLabelRefresh:true,liveModelSwitchOverridesPreview:true,degradedKeepsChip:true});await page.close();
  }
  assert.deepEqual(errors,[]);console.log(JSON.stringify({results,pageErrors:errors}));
 }finally{await browser.close();await new Promise(resolve=>server.close(resolve));}

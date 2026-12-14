@@ -43,7 +43,7 @@ async function verifyCurrent(page,generation){
  assert.equal(await widget.locator('#context-percent').textContent(),'4%');await page.keyboard.press('Escape');
  await widget.locator('[data-card=cache]').click();await widget.locator('#cache-card').waitFor({state:'visible'});
  assert.equal(await widget.locator('#cache-detail-rate').textContent(),'75.0%');
- assert.equal(await widget.locator('#usage-open-label').textContent(),'查看用量统计');
+ assert.equal(await widget.locator('#usage-open-label').textContent(),'用量统计');
  await widget.locator('#open-usage').click();await widget.locator('#usage-dashboard').waitFor({state:'visible'});
  await page.keyboard.press('Escape');
  await page.locator('#native-send').click();assert.equal(await page.evaluate(()=>nativeClicks),1,'Native send must remain a functional control');

@@ -190,8 +190,22 @@ async function ready(frame,scope,density){
  await frame.waitForFunction(({scope,density})=>{const w=document.getElementById('ag-pulse-status-bar');return w?.dataset.layout==='ready'&&w.dataset.scope===scope&&(Array.isArray(density)?density.includes(w.dataset.density):w.dataset.density===density)&&!w.dataset.motion;},{scope,density});
  const state=await frame.evaluate(()=>{const w=document.getElementById('ag-pulse-status-bar'),r=w.getBoundingClientRect();return {scope:w.dataset.scope,density:w.dataset.density,context:w.shadowRoot.getElementById('context-percent').textContent,cache:w.shadowRoot.getElementById('cache-detail-rate').textContent,tps:w.shadowRoot.getElementById('tps').textContent,nativeTargetsSafe:[...document.querySelectorAll('.protected')].every(b=>{const q=b.getBoundingClientRect();return Math.min(r.right,q.right)-Math.max(r.left,q.left)<=1||Math.min(r.bottom,q.bottom)-Math.max(r.top,q.top)<=1;})};});
  assert.equal(state.nativeTargetsSafe,true);assert.equal(state.context,scope==='subagent'?'12%':'44%');diagnostics.push(state);
- const language=await frame.evaluate(()=>{const root=document.getElementById('ag-pulse-status-bar').shadowRoot,card=root.getElementById('context-card'),quotaCard=root.getElementById('quota-card'),row=card.querySelector('.card-language'),quota=quotaCard.querySelector('.quota-details');return {toolbarRemoved:!root.getElementById('language-toggle'),explicitChoices:!!root.getElementById('card-language-en')&&!!root.getElementById('card-language-zh'),separateQuotaCard:Boolean(quota)&&!card.contains(quota)&&Boolean(row)&&card.contains(row),guideHidden:root.getElementById('language-guide').hidden};});
- assert.deepEqual(language,{toolbarRemoved:true,explicitChoices:true,separateQuotaCard:true,guideHidden:true});
+ const language=await frame.evaluate(()=>{
+  const host=document.getElementById('ag-pulse-status-bar'),root=host.shadowRoot;
+  const card=root.getElementById('context-card'),row=card.querySelector('.card-language');
+  const quota=root.querySelector('#quota-card .quota-details'),picker=row?.querySelector('[data-language-picker]');
+  const menu=root.querySelector('[data-language-menu][popover]');
+  return {
+   toolbarRemoved:!root.querySelector('.bar [data-language-picker]'),
+   caption:picker?.querySelector('[data-language-label]')?.textContent,
+   selected:menu?.querySelector('[aria-checked="true"]')?.dataset.language,
+   choices:[...menu?.querySelectorAll('button[data-language]')||[]].map(item=>item.dataset.language).sort(),
+   separateQuotaCard:Boolean(quota)&&!card.contains(quota)&&Boolean(row),
+   guideHidden:root.getElementById('language-guide').hidden,
+  };
+ });
+ const selected=new URL(frame.url()).searchParams.get('lang')==='zh'?'zh-CN':'en';
+ assert.deepEqual(language,{toolbarRemoved:true,caption:selected==='en'?'English':'简体中文',selected,choices:['de','en','es','fr','ja','ko','pt-BR','ru','tr','vi','zh-CN','zh-TW'],separateQuotaCard:true,guideHidden:true});
 }
 async function save(page,name,clip){await page.screenshot({path:join(output,name),...(clip?{clip}:{fullPage:true})});files.push(name);}
 try{

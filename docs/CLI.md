@@ -30,10 +30,14 @@ An independent language choice can be saved in the command:
 python manage.py install-cli --language zh-CN
 python manage.py install-cli --language zh-TW
 python manage.py install-cli --language en
+python manage.py install-cli --language tr
 python manage.py install-cli --show-model --hide-claude
+python manage.py install-cli --reset-time exact
 ```
 
-`--show-model` and `--hide-claude` can also be passed with `python manage.py install --with-cli`.
+Accepted `--language` values: `en`, `zh-CN`, `zh-TW`, `fr`, `ja`, `ko`, `de`, `es`, `ru`, `vi`, `pt-BR`, `tr`.
+
+`--show-model`, `--hide-claude` and `--reset-time` can also be passed with `python manage.py install --with-cli`. `--reset-time exact` shows each quota reset as a local clock time (`↻ 14:30`, or `↻ 12-16 09:05` on another day) instead of the default countdown (`↻ 3h30m`).
 
 Without `--language`, every invocation reads the desktop plugin's persisted `AntigravityPulse/preferences.json`, falling back to English. `--node /absolute/path/to/node` overrides Node on PATH. Reinstall upgrades the code while retaining the original status line for restoration. Unrelated CLI settings are preserved. Shell invocation is tested with spaces, Chinese characters and ampersands. Windows uses a quote-free PowerShell encoded invocation to survive agy's Go/CMD command transport, sets UTF-8 for redirected input/output, and quotes paths as literal strings. This adds a short PowerShell startup per refresh; it avoids CMD percent/delayed expansion. Encoding is for transport, not encryption, and contains only executable/script paths and the configured options.
 
@@ -100,8 +104,11 @@ python manage.py install-cli
 # 或单独固定中文
 python manage.py install-cli --language zh-CN
 python manage.py install-cli --language zh-TW
-# 也可在安装或同步时固定 --show-model / --hide-claude（同样适用于 install --with-cli）
+# 可选语言：en zh-CN zh-TW fr ja ko de es ru vi pt-BR tr
+# 也可在安装或同步时固定 --show-model / --hide-claude / --reset-time（同样适用于 install --with-cli）
 python manage.py install-cli --show-model --hide-claude
+# --reset-time exact：重置显示为本地时钟时间（如 ↻ 14:30），默认 countdown 倒计时
+python manage.py install-cli --reset-time exact
 python manage.py status-cli
 ```
 

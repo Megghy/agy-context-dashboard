@@ -112,7 +112,7 @@ test('runtime bridge passes includeLiveSessions explicitly and inline widget exp
   assert.ok(widgetSrc.includes('id="live-sessions-chip"') && widgetSrc.includes('id="live-card"'));
   assert.ok(widgetSrc.includes('id="live-pin-btn"') && widgetSrc.includes('function navigateToConversation(') && widgetSrc.includes('function openSessionDetail('));
   assert.ok(widgetSrc.includes('data-i18n="liveSessionsHideBtn"') && widgetSrc.includes("focusSetting:'liveSessions'"));
-  assert.ok(widgetSrc.includes("pillStyleTip.id='pill-style-tip'") && widgetSrc.includes('id="pill-style-tip-btn"') && widgetSrc.includes("focusSetting:'barVisualStyle'") && widgetSrc.includes("null,'barVisualStyle'"));
+  assert.ok(widgetSrc.includes("'data-bar-visual-style-choice':'pill'") && widgetSrc.includes("'data-bar-visual-style-choice':'classic'") && widgetSrc.includes('barVisualStyle'));
 
   const hostSettingsSrc = await readFile(new URL('../../../compat/host-settings.cjs', import.meta.url), 'utf8');
   assert.ok(hostSettingsSrc.includes('openDashboardForConversation(') && hostSettingsSrc.includes('ag-pulse-inspect-conversation'));
@@ -145,26 +145,32 @@ test('runtime bridge passes includeLiveSessions explicitly and inline widget exp
   assert.ok(i18nSrc.includes("liveSessionsHere:'Current'"));
   assert.ok(i18nSrc.includes("liveSessionsHere:'本会话'"));
   assert.ok(i18nSrc.includes("liveSessionsHere:'本工作階段'"));
+  assert.ok(i18nSrc.includes("liveSessionsJump:'Open chat'") && i18nSrc.includes("liveSessionsJump:'跳转对话'") && i18nSrc.includes("liveSessionsJump:'跳轉對話'"));
+
+  const navFnMatch = widgetSrc.match(/function navigateToConversation\(cid\)\{[\s\S]*?\n  \}\n  function openSessionDetail\(cid[^\n]*\)\{[\s\S]*?\n  \}/);
+  assert.ok(navFnMatch, 'navigateToConversation and openSessionDetail must exist');
+  const [navBlock, detailBlock] = navFnMatch[0].split(/function openSessionDetail\(cid[^\n]*\)\{/);
+  assert.equal(navBlock.includes('openDashboardForConversation'), false, 'navigateToConversation must never silently fall back to Dashboard token detail');
+  assert.ok(detailBlock.includes('openDashboardForConversation'), 'openSessionDetail must still open Dashboard token detail');
+  assert.ok(widgetSrc.includes('live-cid-chip') && panelApp.includes('panel-cid-chip') && panelHtml.includes('id="session-context-bar"'));
+  assert.ok(i18nSrc.includes("panelViewInspectedSession:'Selected session'") && i18nSrc.includes("panelViewInspectedSession:'已选会话'") && i18nSrc.includes("panelViewInspectedSession:'已選工作階段'"));
+  assert.ok(i18nSrc.includes("liveSessionsCopyIdTip:'Click to copy full Conversation ID'") && i18nSrc.includes("liveSessionsIdLabel:'ID: {id}'") && i18nSrc.includes("liveSessionsIdLabel:'会话 ID：{id}'") && i18nSrc.includes("liveSessionsIdCopied:'Copied'"));
+  assert.ok(panelApp.includes("_initialUrlParams?.get('hostNav') === '1'") || panelApp.includes("new URLSearchParams(window.location.search).get('hostNav') === '1'"));
+  assert.ok(panelApp.includes("type: 'ag-pulse-navigate-conversation'"));
+  const storeSrc = await readFile(new URL('../store.mjs', import.meta.url), 'utf8');
+  assert.ok(storeSrc.includes('conversationTitle'), 'store snapshot must expose conversationTitle for session identity bar');
 });
 
-test('PreferencesStore persists liveSessions and quotaForecast boolean toggles independently', async t => {
+test('PreferencesStore persists liveSessions independently and rejects deprecated experiment toggles', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'ag-pulse-live-pref-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new PreferencesStore({ file: join(dir, 'preferences.json') });
   assert.equal((await store.get()).liveSessions, undefined);
-  assert.equal((await store.get()).quotaForecast, undefined);
-  await store.set({ liveSessions: false, quotaForecast: true });
-  let saved = await store.get();
-  assert.equal(saved.liveSessions, false);
-  assert.equal(saved.quotaForecast, true);
-  await store.set({ liveSessions: true, quotaForecast: false });
-  saved = await store.get();
-  assert.equal(saved.liveSessions, true);
-  assert.equal(saved.quotaForecast, false);
+  await store.set({ liveSessions: false }); assert.equal((await store.get()).liveSessions, false);
+  await store.set({ liveSessions: true }); assert.equal((await store.get()).liveSessions, true);
   await assert.rejects(store.set({ liveSessions: 'off' }));
-  await assert.rejects(store.set({ quotaForecast: 'on' }));
+  await assert.rejects(store.set({ quotaForecast: true }));
 });
-
 test('LIVE_TAIL_PROJECTION survives oversized write_file argumentsJson and extracts checklist, blockers, and background processes (issue #211)', () => {
   const hugeContent = 'x'.repeat(24 * 1024);
   const rawResponse = JSON.stringify({

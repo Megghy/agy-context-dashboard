@@ -7,22 +7,58 @@ test('all locales have matching translation keys and interpolation parameters',(
   const dictionaries=Function('return ('+create.toString().replace('let language=', 'return dictionary; let language=')+')')()();
   const keys=Object.keys(dictionaries.en).sort();
   const parameters=text=>[...text.matchAll(/\{(\w+)\}/g)].map(x=>x[1]).sort();
-  for(const locale of ['zh-CN','zh-TW']){
+  const expected=['en','zh-CN','zh-TW','fr','ja','ko','de','es','ru','vi','pt-BR','tr'];
+  assert.deepEqual(Object.keys(dictionaries).sort(),[...expected].sort());
+  for(const locale of expected){
     assert.deepEqual(Object.keys(dictionaries[locale]).sort(),keys);
-    for(const key of keys)assert.deepEqual(parameters(dictionaries[locale][key]),parameters(dictionaries.en[key]),locale+':'+key);
+    for(const key of keys){
+      assert.equal(typeof dictionaries[locale][key],'string',locale+':'+key);
+      assert.notEqual(dictionaries[locale][key].trim(),'',locale+':'+key);
+      assert.deepEqual(parameters(dictionaries[locale][key]),parameters(dictionaries.en[key]),locale+':'+key);
+    }
   }
 });
 
-test('Traditional locale has safe error fallback, valid remembered toggle and UTC+8 display',()=>{
+test('Traditional locale has safe error fallback, valid remembered toggle and labeled reset display',()=>{
   const language=create('zh-TW');
   assert.equal(language.errorMessage('未知错误'),language.t('panelUnavailable'));
   assert.equal(language.t('not-a-translation-key'),'not-a-translation-key');
-  assert.equal(language.resetDate('2026-10-06T17:15:00Z'),new Intl.DateTimeFormat('zh-TW',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false,timeZone:'Asia/Shanghai'}).format(new Date('2026-10-06T17:15:00Z')));
+  const instant='2026-10-06T17:15:00Z',intlOptions={month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false};
+  assert.equal(language.resetDate(instant),new Intl.DateTimeFormat('zh-TW',intlOptions).format(new Date(instant)));
+  language.setResetTzLabel(true);
+  const labeled=new Intl.DateTimeFormat('zh-TW',{...intlOptions,timeZoneName:'shortOffset'}).format(new Date(instant)).replace(/GMT(?=[+-\u2212])/,'UTC');
+  assert.equal(language.resetDate(instant),labeled);
   language.setLanguage('invalid');assert.equal(language.language,'en');assert.equal(language.toggle(),'zh-TW');
 });
 
+test('resetDate labels use UTC terminology on demand and honor the reset zone override with safe fallback',()=>{
+  const language=create('en'),instant='2026-12-13T00:00:00Z';
+  const unlabeledOptions={month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false};
+  const labeledOptions={...unlabeledOptions,timeZoneName:'shortOffset'};
+  const utcExpected=value=>value.replace(/GMT(?=[+-\u2212])/,'UTC');
+  const unlabeledSystem=new Intl.DateTimeFormat(language.locale,unlabeledOptions).format(new Date(instant));
+  const labeledSystem=utcExpected(new Intl.DateTimeFormat(language.locale,labeledOptions).format(new Date(instant)));
+  assert.equal(language.resetDate(instant),unlabeledSystem,'default rendering carries no zone label');
+  assert.doesNotMatch(language.resetDate(instant),/GMT|UTC/);
+  language.setResetTzLabel(true);
+  assert.equal(language.resetDate(instant),labeledSystem);
+  assert.doesNotMatch(language.resetDate(instant),/GMT/,'rendered labels use UTC terminology');
+  assert.match(language.resetDate(instant),/UTC/);
+  assert.equal(language.setResetZone('Asia/Shanghai'),'Asia/Shanghai');
+  assert.equal(language.resetDate(instant),utcExpected(new Intl.DateTimeFormat(language.locale,{...labeledOptions,timeZone:'Asia/Shanghai'}).format(new Date(instant))));
+  assert.match(language.resetDate(instant),/UTC\+8/);
+  language.setResetTzLabel(false);
+  assert.equal(language.resetDate(instant),new Intl.DateTimeFormat(language.locale,{...unlabeledOptions,timeZone:'Asia/Shanghai'}).format(new Date(instant)));
+  language.setResetTzLabel(true);
+  assert.equal(language.setResetZone('bogus/zone'),'');
+  assert.equal(language.resetDate(instant),labeledSystem);
+  language.setResetZone('Asia/Shanghai');
+  assert.equal(language.setResetZone('auto'),'');
+  assert.equal(language.resetDate(instant),labeledSystem);
+});
+
 test('English is the first-use default, regardless of browser/host language',()=>{
-  for(const initial of [undefined,null,'','zh','fr']){
+  for(const initial of [undefined,null,'','zh','invalid']){
     const language=create(initial);assert.equal(language.language,'en');assert.equal(language.t('cacheTitle'),'Token usage');
   }
 });
@@ -129,4 +165,15 @@ test('status messages normalize legacy AG Pulse and Antigrative Dashboard names 
       assert.doesNotMatch(out,/AG Pulse|Antigrative/);
     }
   }
+});
+
+test('quota cycle remaining is the share of the 5h/weekly window still ahead and null when unknown or elapsed',()=>{
+  const language=create('en'),now=Date.parse('2026-10-06T08:00:00Z');
+  assert.equal(language.quotaCycleRemaining({resetAt:'2026-10-06T10:30:00Z'},'5h',now),0.5);
+  assert.equal(language.quotaCycleRemaining({resetAt:'2026-10-09T20:00:00Z'},'weekly',now),0.5);
+  assert.equal(language.quotaCycleRemaining({resetTime:'2026-10-06T08:30:00Z'},'5h',now),0.1);
+  assert.equal(language.quotaCycleRemaining({resetAt:'2026-10-07T08:00:00Z'},'5h',now),1);
+  assert.equal(language.quotaCycleRemaining({resetAt:'2026-10-06T07:59:00Z'},'5h',now),null);
+  assert.equal(language.quotaCycleRemaining({},'weekly',now),null);
+  assert.equal(language.quotaCycleRemaining(undefined,'5h',now),null);
 });

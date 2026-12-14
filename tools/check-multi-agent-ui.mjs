@@ -144,8 +144,8 @@ try {
   assert.ok(ctxText.includes('Thinking') && ctxText.includes('Tool args') && ctxText.includes('view_file') && ctxText.includes('55K'), ctxText);
 
   // Language switch updates new sections cleanly
-  await page.locator('#language-toggle').click();
-  await page.locator('[data-language-menu] [data-language="zh-CN"]').click();
+  await page.locator('[data-language-picker]').click();
+  await page.locator('[data-language-menu]:popover-open [data-language="zh-CN"]').click();
   await page.locator('#context-breakdown summary').filter({ hasText: '上下文与工具构成' }).waitFor();
   assert.ok((await page.locator('#ctx-breakdown-body').textContent()).includes('工具入参'));
 
@@ -274,8 +274,8 @@ try {
   await workerPanel.goto(base + '/');
   assert.equal(await workerPanel.locator('#strip-route-pill').textContent(), 'Dual · 1×');
   await checkWorkerRow(workerPanel, workerPanel.locator('#cache-tab'), '#orchestration-breakdown summary', '#orch-body', 'Agent role', 'Worker');
-  await workerPanel.locator('#language-toggle').click();
-  await workerPanel.locator('[data-language-menu] [data-language="zh-CN"]').click();
+  await workerPanel.locator('[data-language-picker]').click();
+  await workerPanel.locator('[data-language-menu]:popover-open [data-language="zh-CN"]').click();
   await workerPanel.locator('#orchestration-breakdown summary').filter({ hasText: '多代理与模型拆分' }).waitFor();
   assert.equal(await workerPanel.locator('#strip-route-pill').textContent(), '双模型 · 切1次');
   const zhPairs = await workerPanel.locator('#orch-body .breakdown-row').evaluateAll(rows =>

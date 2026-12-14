@@ -45,27 +45,43 @@ async function serve() {
 const {chromium}=await import(process.env.PLAYWRIGHT_MODULE?pathToFileURL(process.env.PLAYWRIGHT_MODULE).href:'playwright');
 const browser=await chromium.launch(process.platform==='win32'&&!process.env.CI?{channel:'msedge',headless:true}:{headless:true});
 const errors=[];let server;
+const picker=host=>host.locator('#context-card [data-language-picker]');
+const option=(host,code)=>host.locator(`[data-language-menu]:popover-open [data-language="${code}"]`);
+async function expectInlineLanguage(host,code,name){
+  assert.equal(await picker(host).locator('[data-language-label]').textContent(),name);
+  await picker(host).click();
+  assert.equal(await option(host,code).getAttribute('aria-checked'),'true');
+  await option(host,code).press('Escape');
+}
 try {
   server=await serve();const firstOrigin=server.url;
   let context=await browser.newContext();let page=await context.newPage();page.on('pageerror',error=>errors.push(error.message));
   await page.goto(server.url+'/toolbar-preview');let host=page.locator('#ag-pulse-status-bar');
-  await host.locator('[data-card=context]').click();await host.locator('#card-language-zh').click();
+  await host.locator('[data-card=context]').click();await picker(host).click();
+  await option(host,'zh-CN').click();
   await page.waitForFunction(async()=>{const p=await(await fetch('/api/preferences')).json();return p.language==='zh-CN';});
   assert.equal((await server.store.get()).language,'zh-CN');
   await context.close();await server.close();server=await serve();assert.notEqual(server.url,firstOrigin);
   context=await browser.newContext();page=await context.newPage();page.on('pageerror',error=>errors.push(error.message));
   await page.goto(server.url+'/toolbar-preview');host=page.locator('#ag-pulse-status-bar');
   await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.lang==='zh-CN');
-  await host.locator('[data-card=context]').click();assert.equal(await host.locator('#card-language-zh').getAttribute('aria-pressed'),'true');
+  await host.locator('[data-card=context]').click();await expectInlineLanguage(host,'zh-CN','简体中文');
   const panel=await context.newPage();panel.on('pageerror',error=>errors.push(error.message));await panel.goto(server.url+'/');
   await panel.waitForFunction(()=>document.documentElement.lang==='zh-CN');
-  await panel.locator('#language-toggle').click();await panel.locator('[data-language-menu] [data-language="en"]').click();
+  await panel.locator('[data-language-picker]').click();await option(panel,'en').click();
   await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.lang==='en');
   assert.equal((await server.store.get()).language,'en');
   await context.close();await server.close();server=await serve();context=await browser.newContext();page=await context.newPage();
   await page.goto(server.url+'/toolbar-preview');host=page.locator('#ag-pulse-status-bar');await host.locator('[data-card=context]').click();
-  assert.equal(await host.locator('#card-language-en').getAttribute('aria-pressed'),'true');
-  await host.locator('#card-language-zh').click();await host.locator('#card-language-en').click();await host.locator('#card-language-zh').click();
+  await expectInlineLanguage(host,'en','English');
+  // Submit all three selections in one browser task to exercise serialized writes.
+  await picker(host).evaluate(button=>{
+    const root=button.getRootNode();
+    for(const code of ['zh-CN','en','zh-CN']){
+      button.click();
+      root.querySelector(`[data-language-menu]:popover-open [data-language="${code}"]`).click();
+    }
+  });
   // The first click also saves zh-CN. Seeing that transient disk value does not
   // mean the remaining two serialized writes finished; closing the browser at
   // that point can abort the final write and produce a false restart failure.
@@ -75,17 +91,20 @@ try {
     await new Promise(resolve=>setTimeout(resolve,50));
   }
   assert.equal((await server.store.get()).language,'zh-CN');
-  assert.equal(await host.locator('#card-language-zh').getAttribute('aria-pressed'),'true');
+  await host.locator('[data-card=context]').click();await expectInlineLanguage(host,'zh-CN','简体中文');
   await context.close();await server.close();server=await serve();context=await browser.newContext();page=await context.newPage();await page.goto(server.url+'/');
   await page.waitForFunction(()=>document.documentElement.lang==='zh-CN');
-  assert.equal(await page.locator('#language-toggle').textContent(),'中');assert.deepEqual(errors,[]);
-  await page.locator('#language-toggle').click();await page.locator('[data-language-menu] [data-language="zh-TW"]').click();
-  await page.waitForFunction(()=>document.documentElement.lang==='zh-TW');
+  assert.equal(await page.locator('[data-language-picker] [data-language-label]').textContent(),'简体中文');assert.deepEqual(errors,[]);
+  await page.locator('[data-language-picker]').click();await option(page,'fr').click();
+  await page.waitForFunction(async()=>document.documentElement.lang==='fr'&&(await(await fetch('/api/preferences')).json()).language==='fr');
+  assert.equal(await page.locator('[data-language-picker] [data-language-label]').textContent(),'Français');
+  await page.locator('[data-language-picker]').click();await option(page,'zh-TW').click();
+  await page.waitForFunction(async()=>document.documentElement.lang==='zh-TW'&&(await(await fetch('/api/preferences')).json()).language==='zh-TW');
   await context.close();await server.close();server=await serve();context=await browser.newContext();page=await context.newPage();
   await page.goto(server.url+'/toolbar-preview');host=page.locator('#ag-pulse-status-bar');
   await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.lang==='zh-TW');
   await host.locator('[data-card=context]').click();
-  assert.equal(await host.locator('#card-language-zh-tw').getAttribute('aria-pressed'),'true');
+  await expectInlineLanguage(host,'zh-TW','繁體中文');
   assert.equal((await server.store.get()).language,'zh-TW');
   console.log(JSON.stringify({changedOrigins:true,freshBrowserStorage:true,recreatedBackend:true,chineseRestored:true,englishRestored:true,panelToInlineSync:true,rapidToggle:true,pageErrors:errors},null,2));
 }finally{await browser.close();await server?.close();await rm(directory,{recursive:true,force:true});}

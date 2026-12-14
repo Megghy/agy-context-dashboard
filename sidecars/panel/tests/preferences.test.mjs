@@ -4,13 +4,36 @@ import {mkdtemp,readFile,writeFile,mkdir,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createRequire} from 'node:module';
-import {PreferencesStore,syncBundledHandoffSkill} from '../../../compat/preferences.mjs';
+import {PreferencesStore} from '../../../compat/preferences.mjs';
 const create=createRequire(import.meta.url)('../../../compat/i18n.cjs');
 async function fixture(t) {
   const directory=await mkdtemp(join(tmpdir(),'pulse-preferences-'));t.after(()=>rm(directory,{recursive:true,force:true}));
   const file=join(directory,'preferences.json');return {directory,file,store:new PreferencesStore({file})};
 }
 const connect=(language,store,extra={})=>language.connectPreferences({read:()=>store.get(),write:input=>store.set(input),...extra});
+
+test('every registered locale survives unrelated writes, restart and stale renderer cache',async t=>{
+  const {file,store,directory}=await fixture(t);
+  const languages=create().languages.map(item=>item.code);
+  assert.equal(languages.length,12);
+  assert.equal(create().language,'en');
+  for(const code of languages){
+    const language=create('en'),controller=connect(language,store);
+    await controller.ready;await controller.choose(code);controller.dispose();
+    await store.set({speedStyle:'bolt'});
+    await store.set({usageGuideDismissed:true});
+    const saved=await new PreferencesStore({file}).get();
+    assert.equal(saved.language,code);assert.equal(saved.speedStyle,'bolt');
+    const restarted=create('zh-CN'),restored=connect(restarted,new PreferencesStore({file}));
+    await restored.ready;assert.equal(restarted.language,code);
+    restored.sync({language:'en',revision:0});assert.equal(restarted.language,code);restored.dispose();
+    assert.equal(JSON.parse(await readFile(file,'utf8')).language,code);
+  }
+  const before=await readFile(file,'utf8');
+  for(const language of ['zh','fr-FR','pt','TR','__proto__','constructor','../en',null,{},[],12])await assert.rejects(store.set({language}));
+  assert.equal(await readFile(file,'utf8'),before);
+  assert.deepEqual(await readdir(directory),['preferences.json']);
+});
 
 test('Traditional choice survives fresh storage, independent guide writes and stale replies',async t=>{
   const {file,store}=await fixture(t),language=create(null),controller=connect(language,store);
@@ -249,6 +272,25 @@ test('turnFooter is omitted when unset, defaults to true and validates booleans'
   ctrl.dispose();
 });
 
+test('barGithub is omitted when unset, defaults to true and validates booleans',async t=>{
+  const {file,store}=await fixture(t);
+  const language=create(null);assert.equal(language.normalizeBarGithub(undefined),true);assert.equal(language.normalizeBarGithub(false),false);assert.equal(language.normalizeBarGithub('no'),true);
+  const initial=await store.get();
+  assert.equal(Object.hasOwn(initial,'barGithub'),false);
+  await store.set({barGithub:false});
+  let saved=await new PreferencesStore({file}).get();assert.equal(saved.barGithub,false);assert.equal(saved.language,null);
+  await store.set({language:'zh-CN'});await store.set({barGithub:true});
+  saved=await new PreferencesStore({file}).get();assert.equal(saved.barGithub,true);assert.equal(saved.language,'zh-CN');
+  for(const bad of [{barGithub:'false'},{barGithub:0},{barGithub:null},{barGithub:false,extra:'x'}])await assert.rejects(store.set(bad));
+  let revision=1,fail=false;
+  const ctrl=language.connectBarGithub({initial:false,write:async input=>{if(fail)throw Error('io');return {language:null,barGithub:input.barGithub,revision:++revision};}});
+  assert.equal(ctrl.enabled,false);
+  await ctrl.choose(true);assert.equal(ctrl.enabled,true);assert.equal(ctrl.error,false);
+  ctrl.sync({language:null,barGithub:false,revision:1});assert.equal(ctrl.enabled,true);
+  fail=true;await ctrl.choose(false);assert.equal(ctrl.enabled,false);assert.equal(ctrl.error,true);
+  ctrl.dispose();
+});
+
 test('quotaFetch is omitted when unset, defaults to true, validates booleans and syncs controller',async t=>{
   const {file,store}=await fixture(t);
   const language=create(null);assert.equal(language.normalizeQuotaFetch(undefined),true);assert.equal(language.normalizeQuotaFetch(false),false);assert.equal(language.normalizeQuotaFetch('no'),true);
@@ -321,90 +363,15 @@ test('removed thinkingStatus, thinkingLoader, and activityMiniGame keys are reje
   }
 });
 
-test('Issue 214 handoff and handoffSkill both default off (opt-in), validate strictly, whitelist across bridges, and toggle SKILL.md safely',async t=>{
-  const {directory,file}=await fixture(t);
-  const pluginRoot=join(directory,'installed-plugin');
-  const skillDir=join(pluginRoot,'skills','agy-handoff');
-  const activeSkill=join(skillDir,'SKILL.md');
-  const disabledSkill=join(skillDir,'SKILL.md.disabled');
-  await mkdir(skillDir,{recursive:true});
-  await writeFile(activeSkill,'# v1 skill\n','utf8');
 
-  const store=new PreferencesStore({file,pluginRoot});
-  const language=create('zh-CN');
+test('Issue 275 deprecated experiment preference keys are rejected and never read back or rewritten',async t=>{
+  const {file}=await fixture(t);
+  await writeFile(file,JSON.stringify({schema:1,language:'en',quotaForecast:true,handoff:true,handoffSkill:true,revision:3})+'\n','utf8');
+  const store=new PreferencesStore({file});
   const initial=await store.get();
-  assert.equal(Object.hasOwn(initial,'handoff'),false);
-  assert.equal(Object.hasOwn(initial,'handoffSkill'),false);
-  assert.equal(Object.hasOwn(initial,'accountSwitcher'),false);
-  assert.equal(language.normalizeHandoff(undefined),false);
-  assert.equal(language.normalizeHandoff(true),true);
-  assert.equal(language.normalizeHandoff(false),false);
-  assert.equal(language.normalizeHandoffSkill(undefined),false);
-  assert.equal(language.normalizeHandoffSkill(true),true);
-  assert.equal(language.normalizeHandoffSkill(false),false);
-  assert.equal(language.normalizeAccountSwitcher(undefined),false);
-  assert.equal(language.normalizeAccountSwitcher(true),true);
-  assert.equal(language.normalizeAccountSwitcher(false),false);
-  const handoffCtrl=language.connectHandoff({initial:null,write:async input=>({...input,revision:1})});
-  const handoffSkillCtrl=language.connectHandoffSkill({initial:null,write:async input=>({...input,revision:1})});
-  assert.equal(handoffCtrl.enabled,false);
-  assert.equal(handoffSkillCtrl.enabled,false);
-  await handoffCtrl.choose(null);
-  await handoffSkillCtrl.choose(null);
-  assert.equal(handoffCtrl.enabled,false);
-  assert.equal(handoffSkillCtrl.enabled,false);
-  handoffCtrl.dispose();
-  handoffSkillCtrl.dispose();
-
-  // Default sync disables SKILL.md so fresh installs add 0 unsolicited skills
-  assert.deepEqual(await store.syncBundledHandoffSkill(),{changed:true,enabled:false});
-  assert.deepEqual((await readdir(skillDir)).sort(),['SKILL.md.disabled']);
-
-  for(const bad of [{handoff:'false'},{handoff:0},{handoffSkill:'off'},{handoffSkill:null},{accountSwitcher:'on'},{accountSwitcher:1}]){
-    await assert.rejects(store.set(bad));
-  }
-
-  await store.set({handoff:false,handoffSkill:false,accountSwitcher:true});
-  const saved=await new PreferencesStore({file,pluginRoot}).get();
-  assert.equal(saved.handoff,false);
-  assert.equal(saved.handoffSkill,false);
-  assert.equal(saved.accountSwitcher,true);
-  assert.deepEqual((await readdir(skillDir)).sort(),['SKILL.md.disabled']);
-  assert.equal(await readFile(disabledSkill,'utf8'),'# v1 skill\n');
-
-  // Idempotent when already disabled
-  assert.deepEqual(await syncBundledHandoffSkill(false,{pluginRoot}),{changed:false,enabled:false});
-
-  // Upgrade drops fresh SKILL.md next to SKILL.md.disabled while user keeps skill disabled
-  await writeFile(activeSkill,'# v2 skill\n','utf8');
-  assert.deepEqual(await syncBundledHandoffSkill(false,{pluginRoot}),{changed:true,enabled:false});
-  assert.deepEqual((await readdir(skillDir)).sort(),['SKILL.md.disabled']);
-  assert.equal(await readFile(disabledSkill,'utf8'),'# v2 skill\n');
-
-  // Re-enabling restores SKILL.md cleanly
-  await store.set({handoffSkill:true});
-  assert.deepEqual((await readdir(skillDir)).sort(),['SKILL.md']);
-  assert.equal(await readFile(activeSkill,'utf8'),'# v2 skill\n');
-
-  // If both exist when re-enabled, keep fresh SKILL.md and clean stale .disabled
-  await writeFile(disabledSkill,'# stale\n','utf8');
-  assert.deepEqual(await syncBundledHandoffSkill(true,{pluginRoot}),{changed:true,enabled:true});
-  assert.deepEqual((await readdir(skillDir)).sort(),['SKILL.md']);
-  assert.equal(await readFile(activeSkill,'utf8'),'# v2 skill\n');
-
-  // Source checkout guard: never rename inside a git repository/worktree
-  const gitRoot=join(directory,'source-checkout');
-  const gitSkillDir=join(gitRoot,'skills','agy-handoff');
-  await mkdir(gitSkillDir,{recursive:true});
-  await writeFile(join(gitRoot,'.git'),'gitdir: /tmp/fake\n','utf8');
-  await writeFile(join(gitSkillDir,'SKILL.md'),'# repo skill\n','utf8');
-  assert.deepEqual(await syncBundledHandoffSkill(false,{pluginRoot:gitRoot}),{changed:false,skipped:'source-repo'});
-  assert.deepEqual((await readdir(gitSkillDir)).sort(),['SKILL.md']);
-
-  for(const rel of ['../../../compat/ipc-host.cjs','../../../compat/runtime-ui.mjs','../../../compat/preferences.mjs']){
-    const src=await readFile(new URL(rel,import.meta.url),'utf8');
-    for(const key of ['handoff','handoffSkill','accountSwitcher']){
-      assert.ok(src.includes(`'${key}'`),`${rel} should whitelist ${key}`);
-    }
-  }
+  for(const key of ['quotaForecast','handoff','handoffSkill'])assert.equal(Object.hasOwn(initial,key),false);
+  for(const key of ['quotaForecast','handoff','handoffSkill'])await assert.rejects(store.set({[key]:true}));
+  const saved=await store.set({language:'zh-CN'});assert.equal(saved.language,'zh-CN');
+  const raw=JSON.parse(await readFile(file,'utf8'));
+  for(const key of ['quotaForecast','handoff','handoffSkill'])assert.equal(Object.hasOwn(raw,key),false);
 });

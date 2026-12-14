@@ -36,7 +36,7 @@ async function fresh(){await context?.close();context=await browser.newContext({
 const out=join(repo,'.data','issue6');await mkdir(out,{recursive:true});
 try{
  server=await serve();let host=await fresh();const guide=host.locator('#language-guide');
- await guide.waitFor({state:'visible'});assert.equal(await host.locator('.bar .language-button').count(),0);
+ await guide.waitFor({state:'visible'});assert.equal(await host.locator('.bar [data-language-picker]').count(),0);
  assert.equal(await page.evaluate(()=>document.activeElement===document.body),true,'Tip must not steal focus');
  await page.screenshot({path:join(out,'first-use-guide.png')});
  await host.evaluate(e=>{e.style.flex='0 0 80px';e.style.maxWidth='80px';});
@@ -44,10 +44,13 @@ try{
  assert.equal(await guide.isVisible(),true);await guide.locator('#guide-open').click();
  await page.waitForTimeout(350);
  assert.equal(await host.locator('#context-card').isVisible(),true);
- assert.equal(await host.locator('#card-language-zh').isVisible(),true);
- await host.locator('#card-language-zh').click();
- await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.lang==='zh-CN');
- await page.waitForFunction(async()=>((await (await fetch('/api/preferences')).json()).languageGuideDismissed===true));
+ const picker=host.locator('#context-card [data-language-picker]');
+ assert.equal(await picker.isVisible(),true);
+ await picker.click();
+ await host.locator('[data-language-menu]:popover-open [data-language="zh-CN"]').click();
+ await page.waitForFunction(async()=>document.getElementById('ag-pulse-status-bar')?.lang==='zh-CN'&&(await(await fetch('/api/preferences')).json()).languageGuideDismissed===true);
+ assert.equal(await picker.locator('[data-language-label]').textContent(),'简体中文');
+ assert.equal((await server.store.get()).language,'zh-CN');
  await page.screenshot({path:join(out,'guided-language-selection.png')});
  await context.close();context=null;await server.close();server=await serve();host=await fresh();
  await page.waitForFunction(()=>document.getElementById('ag-pulse-status-bar')?.lang==='zh-CN');
@@ -61,7 +64,8 @@ try{
  await context.close();context=null;await server.close();server=await serve();host=await fresh();
  await host.locator('[data-card=context]').waitFor();assert.equal(await host.locator('#language-guide').isVisible(),false);
  await context.close();context=null;await rm(file,{force:true});host=await fresh();
- await host.locator('#guide-open').click();await host.locator('#card-language-en').click();
+ await host.locator('#guide-open').click();await host.locator('#context-card [data-language-picker]').click();
+ await host.locator('[data-language-menu]:popover-open [data-language="en"]').click();
  await page.waitForFunction(async()=>((await (await fetch('/api/preferences')).json()).languageGuideDismissed===true));
  assert.equal((await server.store.get()).language,'en','Selecting current English also completes onboarding');
  assert.deepEqual(errors,[]);console.log(JSON.stringify({firstUse:true,noFocusTheft:true,threeIcons:true,guidedChineseChoice:true,newOriginAndBackend:true,dismissWithoutLanguage:true,failedSaveRetry:true,explicitEnglishChoice:true,pageErrors:errors},null,2));

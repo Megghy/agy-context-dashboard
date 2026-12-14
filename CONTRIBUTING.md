@@ -4,19 +4,21 @@
 
 Thank you for your interest in contributing to **AGY Context Dashboard**! Bug reports, feature ideas, documentation improvements, and pull requests are all warmly welcomed.
 
+> **Agent 贡献者 / Agent contributors**：请先阅读 [AGENTS.md](AGENTS.md) 获取面向 Agent 的构建、测试、分支与安全规则 · Start with [AGENTS.md](AGENTS.md) for agent-facing build, test, branch, and safety rules.
+
 ---
 
 ## 分支规范 · Branch Workflow（重要 / Important）
 
 本仓库采用 **`dev` → `main`** 双分支开发与发布模型：
 
-- **`main`**：稳定发布分支（默认分支），**仅用于从 `dev` 合并发版**。外部贡献者提交到 `main` 的 PR 会被门禁自动拦截并提示改提 `dev`。
-- **`dev`**：日常集成分支，**所有社区 PR 请务必以 `dev` 为目标分支（base branch）**。
+- **`main`**：稳定发布分支，**仅用于从 `dev` 合并发版**。外部贡献者提交到 `main` 的 PR 会被门禁自动拦截并提示改提 `dev`。
+- **`dev`**：默认分支与日常集成分支，**所有社区 PR 请务必以 `dev` 为目标分支（base branch）**。
 
 This repository uses a **`dev` → `main`** two-branch workflow:
 
-- **`main`**: Stable release branch (default branch), **reserved for releases merged from `dev`**. PRs from non-owners targeting `main` are automatically blocked by CI.
-- **`dev`**: Active integration branch. **All community pull requests must target `dev`.**
+- **`main`**: Stable release branch, **reserved for releases merged from `dev`**. PRs from non-owners targeting `main` are automatically blocked by CI.
+- **`dev`**: Default branch and active integration branch. **All community pull requests must target `dev`.**
 
 ---
 

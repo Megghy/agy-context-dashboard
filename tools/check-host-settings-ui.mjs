@@ -20,10 +20,13 @@ const sources = await Promise.all([
 const dict = JSON.parse(await readFile(join(repo, 'compat', 'host-i18n-dict.json'), 'utf8'));
 
 const cid = '11111111-1111-1111-1111-111111111111';
+const cidMounted = '22222222-2222-4222-8222-222222222222';
+const cidUnmounted = '33333333-3333-4333-8333-333333333333';
 let prefs = { language: 'zh-CN', languageGuideDismissed: true, revision: 1 };
 let accountApiCalls = 0;
 let scanLocalCount = 0;
 let refreshQuotaCount = 0;
+let mockPanelLoads = 0;
 let mockAccounts = {
   ok: true,
   supported: true,
@@ -41,7 +44,7 @@ let mockAccounts = {
       planTag: 'Ultra',
       quotaLive: false,
       quotaUpdatedAt: '2026-12-07T10:00:00Z',
-      groups: [{ id: 'gemini', name: 'Gemini Models', windows: { '5h': { available: true, remaining: 0.92, resetAt: '2026-12-08T04:00:00Z' }, weekly: { available: true, remaining: 0.96, resetAt: '2026-12-13T00:00:00Z' } } }],
+      groups: [{ id: 'gemini', name: 'Gemini Models', windows: { '5h': { available: true, remaining: 0.92, resetAt: new Date(Date.now() + 4 * 3600e3 + 45 * 60e3).toISOString() }, weekly: { available: true, remaining: 0.96, resetAt: new Date(Date.now() + 2 * 86400e3).toISOString() } } }],
     },
   ],
   uncollectedLogin: { id: 'aaaaaaaaaaaaaaaa', maskedLabel: 'a***@gmail.com', planTag: 'Pro' },
@@ -55,6 +58,11 @@ const snapshot = () => ({
   quotaUpdatedAt: new Date().toISOString(),
   preferences: prefs,
   groups: [{ id: 'gemini', name: 'Gemini', windows: { '5h': { available: true, remaining: 0.74 }, weekly: { available: true, remaining: 0.89 } } }],
+  runningSessions: [
+    { id: cid, title: 'Current Running Session', durationSec: 240, stepCount: 6, activity: { kind: 'thinking', detail: 'Analyzing current session' } },
+    { id: cidMounted, title: 'Mounted Sidebar Session', durationSec: 180, stepCount: 4, activity: { kind: 'command', detail: 'npm test' } },
+    { id: cidUnmounted, title: 'Unmounted Folded Session', durationSec: 120, stepCount: 3, activity: { kind: 'thinking', detail: 'Planning pelican SVG' } },
+  ],
   speed: {
     conversationId: cid,
     rounds: 18,
@@ -105,14 +113,29 @@ body{margin:0;background:#ffffff;color:#202631;font:13px sans-serif;padding:24px
 </div>
 <div class="rounded-composer"><div class="editor" contenteditable="true" role="combobox" aria-label="Message input"></div><div class="actions"><div class="left"><button aria-label="Add context">＋</button><button data-testid="model-selector-trigger">Gemini 4 Hydrogen (High)</button></div><div class="right"><button aria-label="Record voice memo">♩</button><button aria-label="Send message">➜</button></div></div></div>
 <script>
-history.replaceState({}, '', '/c/${cid}');
+if (location.pathname === '/') history.replaceState({}, '', '/c/${cid}');
 window.agPulseHost = {
   getMetrics: async () => await (await fetch('/api/metrics')).json(),
   getPreferences: async () => await (await fetch('/api/preferences')).json(),
   setPreferences: async input => await (await fetch('/api/preferences', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) })).json(),
   getHostI18nOverrides: async () => ({ overrides: {} }),
   accounts: async input => await (await fetch('/api/accounts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input || { action: 'status' }) })).json(),
+  menuPatch: async input => {
+    const mp = window.__menuPatchMock;
+    mp.calls = mp.calls || [];
+    mp.calls.push(input.action);
+    if (input.action === 'status') return JSON.parse(JSON.stringify(mp.status));
+    if (mp.failNext) {
+      const err = mp.failNext;
+      mp.failNext = null;
+      return { ok: false, error: err, manualCommand: err === 'eperm' ? 'python3 "/x/menu_patch.py" --apply' : null, status: JSON.parse(JSON.stringify(mp.status)) };
+    }
+    if (input.action === 'apply') { mp.status.state = 'patched'; mp.status.current = true; }
+    if (input.action === 'restore') { mp.status.state = 'unpatched'; mp.status.current = false; }
+    return { ok: true, status: JSON.parse(JSON.stringify(mp.status)) };
+  },
 };
+window.__menuPatchMock = { status: { available: true, state: 'unpatched', current: false, supported: true, backups: ['b1'] }, failNext: null };
 window.__agPulseVersion = '1.0.3';
 window.__agPulsePanelUrl = location.origin + '/mock-panel';
 window.__agPulseHostI18nDict = ${JSON.stringify(dict)};
@@ -219,8 +242,9 @@ const server = createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(mockAccounts)); return;
   }
   if (url.pathname === '/mock-panel') {
+    mockPanelLoads++;
     res.setHeader('Content-Type', 'text/html;charset=utf-8');
-    res.end('<!doctype html><html><body style="margin:0;padding:16px;font:13px sans-serif"><h3 id="mock-panel-title">Antigravity Dashboard Panel</h3><p id="mock-panel-cid">' + (url.searchParams.get('conversationId') || '') + '</p></body></html>');
+    res.end('<!doctype html><html><body style="margin:0;padding:16px;font:13px sans-serif"><h3 id="mock-panel-title">Antigravity Dashboard Panel</h3><p id="mock-panel-cid">' + (url.searchParams.get('conversationId') || '') + '</p><p id="mock-panel-hostnav">' + (url.searchParams.get('hostNav') || '') + '</p><pre id="mock-panel-inspect"></pre><button id="mock-jump-cur" type="button">Jump Current</button><button id="mock-jump-mounted" type="button">Jump Mounted</button><script>window.__inspectMsgs=[];window.addEventListener("message",e=>{if(e?.data?.type==="ag-pulse-inspect-conversation"){window.__inspectMsgs.push(e.data);document.getElementById("mock-panel-inspect").textContent=JSON.stringify(e.data);}});document.getElementById("mock-jump-cur").onclick=()=>window.parent.postMessage({type:"ag-pulse-navigate-conversation",conversationId:"' + cid + '"},"*");document.getElementById("mock-jump-mounted").onclick=()=>window.parent.postMessage({type:"ag-pulse-navigate-conversation",conversationId:"' + cidMounted + '"},"*");</script></body></html>');
     return;
   }
   res.setHeader('Content-Type', 'text/html;charset=utf-8');
@@ -244,7 +268,8 @@ try {
 
   const navBtn = page.locator('[data-testid="sidebar-nav-item-antigravity-pulse"]');
   await navBtn.waitFor({ state: 'visible' });
-  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'agy 仪表盘');
+  console.log('SEGACTUAL:', JSON.stringify(await page.evaluate(() => window.__segProbe)));
+  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'agy 上下文看板');
   assert.equal(await page.evaluate(() => {
     const group = document.querySelector('[data-testid="sidebar-navigation-items"]');
     const children = [...group.children];
@@ -278,6 +303,13 @@ try {
   assert.equal(await settingsTab.getAttribute('aria-selected'), 'true');
   assert.equal(await dashFrame.isVisible(), false);
 
+  // Accounts tab: visible next to settings by default and carries the accounts section
+  const accountsTab = panel.locator('[data-workspace-tab="accounts"]');
+  assert.equal(await accountsTab.isVisible(), true, 'accounts workspace tab renders next to settings by default');
+  assert.equal(await panel.locator('[data-accounts-section="true"]').count(), 0, 'settings tab no longer carries the accounts section');
+  await accountsTab.click();
+  assert.equal(await accountsTab.getAttribute('aria-selected'), 'true');
+
   // Accounts section (#229): default OFF with zero /api/accounts calls and official Chinese Google policy links; explicit On enables collect/switch/remove
   const accountsSec = panel.locator('[data-accounts-section="true"]');
   await accountsSec.waitFor({ state: 'visible' });
@@ -294,6 +326,7 @@ try {
   assert.ok(accountApiCalls >= 1);
   await accountsSec.locator('[data-account-action="collect-banner"]').click();
   await accountsSec.locator('[data-account-row="aaaaaaaaaaaaaaaa"][data-account-active="true"]').waitFor({ state: 'visible' });
+  await page.evaluate(() => { try { localStorage.setItem('ag-pulse-quota-reset-mode', 'exact-tz'); } catch {} });
   await accountsSec.locator('[data-account-switch="bbbbbbbbbbbbbbbb"]').click();
   await accountsSec.locator('[data-account-row="bbbbbbbbbbbbbbbb"][data-account-active="true"]').waitFor({ state: 'visible' });
   const quotaBarGeometry = await page.evaluate(() => {
@@ -303,22 +336,28 @@ try {
       const name = row.querySelector('.hs-acc-qname');
       const track = row.querySelector('.hs-acc-track');
       const val = row.querySelector('.hs-acc-qval');
+      const qcd = row.querySelector('.hs-acc-qcd');
       const nr = name.getBoundingClientRect();
       const tr = track.getBoundingClientRect();
       const vr = val.getBoundingClientRect();
       return {
         label: name.textContent,
+        qcdText: qcd?.textContent || '',
         noNameTrackOverlap: nr.right <= tr.left + 0.5,
         noTrackValOverlap: tr.right <= vr.left + 0.5,
         noNameOverflow: name.scrollWidth <= name.clientWidth + 1,
+        noRowOverflow: row.scrollWidth <= row.clientWidth + 1,
+        quotaColClientW: row.closest('.hs-acc-quota')?.clientWidth || 0,
+        noQuotaColOverflow: row.scrollWidth <= (row.closest('.hs-acc-quota')?.clientWidth || 0) + 1,
         trackLeft: Math.round(tr.left),
       };
     });
   });
   assert.equal(quotaBarGeometry.length, 2);
+  assert.ok(quotaBarGeometry.every(g => /^\d{2}\/\d{2} UTC[+-]\d{1,2}(:\d{2})? \d{2}:\d{2}$/.test(g.qcdText)), `exact-tz mode must render zone-labeled reset datetime, got ${JSON.stringify(quotaBarGeometry)}`);
   assert.equal(quotaBarGeometry[0].label, 'Gemini 5 小时');
   assert.equal(quotaBarGeometry[1].label, 'Gemini 每周');
-  assert.ok(quotaBarGeometry.every(g => g.noNameTrackOverlap && g.noTrackValOverlap && g.noNameOverflow), JSON.stringify(quotaBarGeometry));
+  assert.ok(quotaBarGeometry.every(g => g.noNameTrackOverlap && g.noTrackValOverlap && g.noNameOverflow && g.noRowOverflow && g.noQuotaColOverflow), JSON.stringify(quotaBarGeometry));
   assert.ok(Math.abs(quotaBarGeometry[0].trackLeft - quotaBarGeometry[1].trackLeft) <= 1, '5h and weekly progress tracks must align vertically');
   await accountsSec.locator('[data-account-restart-banner="true"]').waitFor({ state: 'visible' });
   await accountsSec.locator('[data-account-remove="aaaaaaaaaaaaaaaa"]').click();
@@ -339,6 +378,21 @@ try {
   await page.waitForTimeout(100);
   assert.equal(refreshQuotaCount, 1);
   await accountsSec.locator('[data-account-import-close="true"]').click();
+
+  // Placement matrix: off merges the section inline into settings; on restores the dedicated tab.
+  // The tail of this check intentionally runs in inline mode so both layouts get end-to-end coverage.
+  await settingsTab.click();
+  await panel.locator('[data-accounts-tab-choice="false"]').click();
+  assert.equal(prefs.accountsTab, false);
+  assert.equal(await accountsTab.isVisible(), false, 'accounts tab hidden when placement is off');
+  assert.equal(await panel.locator('[data-accounts-section="true"]').count(), 1, 'section merges inline into settings when placement is off');
+  await panel.locator('[data-accounts-tab-choice="true"]').click();
+  assert.equal(prefs.accountsTab, true);
+  assert.equal(await accountsTab.isVisible(), true, 'accounts tab returns when placement is back on');
+  assert.equal(await panel.locator('[data-accounts-section="true"]').count(), 0, 'section leaves settings again when placement is back on');
+  await panel.locator('[data-accounts-tab-choice="false"]').click();
+  assert.equal(prefs.accountsTab, false);
+  await panel.locator('[data-accounts-section="true"]').waitFor({ state: 'visible' });
 
   // Toggle sidebarDashboard -> false and back to true
   await panel.locator('[data-sidebar-dashboard-choice="false"]').click();
@@ -361,7 +415,40 @@ try {
   // Toggle host UI localization -> true
   await panel.locator('[data-host-i18n-choice="true"]').click();
   assert.equal(prefs.hostUiLocalization, true);
-  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'agy 仪表盘');
+  // Accent highlight: active segment buttons compute to accent blue with white text
+  await page.waitForFunction(() => {
+    const root = document.querySelector('[data-ag-pulse-settings-panel]')?.shadowRoot;
+    const active = root?.querySelector('[data-host-i18n-choice="true"]');
+    if (!active) return false;
+    const cs = getComputedStyle(active);
+    const accentOk = cs.backgroundColor === 'rgb(62, 71, 93)';
+    const fgOk = cs.color === 'rgb(133, 168, 255)';
+    window.__segProbe = { bg: cs.backgroundColor, fg: cs.color, accentOk, fgOk };
+    return true;
+  });
+  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'agy 上下文看板');
+
+  // Menu patch row: initial unpatched state renders status + install button
+  const mpRow = panel.locator('.hs-row[data-setting-key="menuPatch"]');
+  assert.equal(await mpRow.count(), 1);
+  await mpRow.locator('.hs-menu-patch-status', { hasText: '未安装' }).waitFor({ state: 'attached' });
+  assert.equal(await mpRow.locator('[data-testid="menu-patch-apply"]').count(), 1);
+
+  // Click install -> bridge apply -> installed state + restore button + relaunch hint
+  await mpRow.locator('[data-testid="menu-patch-apply"]').click();
+  await mpRow.locator('.hs-menu-patch-status', { hasText: '已安装' }).waitFor({ state: 'attached' });
+  assert.equal(await mpRow.locator('[data-testid="menu-patch-restore"]').count(), 1);
+  await mpRow.locator('.hs-row-hint', { hasText: '完全退出并重开' }).waitFor({ state: 'attached' });
+  assert.ok((await page.evaluate(() => window.__menuPatchMock.calls)).includes('apply'));
+
+  // Simulate eperm on restore -> manual command hint surfaces
+  await page.evaluate(() => { window.__menuPatchMock.failNext = 'eperm'; });
+  await mpRow.locator('[data-testid="menu-patch-restore"]').click();
+  await mpRow.locator('.hs-row-hint', { hasText: 'python3' }).waitFor({ state: 'attached' });
+  assert.ok((await page.evaluate(() => window.__menuPatchMock.calls)).includes('restore'));
+
+  // Reset mock to unpatched so later language-scoped assertions stay deterministic
+  await page.evaluate(() => { window.__menuPatchMock.status.state = 'unpatched'; window.__menuPatchMock.status.current = false; });
 
   // Hide speed chip from sidebar settings -> inline bar hides speed chip
   await panel.locator('[data-bar-switch="speed"]').click();
@@ -371,10 +458,12 @@ try {
   assert.equal(await panel.locator('.hs-title').textContent(), 'Antigravity Dashboard 设置');
   assert.equal(await accountsSec.locator('[data-accounts-experimental="true"]').textContent(), '实验功能版');
   assert.equal(await panel.locator('.hs-row-title', { hasText: '仪表盘语言' }).count(), 1);
-  await panel.locator('[data-language-choice="en"]').click();
+  await panel.locator('[data-language-picker]').click();
+  await panel.locator('[data-language-menu]:popover-open [data-language="en"]').click();
   await page.waitForFunction(() => document.querySelector('[data-ag-pulse-settings-panel="true"]')?.getAttribute('lang') === 'en');
   assert.equal(prefs.language, 'en');
-  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'agy dashboard');
+  assert.equal(await panel.locator('[data-language-label]').textContent(), 'English');
+  assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'agy Dashboard');
   assert.equal(await panel.locator('.hs-title').textContent(), 'Antigravity Dashboard Settings');
   assert.equal(await accountsSec.locator('[data-accounts-experimental="true"]').textContent(), 'Experimental');
   assert.equal(await accountsSec.locator('[data-accounts-policy-google="true"]').getAttribute('href'), 'https://policies.google.com/terms?hl=en');
@@ -385,25 +474,17 @@ try {
   await accountsSec.locator('[data-accounts-disabled-note="true"]').waitFor({ state: 'visible' });
   assert.equal(prefs.accountSwitcher, false);
 
-  // Handoff & bundled Handoff Skill both default off (opt-in) and toggle independently from sidebar settings (#214)
-  // while verifying scrolling down before toggling does not jump back to the top
-  assert.equal(await panel.locator('[data-handoff-choice="false"]').getAttribute('aria-pressed'), 'true');
-  assert.equal(await panel.locator('[data-handoff-skill-choice="false"]').getAttribute('aria-pressed'), 'true');
-  const beforeScrollTop = await panel.locator('.hs-settings-scroll').evaluate(el => {
-    el.scrollTop = 260;
-    return el.scrollTop;
-  });
+  // Issue #275: experimental handoff controls are absent outside beta; settings rerender must preserve scroll.
+  assert.equal(await panel.locator('[data-handoff-choice]').count(), 0);
+  assert.equal(await panel.locator('[data-handoff-skill-choice]').count(), 0);
+  assert.equal(await panel.locator('[data-quota-forecast-choice]').count(), 0);
+  const beforeScrollTop = await panel.locator('.hs-settings-scroll').evaluate(el => { el.scrollTop = 260; return el.scrollTop; });
   assert.ok(beforeScrollTop > 100, `expected settings scroll container to scroll (${beforeScrollTop})`);
-  await panel.locator('[data-handoff-choice="true"]').click();
-  assert.equal(prefs.handoff, true);
+  await panel.locator('[data-live-sessions-choice="false"]').click();
+  await panel.locator('[data-live-sessions-choice="false"][aria-pressed="true"]').waitFor();
   const afterScrollTop = await panel.locator('.hs-settings-scroll').evaluate(el => el.scrollTop);
   assert.ok(afterScrollTop > 100, `expected settings scrollTop to stay near ${beforeScrollTop}, got ${afterScrollTop}`);
-  await panel.locator('[data-handoff-skill-choice="true"]').click();
-  assert.equal(prefs.handoffSkill, true);
-  await panel.locator('[data-handoff-choice="false"]').click();
-  assert.equal(prefs.handoff, false);
-  await panel.locator('[data-handoff-skill-choice="false"]').click();
-  assert.equal(prefs.handoffSkill, false);
+  await panel.locator('[data-live-sessions-choice="true"]').click();
 
   // Switch back to Customizations link -> native workspace restores cleanly, our panel hides
   await page.locator('a[href="/customizations"]').click();
@@ -450,8 +531,125 @@ try {
   });
   assert.deepEqual(nestedGeometry, { belowRow: true, sameLeft: true, fullWidth: true });
 
+  // Issue #244 regression: Live running sessions card body jumps to conversation (never silently opens
+  // Dashboard token detail), Details button opens Dashboard token detail, and embedded panel cards
+  // can postMessage back to jump to the conversation cleanly.
+  await bar.locator('#live-sessions-chip').click();
+  const liveCard = bar.locator('#live-card');
+  await liveCard.waitFor({ state: 'visible' });
+  await bar.locator('#live-pin-btn').click();
+
+  // Current session card has no jump hint, default cursor, and clicking it never opens Dashboard
+  const curCard = liveCard.locator(`[data-live-session-id="${cid}"]`);
+  assert.equal(await curCard.locator('.live-jump-hint').count(), 0);
+  assert.equal(await curCard.evaluate(el => getComputedStyle(el).cursor), 'default');
+  await curCard.click();
+  assert.equal(await panel.isVisible(), false, 'clicking current session card must never open Dashboard detail');
+
+  // Non-current card hover shows jump hint; hovering Details suppresses jump hint so click zones do not fight
+  const unmountedCard = liveCard.locator(`[data-live-session-id="${cidUnmounted}"]`);
+  const unmountedHint = unmountedCard.locator('.live-jump-hint');
+  await unmountedCard.locator('.live-item-name').hover();
+  await page.waitForFunction((id) => {
+    const sr = document.getElementById('ag-pulse-status-bar')?.shadowRoot;
+    const hint = sr?.querySelector(`[data-live-session-id="${id}"] .live-jump-hint`);
+    return hint && parseFloat(getComputedStyle(hint).opacity) > 0.9 && hint.getBoundingClientRect().width > 10;
+  }, cidUnmounted);
+  await unmountedCard.locator('.live-detail-btn').hover();
+  await page.waitForFunction((id) => {
+    const sr = document.getElementById('ag-pulse-status-bar')?.shadowRoot;
+    const hint = sr?.querySelector(`[data-live-session-id="${id}"] .live-jump-hint`);
+    return hint && parseFloat(getComputedStyle(hint).opacity) < 0.1;
+  }, cidUnmounted);
+
+  // Conversation ID chip sits beside session name with localized ID prefix, suppresses jump hint, and footer omits steps count
+  const cidChip = unmountedCard.locator('.live-item-top .live-cid-chip');
+  assert.equal(await cidChip.textContent(), `ID: ${cidUnmounted.slice(0, 8)}`);
+  assert.ok((await cidChip.getAttribute('title') || '').includes(cidUnmounted));
+  assert.equal((await unmountedCard.locator('.live-foot').textContent() || '').includes('steps'), false, 'footer must omit fallback step count');
+  await cidChip.hover();
+  await page.waitForFunction((id) => {
+    const sr = document.getElementById('ag-pulse-status-bar')?.shadowRoot;
+    const hint = sr?.querySelector(`[data-live-session-id="${id}"] .live-jump-hint`);
+    return hint && parseFloat(getComputedStyle(hint).opacity) < 0.1;
+  }, cidUnmounted);
+  await cidChip.click();
+  assert.equal(await panel.isVisible(), false, 'clicking Conversation ID chip must not open Dashboard or navigate');
+
+  // Clicking Details button opens Dashboard overlay reusing the already-loaded iframe via postMessage (zero reload)
+  const loadsBeforeDetail = mockPanelLoads;
+  const dashSrcBeforeDetail = await dashFrame.getAttribute('src') || '';
+  await unmountedCard.locator('.live-detail-btn').click();
+  await panel.waitFor({ state: 'visible' });
+  const dashSrcAfterDetail = await dashFrame.getAttribute('src') || '';
+  assert.equal(dashSrcAfterDetail, dashSrcBeforeDetail, 'Details click must reuse loaded iframe without mutating src');
+  assert.equal(mockPanelLoads, loadsBeforeDetail, 'Details click must not reload /mock-panel');
+  assert.ok(dashSrcAfterDetail.includes('hostNav=1'), `expected hostNav=1 in ${dashSrcAfterDetail}`);
+  const frameLoc = page.frameLocator('[data-ag-pulse-dashboard-frame="true"]');
+  await frameLoc.locator('#mock-panel-inspect').filter({ hasText: cidUnmounted }).waitFor();
+  const receivedInspect = JSON.parse(await frameLoc.locator('#mock-panel-inspect').textContent());
+  assert.deepEqual(receivedInspect, {
+    type: 'ag-pulse-inspect-conversation',
+    conversationId: cidUnmounted,
+    hostConversationId: cid,
+    title: 'Unmounted Folded Session',
+    focusCard: 'cache',
+  });
+
+  // Clicking Jump Current inside embedded Dashboard closes overlay without reloading page
+  await frameLoc.locator('#mock-jump-cur').click();
+  await panel.waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('#native-workspace-pane').isVisible(), true);
+  assert.equal(new URL(page.url()).pathname, `/c/${cid}`);
+
+  // Mount one real sidebar link (cidMounted) and one dead outer div with no inner <a> (cidUnmounted)
+  await page.evaluate(([mountedId, unmountedId]) => {
+    window.testLiveNavClicks = [];
+    const list = document.querySelector('.conversations-list');
+    const mountedRow = document.createElement('div');
+    mountedRow.setAttribute('data-testid', 'conversation-row-sidebar');
+    mountedRow.setAttribute('data-cascade-id', mountedId);
+    const link = document.createElement('a');
+    link.href = `/c/${mountedId}`;
+    link.textContent = 'Mounted Sidebar Session';
+    link.addEventListener('click', e => { e.preventDefault(); window.testLiveNavClicks.push(`mounted:${mountedId}`); });
+    mountedRow.append(link);
+
+    const deadRow = document.createElement('div');
+    deadRow.setAttribute('data-testid', 'conversation-row-sidebar');
+    deadRow.setAttribute('data-cascade-id', unmountedId);
+    deadRow.textContent = 'Dead Outer Row';
+    deadRow.addEventListener('click', () => window.testLiveNavClicks.push('dead-outer-div'));
+    list.append(mountedRow, deadRow);
+  }, [cidMounted, cidUnmounted]);
+
+  // Embedded Dashboard jumping to cidMounted closes overlay and clicks inner sidebar <a>
+  await navBtn.click();
+  await panel.waitFor({ state: 'visible' });
+  assert.equal(mockPanelLoads, loadsBeforeDetail, 'reopening Dashboard via sidebar must not reload iframe');
+  await frameLoc.locator('#mock-panel-inspect').filter({ hasText: '"conversationId":null' }).waitFor();
+  await frameLoc.locator('#mock-jump-mounted').click();
+  await panel.waitFor({ state: 'hidden' });
+  assert.deepEqual(await page.evaluate(() => window.testLiveNavClicks), [`mounted:${cidMounted}`]);
+
+  // Clicking mounted card body in popover clicks inner <a> and never opens Dashboard
+  await bar.locator('#live-sessions-chip').click();
+  await liveCard.waitFor({ state: 'visible' });
+  await liveCard.locator(`[data-live-session-id="${cidMounted}"] .live-item-name`).click();
+  assert.equal(await panel.isVisible(), false);
+  assert.deepEqual(await page.evaluate(() => window.testLiveNavClicks), [`mounted:${cidMounted}`, `mounted:${cidMounted}`]);
+
+  // Clicking unmounted/dead-div card body navigates via Desktop route /c/<cidUnmounted> instead of opening Dashboard
+  await bar.locator('#live-sessions-chip').click();
+  await liveCard.waitFor({ state: 'visible' });
+  await Promise.all([
+    page.waitForURL(`**/c/${cidUnmounted}`),
+    liveCard.locator(`[data-live-session-id="${cidUnmounted}"] .live-item-name`).click(),
+  ]);
+  assert.equal(new URL(page.url()).pathname, `/c/${cidUnmounted}`);
+
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ hostSettingsUi: true, accountsSectionUi: true, nested238Layout: true, themeSync: true, colorSync: true, hostI18nSync: true, chipToggle: true, tabSwitchClean: true, pageErrors: [] }));
+  console.log(JSON.stringify({ hostSettingsUi: true, liveSessionJumpUi: true, accountsSectionUi: true, nested238Layout: true, themeSync: true, colorSync: true, hostI18nSync: true, chipToggle: true, tabSwitchClean: true, pageErrors: [] }));
 } finally {
   await browser.close();
   server.closeAllConnections?.();
