@@ -16,16 +16,23 @@ module.exports = function createHostSettings({
   quotaDisplay,
   speedStyle,
   hostUiLocalization,
+  hostSwarmLocalization = null,
+  hostNativeChinese = null,
+  nativeI18n = null,
+  autoExpandBlocks,
+  autoExpandKinds,
   stripMode,
   barPlacement,
   quotaMount,
   barVisualStyle,
   barGithub,
   turnFooter,
+  estimatedCost,
   sidebarDashboard,
   accountsTab,
   quotaFetch,
   liveSessions,
+  quotaForecast,
   accountSwitcher = null,
   accounts = null,
   menuPatch = null,
@@ -369,6 +376,9 @@ module.exports = function createHostSettings({
       '.hs-switch[aria-checked="true"]{background:var(--pulse-accent,#85a8ff);border-color:var(--pulse-accent,#85a8ff);}',
       '.hs-switch[aria-checked="true"]::after{transform:translateX(15px);}',
       '.hs-switch:disabled{opacity:.5;cursor:not-allowed;}',
+      '.hs-kind-list{display:grid;gap:4px;min-width:190px;}',
+      '.hs-kind-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:22px;}',
+      '.hs-kind-label{font-size:12px;color:var(--pulse-label,#b8bdc5);white-space:nowrap;}',
       '.hs-subblock{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:8px;background:var(--pulse-background,#1c1d1f);border:1px solid var(--pulse-separator,rgba(255,255,255,.08));}',
       '.hs-pill-wrap{display:flex;flex-wrap:wrap;gap:6px;}',
       '.hs-pill-btn{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:7px;border:1px solid var(--pulse-border,#41454d);background:var(--pulse-control,#383b3f);color:var(--pulse-control-text,#c2c7d1);font-size:11.5px;line-height:1.25;}',
@@ -440,6 +450,10 @@ module.exports = function createHostSettings({
   function errorMessage() {
     if (preferences?.error) return t('languageSaveFailed');
     if (hostUiLocalization?.error) return t('hostUiLocalizationSaveFailed');
+    if (hostSwarmLocalization?.error) return t('hostSwarmLocalizationSaveFailed');
+    if (hostNativeChinese?.error) return t('hostNativeChineseSaveFailed');
+    if (autoExpandBlocks?.error) return t('autoExpandBlocksSaveFailed');
+    if (autoExpandKinds?.error) return t('autoExpandKindsSaveFailed');
     if (themeModePref?.error) return t('themeModeSaveFailed');
     if (panelThemePref?.error) return t('panelThemeSaveFailed');
     if (panelWallpaperPref?.error) return t('panelWallpaperSaveFailed');
@@ -455,10 +469,12 @@ module.exports = function createHostSettings({
     if (barVisualStyle?.error) return t('barVisualStyleSaveFailed');
     if (barGithub?.error) return t('barGithubSaveFailed');
     if (turnFooter?.error) return t('turnFooterSaveFailed');
+    if (estimatedCost?.error) return t('estimatedCostSaveFailed');
     if (sidebarDashboard?.error) return t('sidebarDashboardSaveFailed');
     if (accountsTab?.error) return t('accountsTabSaveFailed');
     if (quotaFetch?.error) return t('quotaFetchSaveFailed');
     if (liveSessions?.error) return t('liveSessionsSaveFailed');
+    if (quotaForecast?.error) return t('quotaForecastSaveFailed');
     if (accountSwitcher?.error) return t('accountSwitcherSaveFailed');
     if (quotaDisplay?.error) return t('quotaDisplaySaveFailed');
     if (speedStyle?.error) return t('styleSaveFailed');
@@ -497,6 +513,15 @@ module.exports = function createHostSettings({
     void barPrefs?.update?.({ barHidden: order.filter(k => set.has(k)) });
   }
 
+  const expandKindValues = language?.AUTO_EXPAND_KINDS || ['hooks', 'work', 'tools', 'commands', 'thinking'];
+  const expandKindLabelKey = kind => `autoExpandKind${kind[0].toUpperCase()}${kind.slice(1)}`;
+  function chooseAutoExpandKind(kind) {
+    const current = new Set(autoExpandKinds?.kinds || []);
+    if (current.has(kind)) current.delete(kind);
+    else current.add(kind);
+    void autoExpandKinds?.choose?.(expandKindValues.filter(item => current.has(item)));
+  }
+
   function resetAll() {
     void barPrefs?.reset?.();
     void themeModePref?.choose?.('auto');
@@ -513,10 +538,14 @@ module.exports = function createHostSettings({
     void quotaMount?.choose?.('bar');
     void barVisualStyle?.choose?.('pill');
     void barGithub?.choose?.(true);
+    void autoExpandBlocks?.choose?.(false);
+    void autoExpandKinds?.choose?.([...(language?.DEFAULT_AUTO_EXPAND_KINDS || ['hooks', 'work', 'tools', 'commands'])]);
     void turnFooter?.choose?.(true);
+    void estimatedCost?.choose?.(true);
     void sidebarDashboard?.choose?.(true);
     void quotaFetch?.choose?.(true);
     void liveSessions?.choose?.(true);
+    void quotaForecast?.choose?.(true);
     if (accountSwitcher?.choose) {
       resetAccountSwitcherUiState();
       void accountSwitcher.choose(false);
@@ -598,6 +627,8 @@ module.exports = function createHostSettings({
     if (['both', 'auto', 'compact', 'weekly'].includes(raw.quotaDisplay)) out.quotaDisplay = raw.quotaDisplay;
     if (typeof raw.hostUiLocalization === 'boolean') out.hostUiLocalization = raw.hostUiLocalization;
     else if (includeDefaultHostI18n) out.hostUiLocalization = false;
+    if (typeof raw.hostSwarmLocalization === 'boolean') out.hostSwarmLocalization = raw.hostSwarmLocalization;
+    if (typeof raw.hostNativeChinese === 'boolean') out.hostNativeChinese = raw.hostNativeChinese;
     if (['auto', 'light', 'dark'].includes(raw.themeMode)) out.themeMode = raw.themeMode;
     if (VALID_PANEL_THEMES.includes(raw.panelTheme)) out.panelTheme = raw.panelTheme;
     if (raw.panelWallpaper && typeof raw.panelWallpaper === 'object' && !Array.isArray(raw.panelWallpaper)) {
@@ -1186,7 +1217,9 @@ module.exports = function createHostSettings({
     if (resetMode !== 'countdown' && win?.resetAt && typeof language?.resetDate === 'function') {
       const end = Date.parse(win.resetAt);
       if (Number.isFinite(end) && end > Date.now()) {
-        language.setResetTzLabel?.(resetMode === 'exact-tz');
+        const isChinaTz = resetMode === 'exact-tz';
+        language.setResetZone?.(isChinaTz ? 'Asia/Shanghai' : '');
+        language.setResetTzLabel?.(false);
         cdText = language.resetDate(win.resetAt);
       }
     }
@@ -1409,6 +1442,13 @@ module.exports = function createHostSettings({
       gwBanner.setAttribute('data-account-gateway-banner', 'true');
       gwBanner.appendChild(el('span', 'hs-acc-banner-text', t('accountsGatewayHint')));
       sec.appendChild(gwBanner);
+    }
+
+    if (data?.hostUnifiedMode && Array.isArray(data.accounts) && data.accounts.some(item => item?.unifiedMismatch)) {
+      const mismatchBanner = el('div', 'hs-acc-banner is-warn');
+      mismatchBanner.setAttribute('data-account-unified-banner', 'true');
+      mismatchBanner.appendChild(el('span', 'hs-acc-banner-text', t('accountsUnifiedNotice')));
+      sec.appendChild(mismatchBanner);
     }
 
     if (data?.uncollectedLogin) {
@@ -1700,8 +1740,12 @@ module.exports = function createHostSettings({
         }
         if (item.active) headRow.appendChild(el('span', 'hs-acc-badge is-active', t('accountsActiveBadge')));
         if (item.requiresReauth) {
-          const expTag = el('span', 'hs-acc-badge is-danger', t('accountsExpiredBadge'));
+          const expTag = el('span', 'hs-acc-badge is-danger', item.unifiedMismatch ? t('accountsUnifiedBadge') : t('accountsExpiredBadge'));
           expTag.setAttribute('data-account-expired', 'true');
+          if (item.unifiedMismatch) {
+            expTag.setAttribute('data-account-unified-mismatch', 'true');
+            expTag.title = t('accountsUnifiedBadgeTitle');
+          }
           headRow.appendChild(expTag);
         } else if (item.staleWarning) {
           const staleTag = el('span', 'hs-acc-badge is-warn', t('accountsStaleBadge'));
@@ -1878,16 +1922,29 @@ module.exports = function createHostSettings({
       quotaDisplay?.value,
       speedStyle?.style,
       hostUiLocalization?.enabled,
+      hostSwarmLocalization?.enabled,
+      hostSwarmLocalization?.error,
+      hostNativeChinese?.enabled,
+      hostNativeChinese?.error,
+      nativeI18n?.busy,
+      nativeI18n?.error,
+      nativeI18n?.restored,
+      autoExpandBlocks?.enabled,
+      autoExpandBlocks?.error,
+      autoExpandKinds?.kinds,
+      autoExpandKinds?.error,
       stripMode?.mode,
       barPlacement?.placement,
       quotaMount?.value,
       barVisualStyle?.style,
       barGithub?.enabled,
       turnFooter?.enabled,
+      estimatedCost?.enabled,
       sidebarDashboard?.enabled,
       accountsTab?.enabled,
       quotaFetch?.enabled,
       liveSessions?.enabled,
+      quotaForecast?.enabled,
       accountSwitcher?.enabled,
       accountSwitcher?.error,
       accountSig,
@@ -1895,6 +1952,8 @@ module.exports = function createHostSettings({
       menuPatch?.state?.current,
       menuPatch?.state?.supported,
       menuPatch?.state?.error,
+      menuPatch?.state?.autoRepatched,
+      menuPatch?.state?.autoRepatchError,
       menuPatch?.busy,
       menuPatch?.error,
       menuPatch?.applied,
@@ -1950,9 +2009,65 @@ module.exports = function createHostSettings({
       ]),
       t('hostUiLocalizationHint')
     );
+    if (hostSwarmLocalization) {
+      addRow(
+        secCore,
+        t('hostSwarmLocalization'),
+        segGroup(t('hostSwarmLocalization'), [
+          {
+            label: t('hostSwarmLocalizationOff'),
+            attrs: { 'data-host-swarm-choice': 'false' },
+            active: !hostSwarmLocalization.enabled,
+            failed: Boolean(hostSwarmLocalization.error && !hostSwarmLocalization.enabled),
+            onClick: () => void hostSwarmLocalization.choose(false),
+          },
+          {
+            label: t('hostSwarmLocalizationOn'),
+            attrs: { 'data-host-swarm-choice': 'true' },
+            active: Boolean(hostSwarmLocalization.enabled),
+            failed: Boolean(hostSwarmLocalization.error && hostSwarmLocalization.enabled),
+            onClick: () => void hostSwarmLocalization.choose(true),
+          },
+        ]),
+        t('hostSwarmLocalizationHint'),
+        'hostSwarmLocalization'
+      );
+    }
+    if (hostNativeChinese) {
+      const nativeCtrl = el('div', 'hs-menu-patch');
+      nativeCtrl.appendChild(segGroup(t('hostNativeChinese'), [
+        {
+          label: t('hostNativeChineseOff'),
+          attrs: { 'data-host-native-choice': 'false' },
+          active: !hostNativeChinese.enabled,
+          failed: Boolean(hostNativeChinese.error && !hostNativeChinese.enabled),
+          onClick: () => void hostNativeChinese.choose(false),
+        },
+        {
+          label: t('hostNativeChineseOn'),
+          attrs: { 'data-host-native-choice': 'true' },
+          active: Boolean(hostNativeChinese.enabled),
+          failed: Boolean(hostNativeChinese.error && hostNativeChinese.enabled),
+          onClick: () => void hostNativeChinese.choose(true),
+        },
+      ]));
+      if (nativeI18n) {
+        const restoreBtn = el('button', 'hs-seg-btn', nativeI18n.busy ? '…' : t('hostNativeChineseRestore'));
+        restoreBtn.type = 'button';
+        restoreBtn.setAttribute('data-testid', 'native-i18n-restore');
+        restoreBtn.addEventListener('click', () => void nativeI18n.act('restore'));
+        nativeCtrl.appendChild(restoreBtn);
+      }
+      let nativeHint = t('hostNativeChineseHint');
+      if (nativeI18n?.restored) nativeHint += ' ' + t('hostNativeChineseRestoreDone');
+      else if (nativeI18n?.error === 'no-backup') nativeHint += ' ' + t('hostNativeChineseNoBackup');
+      else if (nativeI18n?.error) nativeHint += ' ' + t('hostNativeChineseRestoreFailed');
+      addRow(secCore, t('hostNativeChinese'), nativeCtrl, nativeHint, 'hostNativeChinese');
+    }
     if (menuPatch) {
       menuPatch.ensure?.();
       const mpState = menuPatch.state;
+      const localizationOn = hostUiLocalization?.enabled === true;
       let statusKey = 'menuPatchStatusLoading';
       let tone = '';
       if (menuPatch.busy) {
@@ -1966,9 +2081,10 @@ module.exports = function createHostSettings({
           statusKey = 'menuPatchStatusUnsupported';
         } else if (mpState.state === 'patched') {
           statusKey = mpState.current ? 'menuPatchStatusInstalled' : 'menuPatchStatusStale';
-          tone = mpState.current ? 'ok' : 'warn';
+          tone = mpState.autoRepatched === true || !mpState.current ? 'warn' : 'ok';
         } else {
           statusKey = 'menuPatchStatusMissing';
+          if (mpState.state === 'unpatched' && localizationOn) tone = 'warn';
         }
       }
       const ctrl = el('div', 'hs-menu-patch');
@@ -1993,7 +2109,51 @@ module.exports = function createHostSettings({
       let hint = t('menuPatchHint');
       if (menuPatch.applied) hint += ' ' + t('menuPatchRelaunchHint');
       if (menuPatch.error === 'eperm' && menuPatch.manualCommand) hint += ' ' + t('menuPatchManualHint') + menuPatch.manualCommand;
+      if (mpState?.autoRepatched === true) hint += ' ' + t('menuPatchAutoRepatchHint');
+      if (mpState?.autoRepatchError) hint += ' ' + t('menuPatchAutoRepatchFailedHint') + (mpState.autoRepatchManualCommand || '');
       addRow(secCore, t('menuPatch'), ctrl, hint, 'menuPatch');
+    }
+    addRow(
+      secCore,
+      t('autoExpandBlocks'),
+      segGroup(t('autoExpandBlocks'), [
+        {
+          label: t('autoExpandBlocksOff'),
+          attrs: { 'data-auto-expand-blocks-choice': 'false' },
+          active: !autoExpandBlocks?.enabled,
+          failed: Boolean(autoExpandBlocks?.error && !autoExpandBlocks?.enabled),
+          onClick: () => void autoExpandBlocks?.choose?.(false),
+        },
+        {
+          label: t('autoExpandBlocksOn'),
+          attrs: { 'data-auto-expand-blocks-choice': 'true' },
+          active: Boolean(autoExpandBlocks?.enabled),
+          failed: Boolean(autoExpandBlocks?.error && autoExpandBlocks?.enabled),
+          onClick: () => void autoExpandBlocks?.choose?.(true),
+        },
+      ]),
+      t('autoExpandBlocksHint'),
+      'autoExpandBlocks'
+    );
+    if (autoExpandBlocks?.enabled) {
+      const kindWrap = el('div', 'hs-kind-list');
+      kindWrap.setAttribute('data-auto-expand-kinds', 'true');
+      for (const kind of expandKindValues) {
+        const row = el('div', 'hs-kind-row');
+        row.dataset.autoExpandKindRow = kind;
+        const sw = el('button', 'hs-switch');
+        sw.type = 'button';
+        sw.setAttribute('data-auto-expand-kind', kind);
+        sw.setAttribute('role', 'switch');
+        sw.setAttribute('aria-checked', String(Boolean(autoExpandKinds?.kinds?.includes(kind))));
+        sw.setAttribute('aria-label', `${t('autoExpandKinds')}: ${t(expandKindLabelKey(kind))}`);
+        if (autoExpandKinds?.error) sw.setAttribute('data-save-failed', 'true');
+        sw.addEventListener('click', () => chooseAutoExpandKind(kind));
+        row.appendChild(el('span', 'hs-kind-label', t(expandKindLabelKey(kind))));
+        row.appendChild(sw);
+        kindWrap.appendChild(row);
+      }
+      addRow(secCore, t('autoExpandKinds'), kindWrap, t('autoExpandKindsHint'), 'autoExpandKinds');
     }
     const curCacheChipMode = cacheChipMode?.value || (inlineCacheHit?.enabled === false ? 'tokens' : 'both');
     const chooseCacheMode = mode => (cacheChipMode?.choose ? cacheChipMode.choose(mode) : inlineCacheHit?.choose?.(mode !== 'tokens'));
@@ -2420,6 +2580,26 @@ module.exports = function createHostSettings({
         },
       ])
     );
+    addRow(
+      secBar,
+      t('estimatedCostToggle'),
+      segGroup(t('estimatedCostToggle'), [
+        {
+          label: t('estimatedCostOff'),
+          attrs: { 'data-estimated-cost-choice': 'false' },
+          active: estimatedCost?.enabled === false,
+          failed: Boolean(estimatedCost?.error && estimatedCost?.enabled === false),
+          onClick: () => void estimatedCost?.choose?.(false),
+        },
+        {
+          label: t('estimatedCostOn'),
+          attrs: { 'data-estimated-cost-choice': 'true' },
+          active: estimatedCost?.enabled !== false,
+          failed: Boolean(estimatedCost?.error && estimatedCost?.enabled !== false),
+          onClick: () => void estimatedCost?.choose?.(true),
+        },
+      ])
+    );
 
     const chipsWrap = el('div', 'hs-chips');
     const visibleCount = order.filter(id => !hiddenSet.has(id)).length;
@@ -2586,6 +2766,26 @@ module.exports = function createHostSettings({
           active: liveSessions?.enabled !== false,
           failed: Boolean(liveSessions?.error && liveSessions?.enabled !== false),
           onClick: () => void liveSessions?.choose?.(true),
+        },
+      ])
+    );
+    addRow(
+      secBar,
+      t('quotaForecastToggle'),
+      segGroup(t('quotaForecastToggle'), [
+        {
+          label: t('quotaForecastOff'),
+          attrs: { 'data-quota-forecast-choice': 'false' },
+          active: quotaForecast?.enabled === false,
+          failed: Boolean(quotaForecast?.error && quotaForecast?.enabled === false),
+          onClick: () => void quotaForecast?.choose?.(false),
+        },
+        {
+          label: t('quotaForecastOn'),
+          attrs: { 'data-quota-forecast-choice': 'true' },
+          active: quotaForecast?.enabled !== false,
+          failed: Boolean(quotaForecast?.error && quotaForecast?.enabled !== false),
+          onClick: () => void quotaForecast?.choose?.(true),
         },
       ])
     );

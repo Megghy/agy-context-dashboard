@@ -9,6 +9,8 @@ import { platformPaths } from '../../compat/platform.mjs';
 
 export const KEYRING_SERVICE = 'gemini';
 export const KEYRING_ACCOUNT = 'antigravity';
+// Antigravity 2.40+ migrates desktop sign-in to the unified session slot.
+export const KEYRING_UNIFIED_ACCOUNT = 'antigravity-unified';
 export const VAULT_KEY_SERVICE = 'antigravity-pulse';
 export const VAULT_KEY_ACCOUNT = 'accounts-vault-key-v1';
 export const GO_KEYRING_B64_PREFIX = 'go-keyring-base64:';
@@ -56,6 +58,18 @@ export function decodeDarwinKeyringSecret(stored) {
     if (decoded.startsWith('{')) return decoded;
   }
   return text;
+}
+
+// Unified-format credentials carry a literal boolean `"unified": true` flag.
+// Detection never fabricates or mutates the flag; it only inspects what the host wrote.
+export function isUnifiedCredentialJson(rawJson) {
+  if (typeof rawJson !== 'string' || !rawJson.trim()) return false;
+  try {
+    const parsed = JSON.parse(rawJson);
+    return Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.unified === true);
+  } catch {
+    return false;
+  }
 }
 
 export function validateWindowsCredentialSize(rawJson) {
@@ -468,23 +482,56 @@ export function createOsKeychainAdapter({
     );
   }
 
-  async function readAntigravityCredential() {
-    const raw = await readSecret(KEYRING_SERVICE, KEYRING_ACCOUNT);
+  function decodeSlotSecret(raw) {
     if (raw === null) return null;
     return platform === 'darwin' ? decodeDarwinKeyringSecret(raw) : raw;
   }
 
-  async function writeAntigravityCredential(rawJson) {
-    const payload = platform === 'darwin'
+  function encodeSlotSecret(rawJson) {
+    return platform === 'darwin'
       ? encodeDarwinKeyringSecret(rawJson)
       : platform === 'win32'
         ? encodeWindowsCredential(rawJson)
         : rawJson;
-    await writeSecret(KEYRING_SERVICE, KEYRING_ACCOUNT, payload);
+  }
+
+  // Read the raw (undecoded) contents of both Antigravity credential slots in one pass.
+  async function readKeychainSlots() {
+    const [legacyRaw, unifiedRaw] = await Promise.all([
+      readSecret(KEYRING_SERVICE, KEYRING_ACCOUNT),
+      readSecret(KEYRING_SERVICE, KEYRING_UNIFIED_ACCOUNT),
+    ]);
+    const legacy = decodeSlotSecret(legacyRaw);
+    const unified = decodeSlotSecret(unifiedRaw);
+    // The host treats itself as migrated once a unified session entry exists; a unified-shaped
+    // credential in either slot is definitive proof regardless of which slot currently holds it.
+    const migrated = unified !== null || isUnifiedCredentialJson(unified) || isUnifiedCredentialJson(legacy);
+    return { legacy, unified, unifiedSlotOccupied: unified !== null, hostMigrated: migrated };
+  }
+
+  async function readAntigravityCredential() {
+    const slots = await readKeychainSlots();
+    // Unified session entries shadow legacy entries once the host migrates.
+    if (slots.unified !== null) return slots.unified;
+    return slots.legacy;
+  }
+
+  // Route writes by credential shape: unified-shaped payloads belong in the unified slot and
+  // legacy payloads stay in the legacy slot (never write the same credential into both slots).
+  function writeSlotForCredential(rawJson) {
+    return isUnifiedCredentialJson(rawJson) ? KEYRING_UNIFIED_ACCOUNT : KEYRING_ACCOUNT;
+  }
+
+  async function writeAntigravityCredential(rawJson) {
+    const payload = encodeSlotSecret(rawJson);
+    await writeSecret(KEYRING_SERVICE, writeSlotForCredential(rawJson), payload);
   }
 
   async function deleteAntigravityCredential() {
-    await deleteSecret(KEYRING_SERVICE, KEYRING_ACCOUNT);
+    await Promise.all([
+      deleteSecret(KEYRING_SERVICE, KEYRING_ACCOUNT),
+      deleteSecret(KEYRING_SERVICE, KEYRING_UNIFIED_ACCOUNT),
+    ]);
   }
 
   async function readOrCreateVaultKey() {
@@ -515,6 +562,7 @@ export function createOsKeychainAdapter({
     readSecret,
     writeSecret,
     deleteSecret,
+    readKeychainSlots,
     readAntigravityCredential,
     writeAntigravityCredential,
     deleteAntigravityCredential,

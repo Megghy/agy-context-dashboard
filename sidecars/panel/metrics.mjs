@@ -151,11 +151,67 @@ function unionSeconds(intervals) {
   return total / 1000;
 }
 
+function inferStepApiProvider(rawProvider, rawModel) {
+  if (typeof rawProvider === 'string' && /GOOGLE_GEMINI|OPENAI|ANTHROPIC/i.test(rawProvider)) return rawProvider;
+  const hint = String(rawModel || '').toLowerCase();
+  if (/\bclaude\b|anthropic|\bsonnet\b|\bopus\b|\bhaiku\b/.test(hint)) return 'API_PROVIDER_ANTHROPIC';
+  if (/\bgpt\b|openai|\bo[134]\b/.test(hint)) return 'API_PROVIDER_OPENAI';
+  if (/\bgemini\b|neon|carbon|argon|hydrogen|helium|orchestrator|google/.test(hint)) return 'API_PROVIDER_GOOGLE_GEMINI';
+  return '';
+}
+
+function stepSettledTokens(usage) {
+  const input = tokenCount(usage?.inputTokens);
+  if (input === null) return null;
+  const read = usage.cacheReadTokens === undefined ? 0 : tokenCount(usage.cacheReadTokens);
+  const write = usage.cacheWriteTokens === undefined ? 0 : tokenCount(usage.cacheWriteTokens);
+  const out = usage.outputTokens === undefined ? 0 : tokenCount(usage.outputTokens);
+  if (read === null || write === null || out === null) return null;
+  const totalInput = tokenCount(input + read + write);
+  return totalInput !== null && totalInput > 0 ? tokenCount(totalInput + out) : null;
+}
+
+function stepFallbackGenerators(steps) {
+  const out = [];
+  for (let i = 0; i < steps.length; i++) {
+    const meta = steps[i]?.metadata;
+    const rawUsage = meta?.modelUsage;
+    if (!rawUsage || typeof rawUsage !== 'object') continue;
+    const hasPositive = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'responseOutputTokens', 'thinkingOutputTokens']
+      .some(k => { const n = tokenCount(rawUsage[k]); return n !== null && n > 0; });
+    if (!hasPositive) continue;
+    const rawModel = typeof meta.generatorModel === 'string' && meta.generatorModel.trim()
+      ? meta.generatorModel.trim()
+      : (rawUsage.model !== undefined && rawUsage.model !== null && String(rawUsage.model) !== '0' ? String(rawUsage.model) : '');
+    const apiProvider = inferStepApiProvider(rawUsage.apiProvider, rawModel);
+    const usage = apiProvider && !rawUsage.apiProvider ? { ...rawUsage, apiProvider } : rawUsage;
+    const settled = settledUsageTokens(usage) ?? stepSettledTokens(usage);
+    const createdAt = typeof meta.createdAt === 'string' ? meta.createdAt : undefined;
+    out.push({
+      stepIndices: [i],
+      chatModel: {
+        model: rawModel,
+        usage,
+        ...(createdAt || settled !== null ? {
+          chatStartMetadata: {
+            ...(createdAt ? { createdAt } : {}),
+            ...(settled !== null ? { contextWindowMetadata: { estimatedTokensUsed: settled, maxContextTokens: null } } : {}),
+          },
+        } : {}),
+      },
+    });
+  }
+  return out.length ? out : null;
+}
+
 export function trajectoryMetrics(response, storage = null, options = null) {
   const trajectory = response.trajectory || {};
-  const generators = trajectory.generatorMetadata || [];
+  const rawGenerators = trajectory.generatorMetadata || [];
   const samples = storage?.samples || [], ids = storage?.ids || new Map();
   const steps = trajectory.steps || [];
+  const generators = (!storage && !rawGenerators.some(g => g?.chatModel?.usage))
+    ? (stepFallbackGenerators(steps) || rawGenerators)
+    : rawGenerators;
   const stepPhases = new Uint8Array(steps.length);
   const stepTurns = new Int32Array(steps.length);
   const orchTurns = new Set();
@@ -692,6 +748,9 @@ export function trajectoryMetrics(response, storage = null, options = null) {
     const sampledAt = lastChat?.chatStartMetadata?.createdAt;
     if (lastMax > 0 && lastSettled !== null) {
       return contextMetrics({ estimatedTokensUsed: lastSettled, maxContextTokens: lastMax }, { model: lastModelFmt, sampledAt, estimated: false });
+    }
+    if (lastMax === null && lastSettled !== null) {
+      return contextMetrics({ estimatedTokensUsed: lastSettled, maxContextTokens: null }, { model: lastModelFmt, sampledAt, estimated: false });
     }
     const lastModelNorm = formatModelName(lastModelRaw, { stripBuiltInExecutorTag: stripBuiltInExecTagFinal }) || '';
     if (lastMax > 0 && lastSettled === null && lastEst !== null && lastSettledContext &&

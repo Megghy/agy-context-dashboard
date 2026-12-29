@@ -12,6 +12,7 @@ import { basename, join, posix, resolve, win32 } from 'node:path';
 import {
   createOsKeychainAdapter,
   encodeWindowsCredential,
+  isUnifiedCredentialJson,
 } from './account-keychain.mjs';
 import { maskAccountEmail } from './quota-snapshots.mjs';
 
@@ -975,8 +976,14 @@ export class AccountManager {
 
     let liveRaw = null;
     let vault = emptyVault();
+    let slots = null;
     try {
-      liveRaw = await this.keychain.readAntigravityCredential();
+      if (typeof this.keychain.readKeychainSlots === 'function') {
+        slots = await this.keychain.readKeychainSlots();
+        liveRaw = slots.unified !== null && slots.unified !== undefined ? slots.unified : slots.legacy;
+      } else {
+        liveRaw = await this.keychain.readAntigravityCredential();
+      }
       vault = await this.readVault();
     } catch (err) {
       const code = err?.code || 'KEYCHAIN_ERROR';
@@ -1034,6 +1041,13 @@ export class AccountManager {
     );
     let currentAccountId = null;
 
+    // Hosts migrate to the unified session model once a `gemini/antigravity-unified` entry
+    // exists or any live slot holds a unified-shaped credential. Vault entries captured before
+    // that migration are legacy-shaped and cannot survive a host restart, so they require re-auth.
+    const hostUnifiedMode = slots
+      ? slots.hostMigrated === true
+      : isUnifiedCredentialJson(liveRaw);
+
     const nowMs = this.now();
     const accounts = vault.accounts.map(entry => {
       const active = Boolean(liveIdentity && matchesIdentity(entry, liveIdentity));
@@ -1041,6 +1055,7 @@ export class AccountManager {
       const useLive = active && matchesLiveQuota(entry);
       const snap = useLive ? liveQuota : this.findQuotaSnapshot(quotaIndex, entry);
       const health = inspectCredentialHealth(entry.rawCredential, nowMs);
+      const unifiedMismatch = hostUnifiedMode && !isUnifiedCredentialJson(entry.rawCredential);
       return {
         id: entry.id,
         maskedLabel: entry.maskedLabel,
@@ -1053,7 +1068,8 @@ export class AccountManager {
         quotaLive: useLive,
         quotaUpdatedAt: snap?.quotaUpdatedAt || null,
         groups: Array.isArray(snap?.groups) ? snap.groups : [],
-        requiresReauth: health.locallyExpired,
+        requiresReauth: health.locallyExpired || unifiedMismatch,
+        unifiedMismatch,
         staleWarning: health.staleWarning,
         tokenExpiry: health.tokenExpiry,
       };
@@ -1094,6 +1110,7 @@ export class AccountManager {
       currentAccountId,
       restartRequired: this.restartRequired,
       switchIncomplete: vault.switchIncomplete,
+      hostUnifiedMode,
       accounts,
       uncollectedLogin,
       stashedLogin,
@@ -1265,6 +1282,13 @@ export class AccountManager {
         };
       }
 
+      // Slot state is read once up front; the fail-closed mismatch decision happens after the
+      // already-active check below so an already-active unified login can self-heal the vault entry.
+      let switchSlots = null;
+      if (typeof this.keychain.readKeychainSlots === 'function') {
+        switchSlots = await this.keychain.readKeychainSlots().catch(() => null);
+      }
+
       if (this.platform === 'win32') encodeWindowsCredential(target.rawCredential);
 
       // Step 1: Capture current live keychain login so no token refresh or unknown login is lost.
@@ -1306,6 +1330,22 @@ export class AccountManager {
           restartRequired: this.restartRequired,
           fallbackSynced: fallbackSync?.synced === true,
           scopeCleared: scopeClear?.cleared === true,
+          status: await this.buildStatus(),
+        };
+      }
+
+      // Fail closed on unified hosts when the vault entry is still legacy-shaped: writing it would
+      // produce a false-positive switch that the host discards on restart, forcing an interactive
+      // sign-in back onto the previously active browser account. Re-auth re-captures in unified format.
+      const hostUnifiedMode = switchSlots
+        ? switchSlots.hostMigrated === true
+        : isUnifiedCredentialJson(liveRaw);
+      if (hostUnifiedMode && !isUnifiedCredentialJson(target.rawCredential)) {
+        return {
+          ok: false,
+          code: 'UNIFIED_REAUTH_REQUIRED',
+          error: 'Antigravity 2.40+ uses unified sign-in; this saved credential predates that migration. Click Re-auth to sign in again.',
+          unifiedMismatch: true,
           status: await this.buildStatus(),
         };
       }
@@ -1447,8 +1487,14 @@ export class AccountManager {
         };
       }
 
-      // Backup current active login before spawning official agy acp --login.
-      const rawBeforeLogin = await this.keychain.readAntigravityCredential();
+      // Backup current active login before spawning official CLI login.
+      const slots = typeof this.keychain.readKeychainSlots === 'function'
+        ? await this.keychain.readKeychainSlots()
+        : null;
+      const rawBeforeLogin = slots
+        ? (slots.unified !== null && slots.unified !== undefined ? slots.unified : slots.legacy)
+        : await this.keychain.readAntigravityCredential();
+      const hostUnified = Boolean(slots?.hostMigrated || isUnifiedCredentialJson(rawBeforeLogin));
       const backupCredential = rawBeforeLogin && !isLoggedOutMetadataJson(rawBeforeLogin) ? rawBeforeLogin : null;
       const priorIdentity = backupCredential ? parseCredentialIdentity(backupCredential) : null;
       if (backupCredential) {
@@ -1477,11 +1523,6 @@ export class AccountManager {
       };
       this.activeLogin = flow;
 
-      let resolveUrl;
-      const urlPromise = new Promise(r => { resolveUrl = r; });
-      let resolveExit;
-      flow.exitPromise = new Promise(r => { resolveExit = r; });
-
       const spawnEnv = await prepareLoginSpawnEnv({
         env: this.env,
         platform: this.platform,
@@ -1494,108 +1535,145 @@ export class AccountManager {
         env: spawnEnv,
         ...(this.home && this.existsSyncImpl(this.home) ? { cwd: this.home } : {}),
       };
-      const child = this.spawnImpl(cliPath, ['acp', '--login'], spawnOpts);
-      flow.child = child;
 
-      let buffer = '';
-      const onOutput = chunk => {
-        buffer += String(chunk);
-        if (buffer.length > 16384) buffer = buffer.slice(-8192);
-        if (!flow.authUrl) {
-          const parsed = parseAuthorizationUrl(buffer);
-          if (parsed) {
-            flow.parsedAuth = parsed;
-            flow.authUrl = parsed.authUrl;
-            flow.status = 'awaiting_paste';
-            resolveUrl({ found: true, authUrl: parsed.authUrl });
-          }
-        }
-      };
-      child.stdout?.setEncoding?.('utf8');
-      child.stderr?.setEncoding?.('utf8');
-      child.stdout?.on?.('data', onOutput);
-      child.stderr?.on?.('data', onOutput);
+      const runLoginAttempt = async cliArgs => {
+        flow.status = 'starting';
+        flow.authUrl = null;
+        flow.parsedAuth = null;
+        flow.error = null;
 
-      child.on?.('error', err => {
-        flow.status = 'error';
-        flow.error = err?.message || 'Failed to launch agy acp --login';
-        resolveUrl({ found: false, error: flow.error });
-        resolveExit({ code: -1, error: flow.error });
-      });
+        let resolveUrl;
+        const urlPromise = new Promise(r => { resolveUrl = r; });
+        let resolveExit;
+        flow.exitPromise = new Promise(r => { resolveExit = r; });
 
-      child.on?.('close', code => {
-        resolveUrl({ found: Boolean(flow.authUrl), exited: true, code });
-        resolveExit({ code });
-      });
+        const child = this.spawnImpl(cliPath, cliArgs, spawnOpts);
+        flow.child = child;
 
-      flow.completionDone = flow.exitPromise.then(({ code, error }) => this.enqueue(async () => {
-        clearTimeout(flow.ttlTimer);
-        if (this.activeLogin !== flow) return { ok: false, cancelled: true };
-        if (code === 0) {
-          try {
-            const freshRaw = await this.keychain.readAntigravityCredential();
-            const freshId = freshRaw ? parseCredentialIdentity(freshRaw) : null;
-            if (!freshRaw || !freshId) {
-              throw makeCodedError('LOGIN_NO_CREDENTIAL', 'Official sign-in finished without writing a readable credential');
+        let buffer = '';
+        const onOutput = chunk => {
+          buffer += String(chunk);
+          if (buffer.length > 16384) buffer = buffer.slice(-8192);
+          if (!flow.authUrl) {
+            const parsed = parseAuthorizationUrl(buffer);
+            if (parsed) {
+              flow.parsedAuth = parsed;
+              flow.authUrl = parsed.authUrl;
+              flow.status = 'awaiting_paste';
+              resolveUrl({ found: true, authUrl: parsed.authUrl });
             }
-            const vault = await this.readVault();
-            const saved = this.upsertAccountInVault(vault, freshRaw, freshId);
-            await this.writeVault(vault);
-            await this.keychain.syncStandaloneFallbackFile(freshRaw).catch(() => {});
-            await this.keychain.clearDesktopUserScope().catch(() => {});
-            if (!flow.priorIdentity || !matchesIdentity(saved, flow.priorIdentity)) this.restartRequired = true;
-            flow.status = 'completed';
-            flow.error = null;
-            this.lastLoginOutcome = {
-              flowId,
-              status: 'completed',
-              accountId: saved.id,
-              error: null,
-              finishedAt: new Date(this.now()).toISOString(),
-            };
-            if (this.activeLogin === flow) this.activeLogin = null;
-            return { ok: true, accountId: saved.id };
-          } catch (err) {
-            await this.restoreLoginBackup(flow);
-            flow.status = 'error';
-            flow.error = err?.message || 'Could not enroll signed-in account';
-            this.lastLoginOutcome = {
-              flowId,
-              status: 'error',
-              accountId: null,
-              error: flow.error,
-              finishedAt: new Date(this.now()).toISOString(),
-            };
-            if (this.activeLogin === flow) this.activeLogin = null;
-            return { ok: false, error: flow.error };
           }
-        }
-        await this.restoreLoginBackup(flow);
-        flow.status = 'error';
-        flow.error = error || `Official sign-in exited with code ${code}`;
-        this.lastLoginOutcome = {
-          flowId,
-          status: 'error',
-          accountId: null,
-          error: flow.error,
-          finishedAt: new Date(this.now()).toISOString(),
         };
-        if (this.activeLogin === flow) this.activeLogin = null;
-        return { ok: false, error: flow.error };
-      }));
+        child.stdout?.setEncoding?.('utf8');
+        child.stderr?.setEncoding?.('utf8');
+        child.stdout?.on?.('data', onOutput);
+        child.stderr?.on?.('data', onOutput);
 
-      flow.ttlTimer = setTimeout(() => {
-        if (this.activeLogin === flow) {
-          void this.cleanupActiveLogin({ restoreBackup: true });
+        child.on?.('error', err => {
+          flow.status = 'error';
+          flow.error = err?.message || `Failed to launch agy ${cliArgs.join(' ')}`;
+          resolveUrl({ found: false, error: flow.error });
+          resolveExit({ code: -1, error: flow.error });
+        });
+
+        child.on?.('close', code => {
+          resolveUrl({ found: Boolean(flow.authUrl), exited: true, code });
+          resolveExit({ code });
+        });
+
+        flow.completionDone = flow.exitPromise.then(({ code, error }) => this.enqueue(async () => {
+          if (this.activeLogin !== flow || flow.child !== child) return { ok: false, cancelled: true };
+          clearTimeout(flow.ttlTimer);
+          if (code === 0) {
+            try {
+              const freshRaw = await this.keychain.readAntigravityCredential();
+              const freshId = freshRaw ? parseCredentialIdentity(freshRaw) : null;
+              if (!freshRaw || !freshId) {
+                throw makeCodedError('LOGIN_NO_CREDENTIAL', 'Official sign-in finished without writing a readable credential');
+              }
+              const vault = await this.readVault();
+              const saved = this.upsertAccountInVault(vault, freshRaw, freshId);
+              await this.writeVault(vault);
+              await this.keychain.syncStandaloneFallbackFile(freshRaw).catch(() => {});
+              await this.keychain.clearDesktopUserScope().catch(() => {});
+              if (!flow.priorIdentity || !matchesIdentity(saved, flow.priorIdentity)) this.restartRequired = true;
+              flow.status = 'completed';
+              flow.error = null;
+              this.lastLoginOutcome = {
+                flowId,
+                status: 'completed',
+                accountId: saved.id,
+                error: null,
+                finishedAt: new Date(this.now()).toISOString(),
+              };
+              if (this.activeLogin === flow) this.activeLogin = null;
+              return { ok: true, accountId: saved.id };
+            } catch (err) {
+              await this.restoreLoginBackup(flow);
+              flow.status = 'error';
+              flow.error = err?.message || 'Could not enroll signed-in account';
+              this.lastLoginOutcome = {
+                flowId,
+                status: 'error',
+                accountId: null,
+                error: flow.error,
+                finishedAt: new Date(this.now()).toISOString(),
+              };
+              if (this.activeLogin === flow) this.activeLogin = null;
+              return { ok: false, error: flow.error };
+            }
+          }
+          await this.restoreLoginBackup(flow);
+          flow.status = 'error';
+          flow.error = error || `Official sign-in exited with code ${code}`;
+          this.lastLoginOutcome = {
+            flowId,
+            status: 'error',
+            accountId: null,
+            error: flow.error,
+            finishedAt: new Date(this.now()).toISOString(),
+          };
+          if (this.activeLogin === flow) this.activeLogin = null;
+          return { ok: false, error: flow.error };
+        }));
+
+        let waitTimeoutId = 0;
+        const waitTimer = new Promise(resolve => {
+          waitTimeoutId = setTimeout(() => resolve({ timedOut: true }), this.loginUrlTimeoutMs);
+          waitTimeoutId.unref?.();
+        });
+        const outcome = await Promise.race([urlPromise, waitTimer]);
+        clearTimeout(waitTimeoutId);
+
+        if (outcome?.found && flow.authUrl) {
+          flow.ttlTimer = setTimeout(() => {
+            if (this.activeLogin === flow) {
+              void this.cleanupActiveLogin({ restoreBackup: true });
+            }
+          }, this.loginTtlMs);
+          flow.ttlTimer.unref?.();
+          return { outcome, buffer };
         }
-      }, this.loginTtlMs);
-      flow.ttlTimer.unref?.();
+        if (outcome?.exited && outcome.code === 0) {
+          return { outcome, buffer };
+        }
+        // Detach failed/timed-out attempt before any fallback retry or final cleanup.
+        flow.child = null;
+        try {
+          if (!child.killed && child.exitCode === null) child.kill('SIGTERM');
+        } catch {}
+        return { outcome, buffer };
+      };
 
-      const waitTimer = new Promise(resolve => {
-        const t = setTimeout(() => resolve({ timedOut: true }), this.loginUrlTimeoutMs);
-        t.unref?.();
-      });
-      const outcome = await Promise.race([urlPromise, waitTimer]);
+      const primaryArgs = hostUnified ? ['login', '--no-browser'] : ['acp', '--login'];
+      let { outcome, buffer } = await runLoginAttempt(primaryArgs);
+      if (!outcome?.found && !(outcome?.exited && outcome.code === 0)) {
+        const shouldTryUnifiedLogin = !hostUnified && /unified Google session is active|run ['"]?agy login['"]?/i.test(buffer);
+        const shouldTryLegacyAcp = hostUnified && /unknown command.*"?login"?|unknown flag.*--?no-browser|flag provided but not defined.*no-browser|unrecognized option.*--?no-browser/i.test(buffer);
+        if (shouldTryUnifiedLogin || shouldTryLegacyAcp) {
+          ({ outcome, buffer } = await runLoginAttempt(shouldTryUnifiedLogin ? ['login', '--no-browser'] : ['acp', '--login']));
+        }
+      }
 
       if (outcome?.found && flow.authUrl) {
         return {
@@ -1613,13 +1691,21 @@ export class AccountManager {
         };
       }
       await this.cleanupActiveLogin({ restoreBackup: true });
-      const unsupportedFlag = /unknown flag.*--login|flag provided but not defined.*login|unrecognized option.*--login/i.test(buffer);
+      const unsupportedFlag = /(?:unknown flag|flag provided but not defined|unrecognized option).*--?(?:login|no-browser)|unknown command.*"?login"?/i.test(buffer);
+      const cleanOutputLine = buffer
+        .replace(ANSI_RE, '')
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .find(line => line && !/https?:\/\//i.test(line));
+      const exitDetail = !outcome?.timedOut && outcome?.exited && cleanOutputLine
+        ? cleanOutputLine.slice(0, 160)
+        : null;
       return {
         ok: false,
         code: unsupportedFlag ? 'CLI_LOGIN_UNSUPPORTED' : (outcome?.timedOut ? 'LOGIN_START_TIMEOUT' : 'LOGIN_START_FAILED'),
         error: unsupportedFlag
-          ? 'Installed agy CLI does not support acp --login; sign in natively and click Collect current account.'
-          : (outcome?.error || 'Official CLI did not emit a sign-in link in time'),
+          ? 'Installed agy CLI does not support interactive sign-in; sign in natively and click Collect current account.'
+          : (outcome?.error || exitDetail || 'Official CLI did not emit a sign-in link in time'),
         status: await this.buildStatus(),
       };
     }).then(async initial => {

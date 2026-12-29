@@ -112,7 +112,54 @@ body{margin:0;background:#ffffff;color:#202631;font:13px sans-serif;padding:24px
   </div>
 </div>
 <div class="rounded-composer"><div class="editor" contenteditable="true" role="combobox" aria-label="Message input"></div><div class="actions"><div class="left"><button aria-label="Add context">＋</button><button data-testid="model-selector-trigger">Gemini 4 Hydrogen (High)</button></div><div class="right"><button aria-label="Record voice memo">♩</button><button aria-label="Send message">➜</button></div></div></div>
+<div id="expand-fixture" style="max-width:820px;margin:16px auto 0">
+  <div data-testid="agent-response" id="agent-fixture">
+    <div data-testid="system-message-row"><div><button type="button" aria-expanded="false" data-expand-fixture-button="initial">Hook Json SessionStart</button><div data-expand-content hidden>synthetic hook expansion target</div></div></div>
+    <div data-testid="system-message-row"><div><button type="button" aria-expanded="false" data-expand-fixture-button="system-other">System Message</button><div data-expand-content hidden>non-hook system block</div></div></div>
+    <div data-testid="system-message-row" hidden><div><button type="button" aria-expanded="false" data-expand-fixture-button="hidden-row">Hook Json HiddenRow</button><div data-expand-content hidden>hidden row</div></div></div>
+    <div data-testid="system-message-row"><div><button type="button" aria-expanded="false" disabled data-expand-fixture-button="disabled-button">Hook Json DisabledButton</button><div data-expand-content hidden>disabled button</div></div></div>
+    <div><button type="button" data-testid="worked-for-collapsible" aria-expanded="false" data-expand-fixture-button="work">Worked for 2m</button><div data-expand-content hidden>work details</div></div>
+    <div><button type="button" data-testid="tool-group-collapsible" aria-expanded="false" data-expand-fixture-button="tools">Explored files</button><div data-expand-content hidden>tool group details</div></div>
+    <div><button type="button" data-testid="progress-updates-collapsible" aria-expanded="false" data-expand-fixture-button="progress">Progress updates</button><div data-expand-content hidden>progress details</div></div>
+    <div><button type="button" data-testid="subagent-group-collapsible" aria-expanded="false" data-expand-fixture-button="subagent">Subagent group</button><div data-expand-content hidden>subagent details</div></div>
+    <div><button type="button" data-testid="thinking-collapsible-trigger" aria-expanded="false" data-expand-fixture-button="thinking">Thought for 3s</button><div data-expand-content hidden>thinking details</div></div>
+    <div data-step-index="4"><div><div role="button" aria-expanded="false" data-expand-fixture-button="command">Ran npm test</div><div data-expand-content hidden>command output</div></div></div>
+    <div data-testid="run-command-step"><div role="button" aria-expanded="false" data-expand-fixture-button="command-static">Ran static shape command</div><div data-expand-content hidden>static command output</div></div>
+    <div data-step-index="5"><div><button type="button" data-testid="markdown-table-menu" aria-expanded="false" data-expand-fixture-button="markdown-menu"></button></div></div>
+    <button type="button" data-testid="step-plan-chip" aria-expanded="false" data-expand-fixture-button="step-plan">6/6 steps</button>
+    <div role="button" aria-expanded="false" data-expand-fixture-button="generic-tool">Analyzed README.md</div>
+  </div>
+  <div><div><button type="button" aria-expanded="false" data-expand-fixture-button="outside-row">Hook Json OutsideRow</button><div data-expand-content hidden>outside agent response</div></div></div>
+</div>
 <script>
+window.__expandFixtureClicks=[];
+function expandFixtureShell(button){
+  const root=button.closest('[data-testid="run-command-step"]')||button.parentElement;
+  return root?.querySelector('[data-expand-content]');
+}
+function insertNestedTools(){
+  if(document.querySelector('[data-expand-fixture-button="nested-tools"]'))return;
+  const wrap=document.createElement('div');
+  wrap.innerHTML='<button type="button" data-testid="tool-group-collapsible" aria-expanded="false" data-expand-fixture-button="nested-tools">Explored nested files</button><div data-expand-content hidden>nested tool details</div>';
+  document.getElementById('agent-fixture').append(wrap);
+}
+function insertNestedCommand(){
+  if(document.querySelector('[data-expand-fixture-button="nested-command"]'))return;
+  const wrap=document.createElement('div');
+  wrap.innerHTML='<div data-step-index="nested"><div><div role="button" aria-expanded="false" data-expand-fixture-button="nested-command">Ran nested command</div><div data-expand-content hidden>nested command output</div></div></div>';
+  document.getElementById('agent-fixture').append(wrap);
+}
+document.addEventListener('click',event=>{
+  const button=event.target.closest?.('[data-expand-fixture-button]');
+  if(!button)return;
+  window.__expandFixtureClicks.push(button.dataset.expandFixtureButton);
+  const expanded=button.getAttribute('aria-expanded')==='true';
+  button.setAttribute('aria-expanded',String(!expanded));
+  const content=expandFixtureShell(button);
+  if(content)content.hidden=expanded;
+  if(!expanded&&button.dataset.expandFixtureButton==='work')insertNestedTools();
+  if(!expanded&&button.dataset.expandFixtureButton==='nested-tools')insertNestedCommand();
+});
 if (location.pathname === '/') history.replaceState({}, '', '/c/${cid}');
 window.agPulseHost = {
   getMetrics: async () => await (await fetch('/api/metrics')).json(),
@@ -186,6 +233,18 @@ const server = createServer(async (req, res) => {
       res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: true, accountId: 'aaaaaaaaaaaaaaaa', status: mockAccounts })); return;
     }
     if (payload.action === 'switch') {
+      const targetRow = mockAccounts.accounts.find(a => a.id === payload.accountId);
+      if (mockAccounts.hostUnifiedMode === true && targetRow?.unifiedMismatch === true) {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          ok: false,
+          code: 'UNIFIED_REAUTH_REQUIRED',
+          error: 'Antigravity 2.40+ uses unified sign-in; this saved credential predates that migration. Click Re-auth to sign in again.',
+          unifiedMismatch: true,
+          status: mockAccounts,
+        }));
+        return;
+      }
       mockAccounts = {
         ...mockAccounts,
         currentAccountId: payload.accountId,
@@ -268,7 +327,6 @@ try {
 
   const navBtn = page.locator('[data-testid="sidebar-nav-item-antigravity-pulse"]');
   await navBtn.waitFor({ state: 'visible' });
-  console.log('SEGACTUAL:', JSON.stringify(await page.evaluate(() => window.__segProbe)));
   assert.equal(await navBtn.locator('.ag-pulse-sidebar-nav-label').textContent(), 'agy 上下文看板');
   assert.equal(await page.evaluate(() => {
     const group = document.querySelector('[data-testid="sidebar-navigation-items"]');
@@ -278,6 +336,172 @@ try {
     return custIdx >= 0 && pulseIdx === custIdx + 1;
   }), true);
   assert.equal(await page.locator('#native-workspace-pane').isVisible(), true);
+
+  // Issue #347 round 2: master off by default means zero host expansion clicks; inline settings exposes the master toggle.
+  await page.waitForTimeout(180);
+  assert.deepEqual(await page.evaluate(() => window.__expandFixtureClicks), []);
+  assert.equal(await page.locator('[data-expand-fixture-button="initial"]').getAttribute('aria-expanded'), 'false');
+  assert.equal(await page.locator('[data-expand-fixture-button="work"]').getAttribute('aria-expanded'), 'false');
+  await page.evaluate(() => {
+    const sr = document.getElementById('ag-pulse-status-bar').shadowRoot;
+    sr.querySelector('[data-card="context"]').click();
+    sr.getElementById('pulse-settings-toggle').click();
+  });
+  await page.waitForFunction(() => document.getElementById('ag-pulse-status-bar')?.shadowRoot?.getElementById('pulse-settings-dialog')?.hidden === false);
+  const inlineAutoRow = await page.evaluate(() => {
+    const sr = document.getElementById('ag-pulse-status-bar').shadowRoot;
+    const row = sr.querySelector('[data-setting-key="autoExpandBlocks"]');
+    return row ? {
+      text: row.textContent,
+      offPressed: row.querySelector('[data-auto-expand-blocks-choice="false"]')?.getAttribute('aria-pressed'),
+      onPressed: row.querySelector('[data-auto-expand-blocks-choice="true"]')?.getAttribute('aria-pressed'),
+      kindsMounted: Boolean(sr.querySelector('[data-setting-key="autoExpandKinds"]')),
+    } : null;
+  });
+  assert.ok(inlineAutoRow, 'inline settings exposes autoExpandBlocks');
+  assert.match(inlineAutoRow.text, /自动展开折叠区块/);
+  assert.equal(inlineAutoRow.offPressed, 'true');
+  assert.equal(inlineAutoRow.onPressed, 'false');
+  assert.equal(inlineAutoRow.kindsMounted, false);
+
+  // Master on expands the default non-thinking subset, including lazy work -> tool -> command chains.
+  await page.evaluate(() => document.getElementById('ag-pulse-status-bar').shadowRoot.querySelector('[data-auto-expand-blocks-choice="true"]').click());
+  await page.waitForFunction(async () => (await (await fetch('/api/preferences')).json()).autoExpandBlocks === true);
+  await page.waitForFunction(() => document.querySelector('[data-expand-fixture-button="nested-command"]')?.getAttribute('aria-expanded') === 'true');
+  assert.equal(prefs.autoExpandBlocks, true);
+  const expandedState = await page.evaluate(() => Object.fromEntries(['initial','system-other','hidden-row','disabled-button','outside-row','work','tools','progress','subagent','command','command-static','markdown-menu','nested-tools','nested-command','thinking','step-plan','generic-tool'].map(id => [id, document.querySelector(`[data-expand-fixture-button="${id}"]`)?.getAttribute('aria-expanded')])));
+  assert.deepEqual(expandedState, {
+    initial: 'true',
+    'system-other': 'true',
+    'hidden-row': 'false',
+    'disabled-button': 'false',
+    'outside-row': 'false',
+    work: 'true',
+    tools: 'true',
+    progress: 'true',
+    subagent: 'true',
+    command: 'true',
+    'command-static': 'true',
+    'markdown-menu': 'false',
+    'nested-tools': 'true',
+    'nested-command': 'true',
+    thinking: 'false',
+    'step-plan': 'false',
+    'generic-tool': 'false',
+  });
+  const firstClicks = await page.evaluate(() => window.__expandFixtureClicks);
+  for (const id of ['initial','system-other','work','tools','progress','subagent','command','command-static','nested-tools','nested-command']) {
+    assert.equal(firstClicks.filter(x => x === id).length, 1, `${id} expanded exactly once`);
+  }
+  for (const id of ['thinking','step-plan','markdown-menu','generic-tool','outside-row','disabled-button','hidden-row']) {
+    assert.equal(firstClicks.includes(id), false, `${id} must not be auto-expanded`);
+  }
+
+  // Hidden rows expand only after becoming visible; disabled controls remain untouched.
+  await page.evaluate(() => { document.querySelector('[data-expand-fixture-button="hidden-row"]').closest('[data-testid="system-message-row"]').hidden = false; });
+  await page.waitForFunction(() => document.querySelector('[data-expand-fixture-button="hidden-row"]')?.getAttribute('aria-expanded') === 'true');
+  assert.equal(await page.locator('[data-expand-fixture-button="disabled-button"]').getAttribute('aria-expanded'), 'false');
+
+  // Manual collapse wins over the observer and does not bounce back.
+  await page.evaluate(() => document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('pulse-settings-close').click());
+  await page.waitForFunction(() => document.getElementById('ag-pulse-status-bar')?.shadowRoot?.getElementById('pulse-settings-dialog')?.hidden === true);
+  await page.locator('[data-expand-fixture-button="initial"]').click();
+  await page.waitForTimeout(240);
+  assert.equal(await page.locator('[data-expand-fixture-button="initial"]').getAttribute('aria-expanded'), 'false');
+
+  // Inline kind switches: thinking is individually opt-in; disabling tools leaves later tool groups collapsed.
+  await page.evaluate(() => {
+    const sr = document.getElementById('ag-pulse-status-bar').shadowRoot;
+    sr.querySelector('[data-card="context"]').click();
+    sr.getElementById('pulse-settings-toggle').click();
+  });
+  await page.waitForFunction(() => document.getElementById('ag-pulse-status-bar')?.shadowRoot?.getElementById('pulse-settings-dialog')?.hidden === false);
+  const inlineKinds = await page.evaluate(() => {
+    const sr = document.getElementById('ag-pulse-status-bar').shadowRoot;
+    return [...sr.querySelectorAll('[data-auto-expand-kind]')].map(button => ({ kind: button.dataset.autoExpandKind, checked: button.getAttribute('aria-checked') }));
+  });
+  assert.deepEqual(inlineKinds, [
+    { kind: 'hooks', checked: 'true' },
+    { kind: 'work', checked: 'true' },
+    { kind: 'tools', checked: 'true' },
+    { kind: 'commands', checked: 'true' },
+    { kind: 'thinking', checked: 'false' },
+  ]);
+  await page.evaluate(() => document.getElementById('ag-pulse-status-bar').shadowRoot.querySelector('[data-auto-expand-kind="thinking"]').click());
+  await page.waitForFunction(async () => (await (await fetch('/api/preferences')).json()).autoExpandKinds?.includes('thinking') === true);
+  await page.waitForFunction(() => document.querySelector('[data-expand-fixture-button="thinking"]')?.getAttribute('aria-expanded') === 'true');
+  await page.evaluate(() => document.getElementById('ag-pulse-status-bar').shadowRoot.querySelector('[data-auto-expand-kind="thinking"]').click());
+  await page.waitForFunction(async () => (await (await fetch('/api/preferences')).json()).autoExpandKinds?.includes('thinking') === false);
+  await page.evaluate(() => document.getElementById('ag-pulse-status-bar').shadowRoot.querySelector('[data-auto-expand-kind="tools"]').click());
+  await page.waitForFunction(async () => (await (await fetch('/api/preferences')).json()).autoExpandKinds?.includes('tools') === false);
+
+  const insertHook = async id => page.evaluate(id => {
+    const row = document.createElement('div');
+    row.setAttribute('data-testid', 'system-message-row');
+    const wrap = document.createElement('div');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('aria-expanded', 'false');
+    button.setAttribute('data-expand-fixture-button', id);
+    button.textContent = 'Hook Json PreInvocation';
+    const content = document.createElement('div');
+    content.setAttribute('data-expand-content', '');
+    content.hidden = true;
+    content.textContent = 'synthetic hook expansion target';
+    wrap.append(button, content);
+    row.append(wrap);
+    document.getElementById('agent-fixture').append(row);
+  }, id);
+  const insertTool = async id => page.evaluate(id => {
+    const wrap = document.createElement('div');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('data-testid', 'tool-group-collapsible');
+    button.setAttribute('aria-expanded', 'false');
+    button.setAttribute('data-expand-fixture-button', id);
+    button.textContent = 'Explored dynamic files';
+    const content = document.createElement('div');
+    content.setAttribute('data-expand-content', '');
+    content.hidden = true;
+    wrap.append(button, content);
+    document.getElementById('agent-fixture').append(wrap);
+  }, id);
+  await insertHook('dynamic');
+  await insertTool('dynamic-tool');
+  await page.waitForFunction(() => document.querySelector('[data-expand-fixture-button="dynamic"]')?.getAttribute('aria-expanded') === 'true');
+  await page.waitForTimeout(240);
+  assert.equal(await page.locator('[data-expand-fixture-button="dynamic-tool"]').getAttribute('aria-expanded'), 'false');
+  assert.equal(await page.evaluate(() => window.__expandFixtureClicks.includes('dynamic-tool')), false);
+
+  // A visible aria-modal dialog blocks automation; removing it lets the pending row expand once.
+  await page.evaluate(() => {
+    const modal = document.createElement('div');
+    modal.id = 'blocking-expand-modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.textContent = 'Blocking confirmation';
+    modal.style.cssText = 'position:fixed;inset:20px;background:#fff;border:1px solid #333;z-index:9999';
+    document.body.append(modal);
+  });
+  await insertHook('blocked');
+  await page.waitForTimeout(240);
+  assert.equal(await page.locator('[data-expand-fixture-button="blocked"]').getAttribute('aria-expanded'), 'false');
+  await page.evaluate(() => document.getElementById('blocking-expand-modal').remove());
+  await page.waitForFunction(() => document.querySelector('[data-expand-fixture-button="blocked"]')?.getAttribute('aria-expanded') === 'true');
+
+  // Turning the master switch back off disconnects automation; rows inserted while off stay collapsed.
+  await page.evaluate(() => document.getElementById('ag-pulse-status-bar').shadowRoot.querySelector('[data-auto-expand-blocks-choice="false"]').click());
+  await page.waitForFunction(async () => (await (await fetch('/api/preferences')).json()).autoExpandBlocks === false);
+  await page.evaluate(() => document.getElementById('ag-pulse-status-bar').shadowRoot.getElementById('pulse-settings-close').click());
+  await insertHook('disabled');
+  await page.waitForTimeout(240);
+  assert.equal(await page.locator('[data-expand-fixture-button="disabled"]').getAttribute('aria-expanded'), 'false');
+  assert.equal(await page.evaluate(() => window.__expandFixtureClicks.includes('disabled')), false);
+
+  // A persisted true master preference arriving through the normal host preference sync also arms the observer.
+  prefs = { ...prefs, autoExpandBlocks: true };
+  await page.waitForFunction(() => document.querySelector('[data-expand-fixture-button="disabled"]')?.getAttribute('aria-expanded') === 'true');
+  assert.equal(await page.evaluate(() => window.__expandFixtureClicks.includes('disabled')), true);
 
   // Open Antigravity Dashboard from left sidebar -> defaults to unified Dashboard tab
   await navBtn.click();
@@ -302,6 +526,35 @@ try {
   await settingsTab.click();
   assert.equal(await settingsTab.getAttribute('aria-selected'), 'true');
   assert.equal(await dashFrame.isVisible(), false);
+
+  // Control Center exposes the same master/kind controls and writes through the shared bridge.
+  const centerAutoRow = panel.locator('[data-setting-key="autoExpandBlocks"]');
+  await centerAutoRow.waitFor({ state: 'visible' });
+  assert.match(await centerAutoRow.textContent(), /自动展开折叠区块/);
+  assert.equal(await centerAutoRow.locator('[data-auto-expand-blocks-choice="true"]').getAttribute('aria-pressed'), 'true');
+  const centerKinds = panel.locator('[data-setting-key="autoExpandKinds"]');
+  await centerKinds.waitFor({ state: 'visible' });
+  assert.equal(await centerKinds.locator('[data-auto-expand-kind]').count(), 5);
+  assert.equal(await centerKinds.locator('[data-auto-expand-kind="tools"]').getAttribute('aria-checked'), 'false');
+  await centerKinds.locator('[data-auto-expand-kind="tools"]').click();
+  await page.waitForFunction(async () => (await (await fetch('/api/preferences')).json()).autoExpandKinds?.includes('tools') === true);
+  assert.equal(await panel.locator('[data-setting-key="autoExpandKinds"] [data-auto-expand-kind="tools"]').getAttribute('aria-checked'), 'true');
+  await centerAutoRow.locator('[data-auto-expand-blocks-choice="false"]').click();
+  await page.waitForFunction(async () => (await (await fetch('/api/preferences')).json()).autoExpandBlocks === false);
+  assert.equal(await panel.locator('[data-setting-key="autoExpandKinds"]').count(), 0);
+  await centerAutoRow.locator('[data-auto-expand-blocks-choice="true"]').click();
+  await page.waitForFunction(async () => (await (await fetch('/api/preferences')).json()).autoExpandBlocks === true);
+  await panel.locator('[data-setting-key="autoExpandKinds"]').waitFor({ state: 'visible' });
+  await centerAutoRow.locator('[data-auto-expand-blocks-choice="false"]').click();
+  await page.waitForFunction(async () => (await (await fetch('/api/preferences')).json()).autoExpandBlocks === false);
+  assert.equal(prefs.autoExpandBlocks, false);
+
+  // Global reset restores the master switch to off and kinds to the default non-thinking set.
+  await panel.locator('#host-settings-reset').click();
+  await page.waitForFunction(async () => {
+    const current = await (await fetch('/api/preferences')).json();
+    return current.autoExpandBlocks === false && Array.isArray(current.autoExpandKinds) && current.autoExpandKinds.join(',') === 'hooks,work,tools,commands';
+  });
 
   // Accounts tab: visible next to settings by default and carries the accounts section
   const accountsTab = panel.locator('[data-workspace-tab="accounts"]');
@@ -354,7 +607,7 @@ try {
     });
   });
   assert.equal(quotaBarGeometry.length, 2);
-  assert.ok(quotaBarGeometry.every(g => /^\d{2}\/\d{2} UTC[+-]\d{1,2}(:\d{2})? \d{2}:\d{2}$/.test(g.qcdText)), `exact-tz mode must render zone-labeled reset datetime, got ${JSON.stringify(quotaBarGeometry)}`);
+  assert.ok(quotaBarGeometry.every(g => /^\d{2}\/\d{2}\s+\d{2}:\d{2}$/.test(g.qcdText) && !/UTC|GMT/.test(g.qcdText)), `exact-tz mode must render China TZ reset datetime without UTC+8 label, got ${JSON.stringify(quotaBarGeometry)}`);
   assert.equal(quotaBarGeometry[0].label, 'Gemini 5 小时');
   assert.equal(quotaBarGeometry[1].label, 'Gemini 每周');
   assert.ok(quotaBarGeometry.every(g => g.noNameTrackOverlap && g.noTrackValOverlap && g.noNameOverflow && g.noRowOverflow && g.noQuotaColOverflow), JSON.stringify(quotaBarGeometry));
@@ -378,6 +631,32 @@ try {
   await page.waitForTimeout(100);
   assert.equal(refreshQuotaCount, 1);
   await accountsSec.locator('[data-account-import-close="true"]').click();
+
+  // Unified host mismatch: imported legacy entry shows migration banner + dedicated badge, Re-auth replaces Switch,
+  // and the backend fail-closed response never claims a restart.
+  mockAccounts = {
+    ...mockAccounts,
+    hostUnifiedMode: true,
+    accounts: mockAccounts.accounts.map(a => a.id === 'cccccccccccccccc'
+      ? { ...a, requiresReauth: true, unifiedMismatch: true }
+      : a),
+  };
+  await accountsSec.locator('[data-account-action="refresh"]').click();
+  await accountsSec.locator('[data-account-unified-banner="true"]').waitFor({ state: 'visible' });
+  await accountsSec.locator('[data-account-row="cccccccccccccccc"] [data-account-unified-mismatch="true"]').waitFor({ state: 'visible' });
+  assert.equal(await accountsSec.locator('[data-account-row="cccccccccccccccc"] [data-account-unified-mismatch="true"]').textContent(), '旧版格式');
+  assert.equal(await accountsSec.locator('[data-account-row="cccccccccccccccc"] [data-account-reauth="cccccccccccccccc"]').count(), 1, 'mismatched entry exposes Re-auth');
+  assert.equal(await accountsSec.locator('[data-account-row="cccccccccccccccc"] [data-account-switch="cccccccccccccccc"]').count(), 0, 'mismatched entry never offers Switch');
+  mockAccounts = {
+    ...mockAccounts,
+    hostUnifiedMode: false,
+    accounts: mockAccounts.accounts.map(a => a.id === 'cccccccccccccccc'
+      ? { ...a, requiresReauth: false, unifiedMismatch: false }
+      : a),
+  };
+  await accountsSec.locator('[data-account-action="refresh"]').click();
+  await page.waitForFunction(() => !document.querySelector('[data-ag-pulse-settings-panel="true"]')?.shadowRoot?.querySelector('[data-account-unified-banner="true"]'));
+  assert.equal(await accountsSec.locator('[data-account-row="cccccccccccccccc"] [data-account-switch="cccccccccccccccc"]').count(), 1, 'switch returns once entry is unified-format');
 
   // Placement matrix: off merges the section inline into settings; on restores the dedicated tab.
   // The tail of this check intentionally runs in inline mode so both layouts get end-to-end coverage.
@@ -415,6 +694,17 @@ try {
   // Toggle host UI localization -> true
   await panel.locator('[data-host-i18n-choice="true"]').click();
   assert.equal(prefs.hostUiLocalization, true);
+
+  // Toggle swarm board localization independently (#360): it persists its own
+  // key without touching hostUiLocalization, and flips back off losslessly.
+  await panel.locator('[data-host-swarm-choice="true"]').click();
+  assert.equal(prefs.hostSwarmLocalization, true);
+  await panel.locator('[data-host-swarm-choice="true"][aria-pressed="true"]').waitFor();
+  assert.equal(prefs.hostUiLocalization, true, 'swarm toggle never clobbers the host overlay preference');
+  await panel.locator('[data-host-swarm-choice="false"]').click();
+  assert.equal(prefs.hostSwarmLocalization, false);
+  await panel.locator('[data-host-swarm-choice="true"]').click();
+  assert.equal(prefs.hostSwarmLocalization, true);
   // Accent highlight: active segment buttons compute to accent blue with white text
   await page.waitForFunction(() => {
     const root = document.querySelector('[data-ag-pulse-settings-panel]')?.shadowRoot;
@@ -477,7 +767,15 @@ try {
   // Issue #275: experimental handoff controls are absent outside beta; settings rerender must preserve scroll.
   assert.equal(await panel.locator('[data-handoff-choice]').count(), 0);
   assert.equal(await panel.locator('[data-handoff-skill-choice]').count(), 0);
-  assert.equal(await panel.locator('[data-quota-forecast-choice]').count(), 0);
+  // Quota exhaustion forecast is a supported toggle that defaults On.
+  assert.equal(await panel.locator('[data-quota-forecast-choice]').count(), 2);
+  assert.equal(await panel.locator('[data-quota-forecast-choice="true"][aria-pressed="true"]').count(), 1);
+  await panel.locator('[data-quota-forecast-choice="false"]').click();
+  await panel.locator('[data-quota-forecast-choice="false"][aria-pressed="true"]').waitFor();
+  assert.equal(prefs.quotaForecast, false);
+  await panel.locator('[data-quota-forecast-choice="true"]').click();
+  await panel.locator('[data-quota-forecast-choice="true"][aria-pressed="true"]').waitFor();
+  assert.equal(prefs.quotaForecast, true);
   const beforeScrollTop = await panel.locator('.hs-settings-scroll').evaluate(el => { el.scrollTop = 260; return el.scrollTop; });
   assert.ok(beforeScrollTop > 100, `expected settings scroll container to scroll (${beforeScrollTop})`);
   await panel.locator('[data-live-sessions-choice="false"]').click();

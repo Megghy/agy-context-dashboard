@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {join} from 'node:path';
 
 // Execute the real App/IDE entrypoints with inert host, disk and transport
 // adapters. No installed application or personal statistics are touched.
@@ -31,7 +32,8 @@ async function entryFixture(host,url,selection=false){
     'audit.mjs':{SessionAuditService:class{async getAudit(){return {};}dispose(){}}},
     'insights.mjs':{InsightsScanner:class{async overview(){return {};}dispose(){}}},
     'sdk.mjs':{loadSidecarSdk:async()=>({SidecarApp:App,Response:FakeResponse})},
-    'runtime-ui.mjs':{RuntimeUi:Ui,makeRendererSource:()=>''},
+    'runtime-ui.mjs':{RuntimeUi:Ui,makeRendererSource:()=>'',makeSwarmI18nSource:()=>'',nativeI18nBootstrapSource:()=>''},
+    'host-native-i18n.mjs':{NativeI18nStore:class{constructor(options){state.nativeI18nCtor=options;}async enable(){state.nativeI18nEnableCalls=(state.nativeI18nEnableCalls||0)+1;return {ok:true,changed:false};}async disable(){return {ok:true,changed:false};}async restoreBackup(){return {ok:true,restored:'fixture'};}async readState(){return null;}async readCurrent(){return {flag:undefined,locale:undefined};}async status(){return {ok:true,enabled:false,managed:false,backupCount:0};}},appStoragePath:()=>'fixture/app_storage.json',NATIVE_LOCALE:'zh-CN'},
     'discovery.mjs':{},
     'platform.mjs':{agentExecutables:()=>[],isRemoteHeadlessHost:()=>false,platformPaths:()=>({data:'fixture',settings:'settings.json'})},
     'launch-config.mjs':{ensureDesktopLaunchConfig:async()=>({configured:false,supported:false,entrypoints:[]}),inspectDesktopLaunch:async()=>({configured:false,supported:false,entrypoints:[]}),inspectHostArchive:async()=>({version:'2.33.0',requiresDebugFlag:true})},
@@ -40,10 +42,11 @@ async function entryFixture(host,url,selection=false){
     'remote-ssh.mjs':{sanitizeRemoteHost:()=>null,resolveRemoteEndpoint:()=>null,fetchRemoteMetrics:async()=>({ok:false}),mergeRemoteMetrics:x=>x,buildRemoteFallbackMetrics:x=>x,validateBridgePort:()=>null,startRemoteBridgeServer:()=>null,createUnreachableTracker:()=>({isCoolingDown:()=>false,markFailed(){},markOk(){}}),normalizeRendererTrajectory:x=>x},
     'sidecar-owner.mjs':{SidecarOwner:Owner},'host-theme.mjs':{readHostTheme:async()=>({})},
     'host-orchestrator.mjs':{readHostOrchestrator:async()=>({orchestratorModel:null,orchestratorExecutorModel:null})},
-    'menu-patch-client.mjs':{createMenuPatchClient:()=>({status:async()=>({payload:null,failed:true,stderr:''}),apply:async()=>({payload:null,failed:true,stderr:''}),restore:async()=>({payload:null,failed:true,stderr:''}),manualCommand:()=>''})},
+    'menu-patch-client.mjs':{createMenuPatchClient:()=>({status:async()=>({payload:null,failed:true,stderr:''}),apply:async()=>({payload:null,failed:true,stderr:''}),restore:async()=>({payload:null,failed:true,stderr:''}),manualCommand:()=>''}),reconcileMenuPatch:async()=>null,wrapMenuPatchAutoState:client=>client},
     'panel-source.mjs':{panelAppSource:()=>'',panelPageSource:()=>''},
     'i18n.cjs':{default:()=>({languages:[{code:'en',name:'English',locale:'en-GB'}],isLanguage:value=>value==='en'})},
     'updater.mjs':{AppUpdater:class{},releaseRuntimeDirectory(){},removeLegacyBridgeEntries(){}},
+    'pricing-catalog.mjs':{GeminiPricingCatalog:class{async load(){return 0;}async sync(){return {synced:false,loadedCount:0};}status(){return {loadedCount:0};}}},
     'account-manager.mjs':{AccountManager:class{constructor(){state.accountManagerConstructed=(state.accountManagerConstructed||0)+1;}async request(){return {ok:true,supported:false,accounts:[]};}dispose(){}}},
     'wallpaper-store.mjs':{WallpaperStore:class{async read(){return null;}async saveFromBase64(){return {ok:true,mime:'image/png',bytes:12,rev:1};}async remove(){return {ok:true};}},MAX_WALLPAPER_BYTES:4*1024*1024},
     'quota-snapshots.mjs':{extractAccountPlanTag:()=>null},
@@ -119,7 +122,8 @@ async function entryFixture(host,url,selection=false){
   const inactive=state.predicates.map(owns=>owns()===false);
   await state.store.onTrajectory('account','fixture',{});
   let refused=false;try{await snapshot({conversationId:'fixture',force:true,usageSync:true});}catch{refused=true;}
-  return {ordinarySyncs,ordinarySnapshots,explicitSyncs:state.syncs.slice(ordinarySyncs),explicitSnapshot:state.snapshots.at(-1),active,inactive,hotPathReads,refused,ingests:state.ingests,accountManagerConstructed:state.accountManagerConstructed||0,bootMultiAccountQuota:state.storeOptions?.multiAccountQuotaEnabled??null,polledMultiAccountQuota:state.multiAccountQuotaEnabled??null};
+  for(let hop=0;hop<40;hop++)await Promise.resolve();
+  return {ordinarySyncs,ordinarySnapshots,explicitSyncs:state.syncs.slice(ordinarySyncs),explicitSnapshot:state.snapshots.at(-1),active,inactive,hotPathReads,refused,ingests:state.ingests,accountManagerConstructed:state.accountManagerConstructed||0,bootMultiAccountQuota:state.storeOptions?.multiAccountQuotaEnabled??null,polledMultiAccountQuota:state.multiAccountQuotaEnabled??null,nativeI18nCtor:state.nativeI18nCtor??null,nativeI18nBootEnableCalls:state.nativeI18nEnableCalls??0};
 }
 
 for(const host of ['app','ide'])test(`${host} real entrypoint gates history and passes synchronous ownership predicates`,()=>{
@@ -140,6 +144,11 @@ for(const host of ['app','ide'])test(`${host} real entrypoint gates history and 
   if(host==='app'){
     assert.equal(value.bootMultiAccountQuota,false,'app entrypoint must boot with multiAccountQuotaEnabled=false');
     assert.equal(value.polledMultiAccountQuota,false,'ordinary polling with default preferences must keep multiAccountQuotaEnabled=false');
+    assert.equal(value.nativeI18nCtor.stateFile,join('fixture','native-i18n-state.json'),'provenance state must live in the plugin data directory, never beside user host storage');
+    assert.equal(value.nativeI18nCtor.backupDir,join('fixture','native-i18n-backups'),'backup snapshots must live in the plugin data directory, never inside the user host directory');
+    assert.equal(value.nativeI18nBootEnableCalls,0,'default-off boot must never write host storage');
+  }else{
+    assert.equal(value.nativeI18nCtor,null,'ide entrypoint must not construct the host storage writer');
   }
 });
 

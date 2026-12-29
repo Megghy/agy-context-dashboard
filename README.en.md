@@ -199,6 +199,8 @@ Only whitelisted numeric statistics and model/status summaries are stored (never
 
 ## Host UI Chinese and Acknowledgements
 
+> **Recommended for Antigravity 2.43+**: Official Simplified Chinese now covers nearly the entire main desktop UI. Prefer Antigravity's built-in language setting (or this plugin's **Native Chinese UI** toggle for accounts not yet rolled out) for the main interface. The DOM dictionary translation (**Host UI Chinese**) is kept mainly as a fallback for older builds or uncovered strings, while **Swarm board Chinese** and the optional **native menu patch** still cover areas not yet localized by the host.
+
 The panel `汉` toggle and Context Card **Host UI Chinese** switch translate the Antigravity Desktop UI live via CDP + `WeakMap` original-text caching without patching `app.asar` (turning it off restores exact English). The dictionary ([`compat/host-i18n-dict.json`](compat/host-i18n-dict.json)) adapts audited entries from three **MIT-licensed** projects: [`yiheng8023/antigravity-chinese`](https://github.com/yiheng8023/antigravity-chinese), [`antigravity-cn-community/Antigravity-Chinese-Localization`](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization), and [`ruxiayu/antigravity-zh-cn`](https://github.com/ruxiayu/antigravity-zh-cn).
 
 ## Compatibility & FAQ

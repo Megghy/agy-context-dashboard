@@ -17,6 +17,36 @@ import {contextMetrics} from './context.mjs';
 import {QuotaSnapshotStore, maskAccountEmail, extractAccountPlanTag} from './quota-snapshots.mjs';
 import {extractLiveActivity, buildRunningSessions, isRunningStatus, LIVE_TAIL_PROJECTION} from './live-sessions.mjs';
 
+const DIRECT_STEPS_PROJECTION = {
+  steps: {
+    '*': {
+      type: 'scalar',
+      status: 'scalar',
+      metadata: {
+        createdAt: 'scalar',
+        startedAt: 'scalar',
+        completedAt: 'scalar',
+        finishedGeneratingAt: 'scalar',
+        generatorModel: 'scalar',
+        toolCall: { name: 'scalar', argumentsJson: 'tokenSize' },
+        toolSource: 'scalar',
+        modelUsage: {
+          inputTokens: 'scalar',
+          outputTokens: 'scalar',
+          responseOutputTokens: 'scalar',
+          thinkingOutputTokens: 'scalar',
+          cacheReadTokens: 'scalar',
+          cacheWriteTokens: 'scalar',
+        },
+      },
+      plannerResponse: { response: 'nonempty', toolCalls: 'calls' },
+      userInput: { text: 'stepMarker', userResponse: 'stepMarker', items: { '*': { text: 'stepMarker' } } },
+      systemMessage: { message: 'stepMarker', text: 'stepMarker' },
+      checkpoint: 'presence',
+    },
+  },
+};
+
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOCAL_SCOPE = createHash('sha256').update('ag-pulse:local-unauthenticated').digest('hex');
 const BACKGROUND_RECHECK_MS=5*60*1000, BACKGROUND_MANUAL_COOLDOWN_MS=10*1000;
@@ -382,7 +412,7 @@ export class MetricsStore {
     };
     let lastStepLen = -1;
     for (let page = 0; page < 256; page++) {
-      const res = await this.client.call('GetCascadeTrajectorySteps', { cascadeId: id, stepOffset: steps.length, trajectoryVerbosity: 3 });
+      const res = await this.client.call('GetCascadeTrajectorySteps', { cascadeId: id, stepOffset: steps.length, trajectoryVerbosity: 3 }, true, { projection: DIRECT_STEPS_PROJECTION });
       const items = Array.isArray(res?.steps) ? res.steps : [];
       if (!items.length) break;
       if (!appendWithinBudget(steps, items)) return null;
@@ -399,11 +429,12 @@ export class MetricsStore {
       lastGenLen = generators.length;
     }
     if (!steps.length && !generators.length) return null;
+    const isRunning = steps.some(s => /RUNNING|PENDING|GENERATING/.test(String(s?.status || '')));
     return {
       trajectory: { cascadeId: id, steps, generatorMetadata: generators },
       numTotalSteps: steps.length,
       numTotalGeneratorMetadata: generators.length,
-      status: 'CASCADE_RUN_STATUS_ARCHIVED',
+      status: isRunning ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_ARCHIVED',
     };
   }
 
@@ -413,7 +444,12 @@ export class MetricsStore {
     const orchKey = orchestratorSettings ? `${orchestratorSettings.orchestratorModel || ''}\0${orchestratorSettings.orchestratorExecutorModel || ''}` : '';
     if (!force) {
       const cached = this.archivedCache.get(lower);
-      if (cached && cached.orchKey === orchKey) return cached.value;
+      if (cached && cached.orchKey === orchKey) {
+        const rpcTtl = cached.value?.archivedFallback === 'rpc'
+          ? (cached.value.status === 'CASCADE_RUN_STATUS_RUNNING' ? 1500 : 3000)
+          : Infinity;
+        if (Date.now() - (cached.cachedAt || 0) < rpcTtl) return cached.value;
+      }
     }
     if (this.archivedPending.has(lower)) return this.archivedPending.get(lower);
     const epoch = this.epoch;
@@ -439,7 +475,7 @@ export class MetricsStore {
         result = await summarizeTranscriptArchive(root, lower, { modelAliases: this.client?.modelAliases || null }).catch(() => null);
       }
       if (result && this.owned() && epoch === this.epoch) {
-        this.archivedCache.set(lower, { value: result, orchKey });
+        this.archivedCache.set(lower, { value: result, orchKey, cachedAt: Date.now() });
       }
       return result;
     })().finally(() => {
@@ -534,29 +570,36 @@ export class MetricsStore {
     }
     // Only an explicit context-card request triggers GetTokenBase and
     // StreamAgentStateUpdates RPCs. Later polls reuse cached values smoothly.
-    if (speed?.contextComposition) {
+    const needsRpcHostContext = Boolean(speed?.archivedFallback === 'rpc' && speed?.context && speed.context.maxTokens === null);
+    if (speed?.contextComposition || needsRpcHostContext) {
       const targetId = speed.conversationId || conversationId || null;
       const hostMark = `${speed.steps ?? ''}:${speed.requests ?? ''}:${speed.lastActiveAt ?? ''}`;
-      if (contextDetail || speed?.compactionState === 'compacted') {
+      if (contextDetail || speed?.compactionState === 'compacted' || needsRpcHostContext) {
         await Promise.allSettled([
-          contextDetail ? this.refreshTokenBase() : Promise.resolve(null),
+          contextDetail && speed.contextComposition ? this.refreshTokenBase() : Promise.resolve(null),
           targetId ? this.refreshHostContext(targetId, hostMark) : Promise.resolve(null),
         ]);
       }
       let nextComposition = speed.contextComposition;
       let nextContext = speed.context;
-      if (this.tokenBase) nextComposition = attachTokenBase(nextComposition, this.tokenBase);
+      if (nextComposition && this.tokenBase) nextComposition = attachTokenBase(nextComposition, this.tokenBase);
       if (targetId) {
         const cachedEntry = this.hostContextCache.get(targetId.toLowerCase());
         const cachedHost = cachedEntry?.value;
         if (cachedHost?.hostUsage) {
-          nextComposition = attachHostContextUsage(nextComposition, cachedHost.hostUsage, cachedHost.creditUsage);
           if (cachedEntry.mark === hostMark && cachedHost.hostUsage.usedTokens > 0 && cachedHost.hostUsage.maxTokens > 0) {
             const synced = contextMetrics(
               { estimatedTokensUsed: cachedHost.hostUsage.usedTokens, maxContextTokens: cachedHost.hostUsage.maxTokens },
               { model: speed.context?.model || speed.model, sampledAt: speed.context?.sampledAt || speed.lastActiveAt, estimated: false },
             );
             if (synced) nextContext = synced;
+          }
+          if (!nextComposition && nextContext && nextContext.maxTokens > 0) {
+            nextComposition = compositionMetrics({ context: nextContext, steps: [], generators: [], hostUsage: cachedHost.hostUsage });
+            if (nextComposition && this.tokenBase) nextComposition = attachTokenBase(nextComposition, this.tokenBase);
+          }
+          if (nextComposition) {
+            nextComposition = attachHostContextUsage(nextComposition, cachedHost.hostUsage, cachedHost.creditUsage);
           }
         }
       }

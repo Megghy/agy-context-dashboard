@@ -203,6 +203,8 @@ Only whitelisted numeric statistics and model/status summaries are stored (never
 
 ## Host UI Chinese and Acknowledgements
 
+> **Recommended for Antigravity 2.43+**: Official Simplified Chinese now covers nearly the entire main desktop UI. Prefer Antigravity's built-in language setting (or this plugin's **Native Chinese UI** toggle for accounts not yet rolled out) for the main interface. The DOM dictionary translation (**Host UI Chinese**) is kept mainly as a fallback for older builds or uncovered strings, while **Swarm board Chinese** and the optional **native menu patch** still cover areas not yet localized by the host.
+
 The panel `汉` toggle and Context Card **Host UI Chinese** switch translate the Antigravity Desktop UI live via CDP + `WeakMap` original-text caching without patching `app.asar` (turning it off restores exact English). The dictionary ([`compat/host-i18n-dict.json`](compat/host-i18n-dict.json)) adapts audited entries from three **MIT-licensed** projects: [`yiheng8023/antigravity-chinese`](https://github.com/yiheng8023/antigravity-chinese), [`antigravity-cn-community/Antigravity-Chinese-Localization`](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization), and [`ruxiayu/antigravity-zh-cn`](https://github.com/ruxiayu/antigravity-zh-cn).
 
 ## Compatibility & FAQ
@@ -440,6 +442,8 @@ Remote SSH 窗口默认通过渲染层 Connect-RPC 零配置直连遥测（不�
 | CLI 与独立 IDE | CLI 状态栏与独立 IDE VSIX 完整手册 | [docs/CLI.md](docs/CLI.md) · [ide/README.md](ide/README.md) |
 
 ## 宿主界面汉化与开源致谢
+
+> **Antigravity 2.43+ 推荐方式**：官方内置简体中文已覆盖绝大部分主界面文案，**主界面建议优先直接使用 Antigravity 官方语言设置**（未灰度到的账号可开启本插件的「原生简体中文界面」开关）。插件自带的 DOM 词典汉化（`宿主界面汉化` / `compat/host-i18n-dict.json`）仅保留作为旧版或少量漏翻的兜底补充，不再持续大面积追词；**Swarm 面板汉化**与**可选的原生菜单补丁**仍用于补齐官方目前尚未覆盖的区域。
 
 侧栏顶部 `汉` 按钮与上下文详情底部的「宿主界面汉化」开关基于 CDP + `WeakMap` 原文缓存实现无侵入实时汉化（关闭即无损还原）。词典 [`compat/host-i18n-dict.json`](compat/host-i18n-dict.json) 整合融合自以下 **MIT** 开源项目，在此致谢：[`yiheng8023/antigravity-chinese`](https://github.com/yiheng8023/antigravity-chinese)、[`antigravity-cn-community/Antigravity-Chinese-Localization`](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization) 与 [`ruxiayu/antigravity-zh-cn`](https://github.com/ruxiayu/antigravity-zh-cn)。
 

@@ -291,6 +291,31 @@ test('barGithub is omitted when unset, defaults to true and validates booleans',
   ctrl.dispose();
 });
 
+test('estimatedCost is omitted when unset, defaults to true and validates booleans',async t=>{
+  const {file,store}=await fixture(t);
+  const language=create(null);assert.equal(language.normalizeEstimatedCost(undefined),true);assert.equal(language.normalizeEstimatedCost(false),false);assert.equal(language.normalizeEstimatedCost('no'),true);
+  const initial=await store.get();
+  assert.equal(Object.hasOwn(initial,'estimatedCost'),false);
+  await store.set({estimatedCost:false});
+  let saved=await new PreferencesStore({file}).get();assert.equal(saved.estimatedCost,false);assert.equal(saved.language,null);
+  await store.set({language:'zh-CN'});await store.set({estimatedCost:true});
+  saved=await new PreferencesStore({file}).get();assert.equal(saved.estimatedCost,true);assert.equal(saved.language,'zh-CN');
+  await store.set({barGithub:false});
+  saved=await new PreferencesStore({file}).get();assert.equal(saved.estimatedCost,true,'unrelated preference writes keep the stored estimatedCost value');assert.equal(saved.barGithub,false);
+  for(const bad of [{estimatedCost:'false'},{estimatedCost:0},{estimatedCost:null},{estimatedCost:false,extra:'x'}])await assert.rejects(store.set(bad));
+  let revision=1,fail=false;
+  const ctrl=language.connectEstimatedCost({initial:false,write:async input=>{if(fail)throw Error('io');return {language:null,estimatedCost:input.estimatedCost,revision:++revision};}});
+  assert.equal(ctrl.enabled,false);
+  await ctrl.choose(true);assert.equal(ctrl.enabled,true);assert.equal(ctrl.error,false);
+  ctrl.sync({language:null,estimatedCost:false,revision:1});assert.equal(ctrl.enabled,true);
+  fail=true;await ctrl.choose(false);assert.equal(ctrl.enabled,false);assert.equal(ctrl.error,true);
+  ctrl.dispose();
+  for(const code of ['en','zh-CN','zh-TW','de','es','fr','ja','ko','pt-BR','ru','tr','vi']){
+    const i18n=create(code);
+    for(const key of ['estimatedCostToggle','estimatedCostOn','estimatedCostOff','estimatedCostSaveFailed'])assert.ok(i18n.t(key)&&i18n.t(key)!==key,`${code} has ${key}`);
+  }
+});
+
 test('quotaFetch is omitted when unset, defaults to true, validates booleans and syncs controller',async t=>{
   const {file,store}=await fixture(t);
   const language=create(null);assert.equal(language.normalizeQuotaFetch(undefined),true);assert.equal(language.normalizeQuotaFetch(false),false);assert.equal(language.normalizeQuotaFetch('no'),true);
@@ -310,20 +335,60 @@ test('quotaFetch is omitted when unset, defaults to true, validates booleans and
   ctrl.dispose();
 });
 
-test('runtime preference bridges whitelist sidebarDashboard and quotaFetch alongside PreferencesStore',async t=>{
+test('autoExpandBlocks and autoExpandKinds are omitted when unset, validate subsets and sync controllers',async t=>{
   const {file,store}=await fixture(t);
-  await store.set({sidebarDashboard:false,quotaFetch:false});
+  const language=create(null);
+  assert.equal(language.normalizeAutoExpandBlocks(undefined),false);assert.equal(language.normalizeAutoExpandBlocks(true),true);assert.equal(language.normalizeAutoExpandBlocks('yes'),false);
+  assert.deepEqual(language.normalizeAutoExpandKinds(undefined),['hooks','work','tools','commands']);
+  assert.deepEqual(language.normalizeAutoExpandKinds([]),[]);
+  assert.deepEqual(language.normalizeAutoExpandKinds(['thinking','hooks']),['hooks','thinking']);
+  const initial=await store.get();
+  assert.equal(Object.hasOwn(initial,'autoExpandBlocks'),false);
+  assert.equal(Object.hasOwn(initial,'autoExpandKinds'),false);
+  await store.set({autoExpandBlocks:true,autoExpandKinds:['commands','hooks']});
+  let saved=await new PreferencesStore({file}).get();assert.equal(saved.autoExpandBlocks,true);assert.deepEqual(saved.autoExpandKinds,['hooks','commands']);assert.equal(saved.language,null);
+  await store.set({language:'zh-CN'});await store.set({autoExpandBlocks:false,autoExpandKinds:[]});
+  saved=await new PreferencesStore({file}).get();assert.equal(saved.autoExpandBlocks,false);assert.deepEqual(saved.autoExpandKinds,[]);assert.equal(saved.language,'zh-CN');
+  const cached=await store.get();cached.autoExpandKinds.push('mutated');assert.deepEqual((await store.get()).autoExpandKinds,[],'returned kind arrays are defensive copies');
+  for(const bad of [
+    {autoExpandBlocks:'true'},{autoExpandBlocks:1},{autoExpandBlocks:null},
+    {autoExpandKinds:'hooks'},{autoExpandKinds:null},{autoExpandKinds:['hooks','hooks']},{autoExpandKinds:['hooks','unknown']},{autoExpandKinds:[{}]},
+    {autoExpandBlocks:true,extra:'x'},
+  ])await assert.rejects(store.set(bad));
+  let revision=1,fail=false;
+  const ctrl=language.connectAutoExpandBlocks({initial:true,write:async input=>{if(fail)throw Error('io');return {language:null,autoExpandBlocks:input.autoExpandBlocks,revision:++revision};}});
+  assert.equal(ctrl.enabled,true);
+  await ctrl.choose(false);assert.equal(ctrl.enabled,false);assert.equal(ctrl.error,false);
+  ctrl.sync({language:null,autoExpandBlocks:true,revision:1});assert.equal(ctrl.enabled,false);
+  fail=true;await ctrl.choose(true);assert.equal(ctrl.enabled,true);assert.equal(ctrl.error,true);
+  ctrl.dispose();
+
+  revision=1;fail=false;
+  const writes=[];const kindCtrl=language.connectAutoExpandKinds({write:async input=>{writes.push(input.autoExpandKinds);if(fail)throw Error('io');return {language:null,autoExpandKinds:input.autoExpandKinds,revision:++revision};}});
+  assert.deepEqual(kindCtrl.kinds,['hooks','work','tools','commands']);
+  await kindCtrl.choose(['thinking','commands']);assert.deepEqual(kindCtrl.kinds,['commands','thinking']);assert.deepEqual(writes.at(-1),['commands','thinking']);assert.equal(kindCtrl.error,false);
+  kindCtrl.sync({language:null,autoExpandKinds:['hooks'],revision:1});assert.deepEqual(kindCtrl.kinds,['commands','thinking'],'A stale poll cannot undo a newer choice');
+  fail=true;await kindCtrl.choose([]);assert.deepEqual(kindCtrl.kinds,[]);assert.equal(kindCtrl.error,true);
+  await kindCtrl.choose(['hooks','hooks']);assert.deepEqual(kindCtrl.kinds,[],'Invalid duplicate input is rejected without changing state');
+  kindCtrl.dispose();
+});
+
+test('runtime preference bridges whitelist sidebarDashboard, quotaFetch, quotaForecast and auto-expand preferences alongside PreferencesStore',async t=>{
+  const {file,store}=await fixture(t);
+  await store.set({sidebarDashboard:false,quotaFetch:false,quotaForecast:true,autoExpandBlocks:true,autoExpandKinds:['thinking']});
   const saved=await new PreferencesStore({file}).get();
-  assert.equal(saved.sidebarDashboard,false);assert.equal(saved.quotaFetch,false);
+  assert.equal(saved.sidebarDashboard,false);assert.equal(saved.quotaFetch,false);assert.equal(saved.quotaForecast,true);assert.equal(saved.autoExpandBlocks,true);assert.deepEqual(saved.autoExpandKinds,['thinking']);
 
   for(const rel of ['../../../compat/ipc-host.cjs','../../../compat/runtime-ui.mjs','../../../compat/preferences.mjs']){
     const src=await readFile(new URL(rel,import.meta.url),'utf8');
-    for(const key of ['sidebarDashboard','quotaFetch']){
+    for(const key of ['sidebarDashboard','quotaFetch','quotaForecast','autoExpandBlocks','autoExpandKinds']){
       assert.ok(src.includes(`'${key}'`),`${rel} should whitelist ${key}`);
     }
   }
   const inlineSrc=await readFile(new URL('../../../compat/inline-widget.cjs',import.meta.url),'utf8');
   assert.ok(inlineSrc.includes("sidebarDashboard.error?t('sidebarDashboardSaveFailed')"));
+  assert.ok(inlineSrc.includes("autoExpandBlocks.error?t('autoExpandBlocksSaveFailed')"));
+  assert.ok(inlineSrc.includes("autoExpandKinds.error?t('autoExpandKindsSaveFailed')"));
 });
 
 test('PreferencesStore ignores legacy compactAdvisor field on disk and preserves backward compatibility',async t=>{
@@ -364,14 +429,45 @@ test('removed thinkingStatus, thinkingLoader, and activityMiniGame keys are reje
 });
 
 
-test('Issue 275 deprecated experiment preference keys are rejected and never read back or rewritten',async t=>{
+test('quotaForecast is a default-on boolean that validates strictly and persists independently',async t=>{
+  const {file,store}=await fixture(t);
+  const language=create(null);
+  assert.equal(language.normalizeQuotaForecast(undefined),true);
+  assert.equal(language.normalizeQuotaForecast(true),true);
+  assert.equal(language.normalizeQuotaForecast(false),false);
+  assert.equal(language.normalizeQuotaForecast('yes'),true);
+  const initial=await store.get();
+  assert.equal(Object.hasOwn(initial,'quotaForecast'),false);
+  await store.set({language:'en'});
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(file,'utf8')),'quotaForecast'),false);
+  for(const bad of [{quotaForecast:'true'},{quotaForecast:1},{quotaForecast:0},{quotaForecast:null},{quotaForecast:{}},{quotaForecast:true,handoff:true},{quotaForecast:false,handoffSkill:true}])await assert.rejects(store.set(bad));
+  await store.set({quotaForecast:true});
+  assert.equal((await new PreferencesStore({file}).get()).quotaForecast,true);
+  await store.set({language:'zh-CN'});
+  assert.equal((await store.get()).quotaForecast,true);
+  await store.set({quotaForecast:false});
+  assert.equal((await new PreferencesStore({file}).get()).quotaForecast,false);
+  await writeFile(file,JSON.stringify({schema:1,language:'en',quotaForecast:'yes',revision:5}));
+  assert.equal(Object.hasOwn(await store.get(),'quotaForecast'),false);
+  let revision=1,fail=false;
+  const ctrl=language.connectQuotaForecast({initial:null,write:async input=>{if(fail)throw Error('io');return {language:null,quotaForecast:input.quotaForecast,revision:++revision};}});
+  assert.equal(ctrl.enabled,true);
+  await ctrl.choose(false);assert.equal(ctrl.enabled,false);assert.equal(ctrl.error,false);
+  ctrl.sync({language:null,quotaForecast:true,revision:1});assert.equal(ctrl.enabled,false);
+  fail=true;await ctrl.choose(true);assert.equal(ctrl.enabled,true);assert.equal(ctrl.error,true);
+  ctrl.dispose();
+});
+
+test('deprecated handoff experiment keys are rejected and never read back or rewritten',async t=>{
   const {file}=await fixture(t);
   await writeFile(file,JSON.stringify({schema:1,language:'en',quotaForecast:true,handoff:true,handoffSkill:true,revision:3})+'\n','utf8');
   const store=new PreferencesStore({file});
   const initial=await store.get();
-  for(const key of ['quotaForecast','handoff','handoffSkill'])assert.equal(Object.hasOwn(initial,key),false);
-  for(const key of ['quotaForecast','handoff','handoffSkill'])await assert.rejects(store.set({[key]:true}));
+  assert.equal(initial.quotaForecast,true);
+  for(const key of ['handoff','handoffSkill'])assert.equal(Object.hasOwn(initial,key),false);
+  for(const key of ['handoff','handoffSkill'])await assert.rejects(store.set({[key]:true}));
   const saved=await store.set({language:'zh-CN'});assert.equal(saved.language,'zh-CN');
   const raw=JSON.parse(await readFile(file,'utf8'));
-  for(const key of ['quotaForecast','handoff','handoffSkill'])assert.equal(Object.hasOwn(raw,key),false);
+  assert.equal(raw.quotaForecast,true);
+  for(const key of ['handoff','handoffSkill'])assert.equal(Object.hasOwn(raw,key),false);
 });
